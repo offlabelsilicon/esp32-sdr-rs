@@ -109,6 +109,7 @@ fn wait_for_pong(
             );
             found
         };
+        let mut ran_seam = false;
         if prev_tail > 0 {
             let take_cur = span
                 .map_or(SEAM_KEEP, |(_, hi)| hi)
@@ -117,11 +118,12 @@ fn wait_for_pong(
             seam[prev_tail..prev_tail + take_cur].copy_from_slice(&raw[..take_cur]);
             got = try_win(&seam[..prev_tail + take_cur]);
             prev_tail = 0;
+            ran_seam = true;
         }
         if got.is_none()
             && let Some((lo, hi)) = span
         {
-            if hi - lo >= 1_024 {
+            if !ran_seam && hi - lo >= 1_024 {
                 got = try_win(&raw[lo..hi]);
             }
             if got.is_none() && hi + 256 >= raw.len() {

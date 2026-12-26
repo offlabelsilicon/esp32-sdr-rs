@@ -246,7 +246,7 @@ fn main() -> ! {
     loop {
         let cur_mcs = ctrl.current_mcs();
         let rx_amp = if cur_mcs.is_ofdm() { 320 } else { 192 };
-        let wait_ms = if in_sack_burst { 18 } else { 200 };
+        let wait_ms = if in_sack_burst { 28 } else { 200 };
 
         let (rx_opt, ovr) = rx_wait_frame(&mut ctx.radio, cur_mcs, &mut rx, wait_ms, |f| {
             f.hdr.dst_addr == ROOT_ADDR && !f.hdr.flags.has(FrameFlags::ACK)

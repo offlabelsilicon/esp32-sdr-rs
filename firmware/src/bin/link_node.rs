@@ -235,10 +235,13 @@ fn run_sack_burst_bench(
             if missing == 0 {
                 break;
             }
+            let mut rem_mask = missing;
             for slot in 0..BURST_LEN {
-                if (missing & (1u16 << slot)) == 0 {
+                let bit = 1u16 << slot;
+                if (rem_mask & bit) == 0 {
                     continue;
                 }
+                rem_mask &= !bit;
                 if round > 0 {
                     total_retx += 1;
                 }
@@ -251,11 +254,15 @@ fn run_sack_burst_bench(
                     *byte = ((i as u8).wrapping_mul(37)).wrapping_add(slot);
                 }
                 let _ = tx_link_frame(radio, mcs, &hdr, &pay, tx_amp);
-                let gap = Instant::now();
-                while gap.elapsed() < Duration::from_millis(8) {}
+                // Sleep only between frames; open RX immediately after the last frame so
+                // the peer's ~1 ms SACK reply is not missed during an 8 ms sleep.
+                if rem_mask != 0 {
+                    let gap = Instant::now();
+                    while gap.elapsed() < Duration::from_millis(8) {}
+                }
             }
 
-            let (sack_opt, ovr) = rx_wait_frame(radio, mcs, rx, 32, |f| {
+            let (sack_opt, ovr) = rx_wait_frame(radio, mcs, rx, 48, |f| {
                 f.hdr.dst_addr == NODE_ADDR && f.sack_window().is_some()
             });
             total_ovr = total_ovr.wrapping_add(ovr);

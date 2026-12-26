@@ -106,6 +106,7 @@ fn wait_for_ping(
             );
             found
         };
+        let mut ran_seam = false;
         if prev_tail > 0 {
             let take_cur = span
                 .map_or(SEAM_KEEP, |(_, hi)| hi)
@@ -114,11 +115,14 @@ fn wait_for_ping(
             seam[prev_tail..prev_tail + take_cur].copy_from_slice(&raw[..take_cur]);
             pending = try_demod(&seam[..prev_tail + take_cur]);
             prev_tail = 0;
+            ran_seam = true;
         }
         if pending.is_none()
             && let Some((lo, hi)) = span
         {
-            if hi - lo >= 1_024 {
+            // Avoid running a second full demod in the same 25.6 us chunk (which exceeds
+            // the 192 us 80 MS/s DMA ring budget and triggers bank overruns).
+            if !ran_seam && hi - lo >= 1_024 {
                 pending = try_demod(&raw[lo..hi]);
             }
             if pending.is_none() && hi + 256 >= raw.len() {

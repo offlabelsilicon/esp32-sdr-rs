@@ -71,6 +71,9 @@ fn bench_fft_size<const N: usize>(tone_k: usize, iters: u32) -> (u64, u64, i64, 
     (scalar_us_x10, pie_us_x10, max_err, sink)
 }
 
+#[repr(align(16))]
+struct AlignedLlrs([i8; 2_048]);
+
 #[allow(clippy::too_many_lines)]
 fn run_dsp_microbench(uart: &mut Uart<'_, esp_hal::Blocking>) {
     let vit_scratch = VITERBI_SCRATCH.take();
@@ -199,15 +202,15 @@ fn run_dsp_microbench(uart: &mut Uart<'_, esp_hal::Blocking>) {
     }
     let pie_dechirp_us = t_pie.elapsed().as_micros() / 20;
 
-    // PIE Chase-Combining HARQ (2,048 soft LLRs).
-    let mut llr_acc = [100i8; 2_048];
-    let llr_inc = [50i8; 2_048];
+    // PIE Chase-Combining HARQ (2,048 16-byte-aligned soft LLRs -> fast `ee.vadds.s8` path).
+    let mut llr_acc = AlignedLlrs([100i8; 2_048]);
+    let llr_inc = AlignedLlrs([50i8; 2_048]);
     let t_ch = Instant::now();
     for _ in 0..100 {
-        Esp32S3Pie.chase_combine_llrs_i8(&mut llr_acc, &llr_inc);
+        Esp32S3Pie.chase_combine_llrs_i8(&mut llr_acc.0, &llr_inc.0);
     }
     let chase_us_x10 = t_ch.elapsed().as_micros() / 10;
-    let chase_ok = llr_acc[0] == 127 && llr_acc[2_047] == 127;
+    let chase_ok = llr_acc.0[0] == 127 && llr_acc.0[2_047] == 127;
 
     let _ = writeln!(
         uart,
