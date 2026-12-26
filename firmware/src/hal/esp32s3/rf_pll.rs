@@ -16,6 +16,10 @@ use super::{RadioError, SocRadio};
 const PLL_CACHE_SLOTS: usize = 16;
 /// Settling time required after changing the `CKGEN` 5/6 divider bit (`0x65:0[4]`).
 const CKGEN_SETTLE_US: u32 = 3_000;
+/// VCO lock settle after writing the manual capacitor bank when `CKGEN` did not change.
+const RFPLL_MANUAL_SETTLE_US: u32 = 1_000;
+/// RX frontend + RFPLL settle after `set_chanfreq` / `set_rf_freq_offset` + ROM RX bring-up.
+const ROM_TUNE_SETTLE_US: u32 = 3_000;
 
 #[inline]
 fn ckgen_is_five_sixths() -> bool {
@@ -392,7 +396,7 @@ impl SocRadio {
             }
         };
         if !changed {
-            delay.delay_micros(1_000);
+            delay.delay_micros(RFPLL_MANUAL_SETTLE_US);
         }
         self.refresh_rx_gain();
         self.freq_khz = plan.lo_hz / 1_000;
@@ -452,7 +456,7 @@ impl SocRadio {
         rom::transmitter_off();
         rom::receiver(true);
         rom::receive_clock(true);
-        Delay::new().delay_micros(3_000);
+        Delay::new().delay_micros(ROM_TUNE_SETTLE_US);
         if let Some((i_code, q_code)) = active_filter {
             self.set_rx_wideband_40m(true, i_code);
             if i_code != q_code {

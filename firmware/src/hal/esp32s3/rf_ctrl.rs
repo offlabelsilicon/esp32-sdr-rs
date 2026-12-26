@@ -25,10 +25,14 @@ const TX_IQ_MASK: u32 = 0x1FFF;
 /// Manual TX IQ mode bits: bit 11 set (`0x0800`), bit 12 clear.
 #[cfg(feature = "tx")]
 const TX_IQ_MANUAL: u32 = 1 << 11;
-/// Maximum calibrated ESP32-S3 RX gain-table index (`AGC_GAIN_MAX_VALID = 82`).
+/// Maximum calibrated ESP32-S3 RX gain-table index (`AGC_GAIN_MAX_VALID = 82`,
+/// matching observed `GAIN[14:8] = 0x52` on ESP32-S3 silicon).
 ///
 /// Silicon-verified direction: `0` = minimum gain, `82` = maximum gain (~`1 dB`/step).
 pub const RX_GAIN_INDEX_MAX: u8 = 82;
+/// Silicon-verified RX clock-domain PBUS latch settle after writing `GAIN`
+/// (`0/50` readback misses vs. `49/50` immediate on ESP32-S3-N8R2).
+const PBUS_LATCH_SETTLE_US: u32 = 2;
 
 /// Snapshot of ESP32-S3 RF/analog status and raw control registers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,7 +129,7 @@ impl SocRadio {
     /// to latch the new PBUS RF/BB words cleanly.
     pub fn refresh_rx_gain(&self) {
         poke(GAIN, (peek(GAIN) & 0x003F_FFFF) | self.held_gain);
-        Delay::new().delay_micros(2);
+        Delay::new().delay_micros(PBUS_LATCH_SETTLE_US);
     }
 
     /// Disables the Wi-Fi RX AGC and forces a raw gain-table index `0..=82`
@@ -161,7 +165,7 @@ impl SocRadio {
         poke(AGC_RX_FORCE_REG, peek(AGC_RX_FORCE_REG) | 1);
         poke(GAIN, (peek(GAIN) & 0x003F_FFFF) | self.held_gain);
         poke(PBUS_STATUS_REG, peek(PBUS_STATUS_REG) | 0xC000);
-        Delay::new().delay_micros(2);
+        Delay::new().delay_micros(PBUS_LATCH_SETTLE_US);
         Ok(())
     }
 
@@ -184,7 +188,7 @@ impl SocRadio {
         }
         self.held_gain = 0;
         poke(GAIN, peek(GAIN) & 0x003F_FFFF);
-        Delay::new().delay_micros(2);
+        Delay::new().delay_micros(PBUS_LATCH_SETTLE_US);
     }
 
     /// Forces a raw RX gain-table selector index in `0..=82` (`0` = minimum gain,

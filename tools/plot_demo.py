@@ -3,12 +3,16 @@
 
 Reads real waveform/constellation/spectrum/CIR arrays exported by `cargo xtask demo`
 (`target/demo_data.json`) alongside verified silicon benchmark tables and renders
-three publication-grade 300 DPI PNG figures in `docs/plots/`:
+seven publication-grade 300 DPI PNG figures in `docs/plots/`:
 
-  1. `waveforms_4panel.png` — 2x2 real-crate signal gallery (OFDM 64-QAM, CSS SF10,
-                              4-protocol FDM, Zadoff-Chu ZC-256 Radar CIR)
-  2. `dsp_speedup.png`      — ESP32-S3 240 MHz Scalar vs. 128-bit PIE SIMD timings
-  3. `rf_envelope.png`      — Link goodput vs. SNR envelope & bidirectional RTT ladder
+  1. `waveforms_4panel.png`  — 2x2 real-crate signal gallery (OFDM 64-QAM, CSS SF10,
+                               4-protocol FDM, Zadoff-Chu ZC-256 Radar CIR)
+  2. `dsp_speedup.png`       — ESP32-S3 240 MHz Scalar vs. 128-bit PIE SIMD timings
+  3. `rf_envelope.png`       — Link goodput vs. SNR envelope & before/after RTT ladder
+  4. `fec_css_waterfalls.png`— K=7 Viterbi BER & CSS SF8/9/10 AWGN waterfalls
+  5. `rf_tuning_map.png`     — RF synthesizer LO coverage & 2.4 GHz ISM band map
+  6. `sram_dma_map.png`      — ESP32-S3 DRAM/DMA bank map & before/after .bss headroom
+  7. `ota_before_after.png`  — Head-to-head live silicon before vs. after comparison
 
 Usage:
   cargo xtask demo --plot
@@ -558,7 +562,7 @@ def plot_dsp_speedup(out_path: Path) -> None:
         0.04,
         0.02,
         "HW AES-128: 2.42 us/block (0 SW AES syms)  |  "
-        "PIE HARQ Chase Combine (2,048 LLRs): 3.1 us  |  80 MS/s RTSA: 14,493 sw/s",
+        "PIE HARQ Chase Combine (2,048 LLRs): 3.0 us  |  80 MS/s RTSA: 15,006 sw/s",
         ha="left",
         fontsize=7.7,
         fontfamily="monospace",
@@ -700,9 +704,9 @@ def plot_rf_envelope(data: dict[str, Any], out_path: Path) -> None:
     add_panel_title(ax1, "a", "Closed 13-Tier MCS Pareto Frontier (37 dB Span)")
     add_badge(
         ax1,
-        "Live 2x ESP32-S3 OTA (post-ref med):\n"
-        "MSK-4M 366k (pk 463k) | 64Q 314k (22.3dB)\n"
-        "16Q 300k (pk 319k) | CSS SF10 -10.8 dB",
+        "Live 2x ESP32-S3 OTA (current):\n"
+        "MSK-4M 360-410k (pk 463k) | 64Q 361-381k\n"
+        "16Q 296-337k (99.5-100%) | SF10 -17.2 dB",
         x=0.98,
         y=0.035,
         ha="right",
@@ -710,66 +714,139 @@ def plot_rf_envelope(data: dict[str, Any], out_path: Path) -> None:
         fontsize=6.2,
     )
 
-    # --- Panel b: Bidirectional Round-Trip Time (RTT) Ladder ---
+    # --- Panel b: Bidirectional RTT Latency Ladder (Before vs. After in same graph) ---
     style_axes(ax2)
-    protos = [
-        "CC2510 TURBO-10M\n(10 Mbps, 1024w*)",
-        "CC2510 TURBO-10M\n(10 Mbps, post-ref)",
-        "CC2510 TURBO-4M\n(4 Mbps, 98.6% PDR*)",
-        "CC2510 TURBO-2M\n(2 Mbps, 98.8% PDR*)",
-        "Nordic ESB 1M\n(1,038/s, post-ref)",
-        "IEEE 802.15.4 Zigbee\n(250 kbps Imm-ACK*)",
+    # Rows: (label, before_range_or_None, after_range, after_note)
+    rtt_rows: list[tuple[str, tuple[float, float] | None, tuple[float, float], str]] = [
+        (
+            "CC2510 TURBO-10M\n(10 Mbps, native 40M)",
+            (342.0, 417.0),
+            (291.0, 328.0),
+            "291-328 us (2,514/s)",
+        ),
+        (
+            "CC2510 TURBO-4M\n(4 Mbps, 98.6% PDR*)",
+            None,
+            (570.0, 718.0),
+            "570-718 us*",
+        ),
+        (
+            "CC2510 TURBO-2M\n(2 Mbps, 98.8% PDR*)",
+            None,
+            (816.0, 943.0),
+            "816-943 us*",
+        ),
+        (
+            "Nordic ESB 1M\n(1,103/s, 99.9% ACK)",
+            (849.0, 925.0),
+            (852.0, 885.0),
+            "852-885 us (1,103/s)",
+        ),
+        (
+            "IEEE 802.15.4 Zigbee\n(22-127 B, 100% ACK)",
+            (3220.0, 4580.0),
+            (2560.0, 5950.0),
+            "2.56-5.95 ms (full MTU)",
+        ),
     ]
-    min_rtt_us = np.array([315.0, 341.0, 570.0, 816.0, 849.0, 4010.0])
-    avg_rtt_us = np.array([315.0, 423.0, 718.0, 943.0, 931.0, 5070.0])
-    y = np.arange(len(protos))
+    y = np.arange(len(rtt_rows), dtype=float)
+    before_labeled = False
+    after_labeled = False
 
-    ax2.hlines(y, min_rtt_us, avg_rtt_us, color=NAVY, linewidth=2.6, alpha=0.75, zorder=3)
-    ax2.scatter(
-        min_rtt_us,
-        y,
-        s=58,
-        color=TEAL,
-        edgecolors="#FFFFFF",
-        linewidths=0.8,
-        zorder=5,
-        label="Min RTT (us)",
-    )
-    ax2.scatter(
-        avg_rtt_us,
-        y,
-        s=50,
-        color=CORAL,
-        marker="s",
-        edgecolors="#FFFFFF",
-        linewidths=0.8,
-        zorder=5,
-        label="Avg / 51B RTT (us)",
-    )
+    for idx, (_lbl, before_rng, after_rng, after_note) in enumerate(rtt_rows):
+        if before_rng is not None:
+            y_bef = float(idx) - 0.16
+            y_aft = float(idx) + 0.16
+            b_mn, b_av = before_rng
+            ax2.hlines(
+                y_bef,
+                b_mn,
+                b_av,
+                color=SLATE,
+                linewidth=1.8,
+                linestyle="--",
+                alpha=0.75,
+                zorder=2,
+            )
+            ax2.scatter(
+                [b_mn, b_av],
+                [y_bef, y_bef],
+                s=34,
+                facecolors="#FFFFFF",
+                edgecolors=SLATE,
+                linewidths=1.2,
+                zorder=4,
+                label="Before (ea9a2e0)" if not before_labeled else None,
+            )
+            before_labeled = True
+            bef_txt = (
+                f"{b_mn / 1000.0:.2f}-{b_av / 1000.0:.2f} ms (22-51 B)"
+                if b_av >= 2000.0
+                else f"{b_mn:.0f}-{b_av:.0f} us"
+            )
+            ax2.text(
+                b_av * 1.11,
+                y_bef,
+                bef_txt,
+                va="center",
+                ha="left",
+                fontsize=7.1,
+                fontfamily="monospace",
+                color=SLATE,
+            )
+        else:
+            y_aft = float(idx)
 
-    for idx, (mn, av) in enumerate(zip(min_rtt_us, avg_rtt_us, strict=True)):
-        label = f"{mn:.0f} us" if mn == av else f"{mn:.0f}-{av:.0f} us"
+        a_mn, a_av = after_rng
+        ax2.hlines(y_aft, a_mn, a_av, color=NAVY, linewidth=2.6, alpha=0.82, zorder=3)
+        ax2.scatter(
+            [a_mn],
+            [y_aft],
+            s=54,
+            color=TEAL,
+            edgecolors="#FFFFFF",
+            linewidths=0.8,
+            zorder=5,
+            label="After: Min RTT" if not after_labeled else None,
+        )
+        ax2.scatter(
+            [a_av],
+            [y_aft],
+            s=46,
+            color=CORAL,
+            marker="s",
+            edgecolors="#FFFFFF",
+            linewidths=0.8,
+            zorder=5,
+            label="After: Avg / Max-MTU" if not after_labeled else None,
+        )
+        after_labeled = True
         ax2.text(
-            av * 1.11,
-            idx,
-            label,
+            a_av * 1.11,
+            y_aft,
+            after_note,
             va="center",
             ha="left",
-            fontsize=7.9,
+            fontsize=7.5,
+            fontweight="bold",
             fontfamily="monospace",
             color=INK,
         )
 
     ax2.set_xscale("log")
-    ax2.set_xlim(220.0, 18000.0)
+    ax2.set_xlim(210.0, 46000.0)
     ax2.set_yticks(y)
-    ax2.set_yticklabels(protos, fontsize=8.0, color=INK)
+    ax2.set_yticklabels([r[0] for r in rtt_rows], fontsize=7.8, color=INK)
     ax2.invert_yaxis()
     ax2.set_xlabel("Bidirectional Round-Trip Latency (microseconds, log scale)")
     ax2.legend(
-        loc="upper right", frameon=True, facecolor="#FFFFFF", edgecolor=BADGE_EDGE, fontsize=7.8
+        loc="upper right",
+        frameon=True,
+        facecolor="#FFFFFF",
+        edgecolor=BADGE_EDGE,
+        fontsize=7.2,
     )
-    add_panel_title(ax2, "b", "Interoperable Protocol RTT Latency Ladder")
+    add_panel_title(ax2, "b", "Protocol RTT Latency Ladder (Before vs. After)")
 
     fig.tight_layout(rect=(0.01, 0.01, 0.99, 0.895), w_pad=2.4)
     fig.savefig(out_path, dpi=300)
@@ -1057,7 +1134,7 @@ def plot_rf_tuning_map(out_path: Path) -> None:
             ax1.text(
                 f_hi + 12.0,
                 y_pos,
-                "70 MHz single-shot RTSA (14,493 sweeps/s)",
+                "70 MHz single-shot RTSA (15,006 sweeps/s)",
                 ha="left",
                 va="center",
                 fontsize=7.9,
@@ -1300,39 +1377,78 @@ def plot_sram_dma_map(out_path: Path) -> None:
     )
     add_panel_title(ax_mem, "a", "ESP32-S3 DRAM & IQ DMA Map")
 
-    # --- Panel b: Post-Refactor ELF .bss Usage vs BANK0 (all 20 S3 ELFs) ---
+    # --- Panel b: Before (ea9a2e0) vs. After Static .bss Usage Across All 20 S3 ELFs ---
     style_axes(ax_bss)
-    # Exact post-refactor values from docs/BENCHMARKS.md Section 7 (BANK0 = 0x3FCB_0000,
+    # Exact values from docs/BENCHMARKS.md Section 7 (BANK0 = 0x3FCB_0000,
     # DRAM static base = 0x3FC8_8000 -> total budget below BANK0 = 160 KiB = 163,840 B).
+    # Tuple: (binary, current_free_bytes, baseline_ea9a2e0_free_bytes)
     bank0_budget_kib = 160.0
     elf_headroom_b = [
-        ("multich_rx", 2_270),
-        ("ofdm_turbo_tx", 3_514),
-        ("ofdm_turbo_rx", 3_922),
-        ("bridge", 12_526),
-        ("link_node", 14_518),
-        ("link_peer", 14_614),
-        ("cc2510_rx", 18_638),
-        ("multich_tx", 44_494),
-        ("css_deep_rx", 49_454),
-        ("ble_sniffer", 76_978),
-        ("esb_ptx", 109_954),
-        ("esb_prx", 110_054),
-        ("scan_rtsa", 114_830),
-        ("cc2510_ping / pong", 124_386),
-        ("radar_resp", 125_674),
-        ("radar_init", 134_178),
-        ("cc2510_tx", 138_202),
-        ("zigbee_peer", 139_834),
-        ("css_deep_tx", 141_438),
+        ("multich_rx", 2_270, 3_330),
+        ("ofdm_turbo_tx", 3_514, 462),
+        ("ofdm_turbo_rx", 3_922, 898),
+        ("bridge", 12_526, 13_678),
+        ("link_node", 14_518, 1_982),
+        ("link_peer", 14_614, 2_062),
+        ("cc2510_rx", 18_638, 19_714),
+        ("multich_tx", 44_494, 7_778),
+        ("css_deep_rx", 49_454, 2_574),
+        ("ble_sniffer", 76_978, 77_122),
+        ("esb_ptx", 109_954, 109_958),
+        ("esb_prx", 110_054, 110_058),
+        ("scan_rtsa", 114_830, 119_774),
+        ("cc2510_ping / pong", 124_386, 117_086),
+        ("radar_resp", 125_674, 125_706),
+        ("radar_init", 134_178, 134_162),
+        ("cc2510_tx", 138_202, 138_202),
+        ("zigbee_peer", 139_834, 139_970),
+        ("css_deep_tx", 141_438, 141_574),
     ]
     names = [e[0] for e in elf_headroom_b]
     free_kib = np.array([e[1] / 1024.0 for e in elf_headroom_b])
+    base_free_kib = np.array([e[2] / 1024.0 for e in elf_headroom_b])
     used_kib = bank0_budget_kib - free_kib
+    base_used_kib = bank0_budget_kib - base_free_kib
+    delta_free_kib = free_kib - base_free_kib
+    reclaimed_kib = np.maximum(delta_free_kib, 0.0)
+    added_kib = np.maximum(-delta_free_kib, 0.0)
+    shared_used_kib = np.minimum(used_kib, base_used_kib)
     colors = [CORAL if f < 5.0 else (AMBER if f < 25.0 else TEAL) for f in free_kib]
     y = np.arange(len(names))
 
-    ax_bss.barh(y, used_kib, height=0.68, color=colors, alpha=0.86, edgecolor="#FFFFFF", zorder=3)
+    ax_bss.barh(
+        y,
+        shared_used_kib,
+        height=0.68,
+        color=colors,
+        alpha=0.88,
+        edgecolor="#FFFFFF",
+        zorder=3,
+    )
+    ax_bss.barh(
+        y,
+        added_kib,
+        left=shared_used_kib,
+        height=0.68,
+        color="#FCA5A5",
+        alpha=0.95,
+        edgecolor=CORAL,
+        linewidth=0.75,
+        hatch="\\\\\\",
+        zorder=4,
+    )
+    ax_bss.barh(
+        y,
+        reclaimed_kib,
+        left=used_kib,
+        height=0.68,
+        color="#CBD5E1",
+        alpha=0.65,
+        edgecolor=SLATE,
+        linewidth=0.7,
+        hatch="///",
+        zorder=2,
+    )
     ax_bss.axvline(bank0_budget_kib, color=CORAL, linewidth=1.6, linestyle="--", zorder=5)
     ax_bss.text(
         bank0_budget_kib + 1.8,
@@ -1345,48 +1461,359 @@ def plot_sram_dma_map(out_path: Path) -> None:
         color=CORAL,
     )
 
-    for idx, (u, f) in enumerate(zip(used_kib, free_kib, strict=True)):
-        label = f"+{f:.1f} KiB free"
-        if u > 135.0:
+    for idx, (u, f, d_free, rec) in enumerate(
+        zip(used_kib, free_kib, delta_free_kib, reclaimed_kib, strict=True)
+    ):
+        delta_str = f" ({d_free:+.1f})" if abs(d_free) >= 1.0 else ""
+        label = f"+{f:.1f} KiB{delta_str}"
+        if u > 105.0:
             ax_bss.text(
-                u - 2.0,
+                min(u, base_used_kib[idx]) - 2.0,
                 idx,
                 label,
                 va="center",
                 ha="right",
-                fontsize=7.3,
+                fontsize=7.0,
                 fontfamily="monospace",
                 fontweight="bold",
                 color="#FFFFFF",
                 zorder=6,
             )
         else:
+            x_lbl = (u + rec + 2.0) if rec >= 1.0 else (u + 2.0)
             ax_bss.text(
-                u + 2.0,
+                x_lbl,
                 idx,
                 label,
                 va="center",
                 ha="left",
-                fontsize=7.3,
+                fontsize=7.0,
                 fontfamily="monospace",
-                color=INK,
+                fontweight="bold" if abs(d_free) >= 1.0 else "normal",
+                color=CORAL if d_free <= -1.0 else INK,
                 zorder=6,
             )
 
-    ax_bss.set_xlim(0.0, 186.0)
+    ax_bss.set_xlim(0.0, 192.0)
     ax_bss.set_yticks(y)
     ax_bss.set_yticklabels(names, fontsize=7.9, fontfamily="monospace", color=INK)
     ax_bss.invert_yaxis()
     ax_bss.set_xlabel("Static SRAM Used Below BANK0 (KiB from 0x3FC8_8000)")
-    add_panel_title(ax_bss, "b", "Post-Refactor Static .bss Usage Across ESP32-S3 ELFs")
+    legend_handles = [
+        patches.Patch(facecolor=TEAL, edgecolor="#FFFFFF", label="Current .bss (After)"),
+        patches.Patch(
+            facecolor="#CBD5E1",
+            edgecolor=SLATE,
+            hatch="///",
+            alpha=0.75,
+            label="Reclaimed vs. ea9a2e0 (+KiB)",
+        ),
+        patches.Patch(
+            facecolor="#FCA5A5",
+            edgecolor=CORAL,
+            hatch="\\\\\\",
+            alpha=0.95,
+            label="Added vs. ea9a2e0 (-KiB)",
+        ),
+    ]
+    ax_bss.legend(
+        handles=legend_handles,
+        loc="lower right",
+        bbox_to_anchor=(0.99, 0.23),
+        frameon=True,
+        facecolor="#FFFFFF",
+        edgecolor=BADGE_EDGE,
+        fontsize=7.1,
+    )
+    add_panel_title(ax_bss, "b", "Static .bss Usage vs. BANK0 (Before ea9a2e0 vs. After)")
 
     fig.tight_layout(rect=(0.01, 0.01, 0.99, 0.91), w_pad=1.8)
     fig.savefig(out_path, dpi=300)
     plt.close(fig)
 
 
+def plot_ota_before_after(out_path: Path) -> None:
+    """Render Figure 7: Head-to-head live silicon Before (ea9a2e0) vs. After comparison."""
+    fig, axes = plt.subplots(2, 2, figsize=(12.4, 8.2))
+    fig.suptitle(
+        "Live Silicon Verification: Baseline (ea9a2e0) vs. Current Build",
+        x=0.04,
+        y=0.985,
+        ha="left",
+        fontsize=13.0,
+        fontweight="bold",
+        color=INK,
+    )
+    fig.text(
+        0.04,
+        0.952,
+        "Strict head-to-head measurements on paired ESP32-S3-N8R2 and classic ESP32-D0WD boards "
+        "(native 40 MS/s RX, whole-lap CCOUNT overruns, non-inverted 0..82 gain)",
+        ha="left",
+        fontsize=8.6,
+        color=MUTED,
+    )
+
+    # --- Panel a: Live Throughput & Frame-Rate Speedups (Before vs. After) ---
+    ax = axes[0, 0]
+    style_axes(ax)
+    tp_rows = [
+        ("CSS SF10\n(fps)", 2.5, 11.4),
+        ("link SACK 64Q\n(kbps)", 38.0, 88.0),
+        ("link SACK 16Q\n(kbps)", 38.5, 88.0),
+        ("TURBO-10M\n(RTT/s)", 1293.0, 2514.0),
+        ("OFDM-64Q Turbo\n(kbps)", 314.0, 371.0),
+        ("Nordic ESB\n(ack/s)", 1051.0, 1103.0),
+        ("RTSA 80M\n(sw/s)", 14493.0, 15006.0),
+    ]
+    y = np.arange(len(tp_rows))
+    h = 0.36
+    ratios = np.array([aft / bef for _, bef, aft in tp_rows])
+    ax.barh(
+        y + h / 2,
+        np.ones(len(tp_rows)),
+        height=h,
+        color=LIGHT_SLATE,
+        edgecolor=SLATE,
+        linewidth=0.6,
+        label="Before (ea9a2e0 = 1.0x)",
+        zorder=3,
+    )
+    ax.barh(
+        y - h / 2,
+        ratios,
+        height=h,
+        color=TEAL,
+        edgecolor="#0B6B61",
+        linewidth=0.6,
+        label="After (current build)",
+        zorder=3,
+    )
+    ax.axvline(1.0, color=SLATE, linewidth=0.9, linestyle=":", zorder=2)
+    for idx, ((_lbl, bef, aft), r) in enumerate(zip(tp_rows, ratios, strict=True)):
+        b_s = f"{bef:.1f}" if bef < 10 else f"{bef:,.0f}"
+        a_s = f"{aft:.1f}" if aft < 20 else f"{aft:,.0f}"
+        ax.text(
+            r + 0.08,
+            idx - h / 2,
+            f"{r:.2f}x ({b_s} -> {a_s})",
+            va="center",
+            ha="left",
+            fontsize=7.5,
+            fontweight="bold",
+            fontfamily="monospace",
+            color=TEAL,
+        )
+    ax.set_xlim(0.0, 6.7)
+    ax.set_yticks(y)
+    ax.set_yticklabels([r[0] for r in tp_rows], fontsize=7.8, color=INK)
+    ax.invert_yaxis()
+    ax.set_xlabel("Relative Throughput / Rate vs. ea9a2e0 (higher is better)")
+    ax.legend(
+        loc="lower right", frameon=True, facecolor="#FFFFFF", edgecolor=BADGE_EDGE, fontsize=7.4
+    )
+    add_panel_title(ax, "a", "Live Throughput & Frame-Rate Speedups")
+
+    # --- Panel b: Packet Delivery / ACK Rate (Before vs. After, incl. same-bench A/B dips) ---
+    ax = axes[0, 1]
+    style_axes(ax)
+    # Same-bench A/B means for link_node tiers (ea9a2e0 vs HEAD, 5-6 rounds each) + full sweeps.
+    pdr_rows = [
+        ("Zigbee 111-127 B", 0.0, 100.0, False),
+        ("FDM BLE ch39", 19.3, 99.3, False),
+        ("FDM Zigbee ch25", 32.1, 98.5, False),
+        ("FDM CC2510", 88.9, 99.5, False),
+        ("link CSS-SF7 (A/B)", 32.0, 80.0, False),
+        ("TURBO-10M PDR", 77.7, 95.1, False),
+        ("Nordic ESB ACK", 99.8, 99.9, False),
+        ("link OFDM-16Q (A/B)", 87.1, 81.6, True),
+        ("link OFDM-QPSK (A/B)", 80.9, 77.8, True),
+        ("link OFDM-64Q (A/B)", 76.6, 68.3, True),
+        ("link CSS-SF8 (A/B)", 32.5, 27.1, True),
+    ]
+    y = np.arange(len(pdr_rows))
+    h = 0.37
+    ax.barh(
+        y + h / 2,
+        [r[1] for r in pdr_rows],
+        height=h,
+        color=LIGHT_SLATE,
+        edgecolor=SLATE,
+        linewidth=0.55,
+        label="Before (ea9a2e0)",
+        zorder=3,
+    )
+    aft_cols = [AMBER if r[3] else TEAL for r in pdr_rows]
+    ax.barh(
+        y - h / 2,
+        [r[2] for r in pdr_rows],
+        height=h,
+        color=aft_cols,
+        edgecolor="#0F172A",
+        linewidth=0.4,
+        label="After (amber = A/B dip/var)",
+        zorder=3,
+    )
+    for idx, (_lbl, bef, aft, is_dip) in enumerate(pdr_rows):
+        txt = f"{aft:.1f}% ({aft - bef:+.1f}pp)"
+        col = AMBER if is_dip else TEAL
+        ax.text(
+            aft + 1.8,
+            idx - h / 2,
+            txt,
+            va="center",
+            ha="left",
+            fontsize=6.9,
+            fontweight="bold",
+            fontfamily="monospace",
+            color=col,
+        )
+        if bef == 0.0:
+            ax.text(
+                1.8,
+                idx + h / 2,
+                "0.0% (cliff)",
+                va="center",
+                ha="left",
+                fontsize=6.7,
+                fontfamily="monospace",
+                color=CORAL,
+            )
+    ax.set_xlim(0.0, 152.0)
+    ax.set_yticks(y)
+    ax.set_yticklabels([r[0] for r in pdr_rows], fontsize=7.2, color=INK)
+    ax.invert_yaxis()
+    ax.set_xlabel("Packet Delivery / ACK Rate (%)")
+    ax.legend(
+        loc="lower right", frameon=True, facecolor="#FFFFFF", edgecolor=BADGE_EDGE, fontsize=6.9
+    )
+    add_panel_title(ax, "b", "Packet Delivery Rate (Gains & Open A/B Dips)")
+
+    # --- Panel c: Stall, Drop & Latency Reductions (Before = 100% vs. After Residual) ---
+    ax = axes[1, 0]
+    style_axes(ax)
+    red_rows = [
+        ("CSS SF10 qdrop\n(Core 1 stalls)", 0.0, "29,286 -> 0 (-100%)", TEAL),
+        ("ESP32 DECT\nSPSC drops/10s", 0.0, "19 -> 0 (-100%)", TEAL),
+        ("TURBO-10M\navg RTT (us)", 78.7, "417 -> 328 us (-21%)", NAVY),
+        ("TURBO-10M\nmin RTT (us)", 85.1, "342 -> 291 us (-15%)", NAVY),
+        ("Nordic ESB\navg RTT (us)", 95.7, "925 -> 885 us (-4.3%)", NAVY),
+    ]
+    y = np.arange(len(red_rows))
+    h = 0.36
+    ax.barh(
+        y + h / 2,
+        np.full(len(red_rows), 100.0),
+        height=h,
+        color=LIGHT_SLATE,
+        edgecolor=SLATE,
+        linewidth=0.6,
+        label="Before (ea9a2e0 = 100%)",
+        zorder=3,
+    )
+    ax.barh(
+        y - h / 2,
+        [r[1] for r in red_rows],
+        height=h,
+        color=[r[3] for r in red_rows],
+        edgecolor="#0F172A",
+        linewidth=0.45,
+        label="After (lower = better)",
+        zorder=3,
+    )
+    ax.axvline(100.0, color=SLATE, linewidth=0.9, linestyle=":", zorder=2)
+    for idx, (_lbl, aft_pct, note, col) in enumerate(red_rows):
+        ax.text(
+            max(aft_pct, 2.0) + 2.2,
+            idx - h / 2,
+            note,
+            va="center",
+            ha="left",
+            fontsize=7.3,
+            fontweight="bold",
+            fontfamily="monospace",
+            color=col,
+        )
+    ax.set_xlim(0.0, 178.0)
+    ax.set_yticks(y)
+    ax.set_yticklabels([r[0] for r in red_rows], fontsize=7.6, color=INK)
+    ax.invert_yaxis()
+    ax.set_xlabel("Residual vs. Baseline (%, lower is better)")
+    ax.legend(
+        loc="upper right", frameon=True, facecolor="#FFFFFF", edgecolor=BADGE_EDGE, fontsize=7.2
+    )
+    add_badge(
+        ax,
+        "CSS SF10 prod. floor:\n-16.8 -> -17.2 dB (-0.4 dB)\namp=1: 2/4 -> 32-44 OK",
+        x=0.98,
+        y=0.76,
+        ha="right",
+        va="top",
+        fontsize=6.7,
+    )
+    add_panel_title(ax, "c", "Stall, Drop & Latency Reductions")
+
+    # --- Panel d: 3-Stage Breakthrough — Native 40 MS/s CC2510 TURBO-10M ---
+    ax = axes[1, 1]
+    style_axes(ax)
+    stages = [
+        "Baseline\n(ea9a2e0)\n80 MS/s",
+        "Phase 1\n(7f790c5)\n80M IRAM",
+        "Current\n(Native 40M)\nRATE_40M",
+    ]
+    rtts = [1293.0, 1829.0, 2514.0]
+    notes = [
+        "1,293 RTT/s\n77.7% PDR\n342 us min",
+        "1,829 RTT/s\n91.0% PDR\n833 lap ovr/5s",
+        "2,514 RTT/s\n95.1% PDR\n0-3 lap ovr/5s",
+    ]
+    x = np.arange(len(stages))
+    bar_cols = [LIGHT_SLATE, NAVY, TEAL]
+    ax.bar(x, rtts, width=0.52, color=bar_cols, edgecolor="#0F172A", linewidth=0.6, zorder=3)
+    ax.axhline(
+        1629.0,
+        color=AMBER,
+        linewidth=1.5,
+        linestyle="--",
+        zorder=4,
+        label="Pre-refactor 80 MS/s peak (1,629 RTT/s)",
+    )
+    for idx, (val, note, col) in enumerate(zip(rtts, notes, bar_cols, strict=True)):
+        txt_col = INK if idx == 0 else col
+        ax.text(
+            idx,
+            val + 80.0,
+            note,
+            ha="center",
+            va="bottom",
+            fontsize=7.5,
+            fontweight="bold",
+            fontfamily="monospace",
+            color=txt_col,
+            bbox={
+                "boxstyle": "round,pad=0.2",
+                "facecolor": PANEL_BG,
+                "edgecolor": "none",
+                "alpha": 0.92,
+            },
+            zorder=6,
+        )
+    ax.set_ylim(0.0, 3250.0)
+    ax.set_xticks(x)
+    ax.set_xticklabels(stages, fontsize=8.0, color=INK)
+    ax.set_ylabel("Completed RTT Exchanges / sec")
+    ax.legend(
+        loc="upper left", frameon=True, facecolor="#FFFFFF", edgecolor=BADGE_EDGE, fontsize=7.4
+    )
+    add_panel_title(ax, "d", "CC2510 TURBO-10M Progression (+94% vs. Baseline)")
+
+    fig.tight_layout(rect=(0.01, 0.01, 0.99, 0.935), h_pad=2.1, w_pad=2.3)
+    fig.savefig(out_path, dpi=300)
+    plt.close(fig)
+
+
 def main() -> int:
-    """Parse CLI args and render all six scientific figures."""
+    """Parse CLI args and render all seven scientific figures."""
     parser = argparse.ArgumentParser(description="Render esp32-sdr-rs scientific RF figures.")
     parser.add_argument("--data", type=Path, required=True, help="Path to demo_data.json")
     parser.add_argument(
@@ -1411,13 +1838,15 @@ def main() -> int:
     p4 = args.out_dir / "fec_css_waterfalls.png"
     p5 = args.out_dir / "rf_tuning_map.png"
     p6 = args.out_dir / "sram_dma_map.png"
+    p7 = args.out_dir / "ota_before_after.png"
     plot_waveforms_4panel(data, p1, ota_data=ota_data)
     plot_dsp_speedup(p2)
     plot_rf_envelope(data, p3)
     plot_fec_css_waterfalls(data, p4)
     plot_rf_tuning_map(p5)
     plot_sram_dma_map(p6)
-    rendered = ", ".join(p.name for p in (p1, p2, p3, p4, p5, p6))
+    plot_ota_before_after(p7)
+    rendered = ", ".join(p.name for p in (p1, p2, p3, p4, p5, p6, p7))
     print(f"Rendered: {rendered} -> {args.out_dir}")
     return 0
 
