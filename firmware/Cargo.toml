@@ -1,0 +1,183 @@
+[package]
+name = "esp32-sdr-fw"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+name = "esp32_sdr_fw"
+path = "src/lib.rs"
+
+[features]
+default = []
+
+# SoC HAL targets (select exactly one)
+esp32 = [
+    "esp-hal/esp32",
+    "esp-phy/esp32",
+    "esp-bootloader-esp-idf/esp32",
+]
+esp32s3 = [
+    "esp-hal/esp32s3",
+    "esp-phy/esp32s3",
+    "esp-bootloader-esp-idf/esp32s3",
+]
+
+# Explicit compile-time opt-in for RF transmission (disabled by default: RX-only).
+# Enabling this feature allows transmitting across the SoC RF PLL range; compliance
+# with local RF regulations, band plans, and power limits is the operator's responsibility.
+tx = []
+
+# Optional native USB-Serial-JTAG transport for the `bridge` binary (~3-6 Mbps).
+bridge-usb-jtag = []
+
+# --- Classic ESP32 (ESP32-D0WD) examples (RX-only) ---
+
+[[bin]]
+name = "esp32_esb_rx"
+path = "src/bin/esp32_esb_rx.rs"
+required-features = ["esp32"]
+
+[[bin]]
+name = "esp32_dect_rx"
+path = "src/bin/esp32_dect_rx.rs"
+required-features = ["esp32"]
+
+# --- ESP32-S3 RX-capable examples (work RX-only; gain optional TX/ACK with `--features tx`) ---
+
+[[bin]]
+name = "esb_prx"
+path = "src/bin/esb_prx.rs"
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "cc2510_rx"
+path = "src/bin/cc2510_rx.rs"
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "scan_rtsa"
+path = "src/bin/scan_rtsa.rs"
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "zigbee_peer"
+path = "src/bin/zigbee_peer.rs"
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "ble_sniffer"
+path = "src/bin/ble_sniffer.rs"
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "css_deep_rx"
+path = "src/bin/css_deep_rx.rs"
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "multich_rx"
+path = "src/bin/multich_rx.rs"
+required-features = ["esp32s3"]
+
+[[bin]]
+name = "bridge"
+path = "src/bin/bridge.rs"
+required-features = ["esp32s3"]
+
+# --- ESP32-S3 active TX / transceiver examples (require `--features esp32s3,tx`) ---
+
+[[bin]]
+name = "esb_ptx"
+path = "src/bin/esb_ptx.rs"
+required-features = ["esp32s3", "tx"]
+
+[[bin]]
+name = "cc2510_tx"
+path = "src/bin/cc2510_tx.rs"
+required-features = ["esp32s3", "tx"]
+
+[[bin]]
+name = "cc2510_ping"
+path = "src/bin/cc2510_ping.rs"
+required-features = ["esp32s3", "tx"]
+
+[[bin]]
+name = "cc2510_pong"
+path = "src/bin/cc2510_pong.rs"
+required-features = ["esp32s3", "tx"]
+
+[[bin]]
+name = "link_node"
+path = "src/bin/link_node.rs"
+required-features = ["esp32s3", "tx"]
+
+[[bin]]
+name = "link_peer"
+path = "src/bin/link_peer.rs"
+required-features = ["esp32s3", "tx"]
+
+[[bin]]
+name = "ofdm_turbo_rx"
+path = "src/bin/ofdm_turbo_rx.rs"
+required-features = ["esp32s3", "tx"]
+
+[[bin]]
+name = "ofdm_turbo_tx"
+path = "src/bin/ofdm_turbo_tx.rs"
+required-features = ["esp32s3", "tx"]
+
+[[bin]]
+name = "css_deep_tx"
+path = "src/bin/css_deep_tx.rs"
+required-features = ["esp32s3", "tx"]
+
+[[bin]]
+name = "multich_tx"
+path = "src/bin/multich_tx.rs"
+required-features = ["esp32s3", "tx"]
+
+[[bin]]
+name = "radar_init"
+path = "src/bin/radar_init.rs"
+required-features = ["esp32s3", "tx"]
+
+[[bin]]
+name = "radar_resp"
+path = "src/bin/radar_resp.rs"
+required-features = ["esp32s3", "tx"]
+
+[dependencies]
+sdr-core = { path = "../crates/sdr-core" }
+sdr-ble = { path = "../crates/sdr-ble" }
+sdr-bridge = { path = "../crates/sdr-bridge" }
+sdr-cc2510 = { path = "../crates/sdr-cc2510" }
+sdr-dect = { path = "../crates/sdr-dect" }
+sdr-esb = { path = "../crates/sdr-esb" }
+sdr-link = { path = "../crates/sdr-link", features = ["crypto-ccm"] }
+sdr-radar = { path = "../crates/sdr-radar" }
+sdr-zigbee = { path = "../crates/sdr-zigbee" }
+esp-hal = { version = "1", features = ["unstable"] }
+esp-phy = { version = ">=0.1, <1" }
+esp-bootloader-esp-idf = { version = ">=0.4, <1" }
+static_cell = "2"
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+module_name_repetitions = "allow"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

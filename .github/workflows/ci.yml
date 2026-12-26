@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-host:
+    name: Host Rust (fmt, clippy, test, doc)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Clippy (all features)
+        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+      - name: Clippy (sdr-link without crypto-ccm)
+        run: cargo clippy -p sdr-link --no-default-features --all-targets -- -D warnings
+      - name: Unit and integration tests (all features)
+        run: cargo test --workspace --all-features
+      - name: Unit tests (sdr-link without crypto-ccm)
+        run: cargo test -p sdr-link --no-default-features
+      - name: Rustdoc
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --all-features --no-deps
+      - name: Zero-hardware RF protocol demo
+        run: cargo xtask demo
+
+  python-tools:
+    name: Python Tools (uv, ruff, mypy, pytest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tools
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Install dependencies from lockfile
+        run: uv sync --locked
+      - name: Ruff lint
+        run: uv run ruff check .
+      - name: Ruff format check
+        run: uv run ruff format --check .
+      - name: Mypy type check
+        run: uv run mypy sdr_bridge.py plot_demo.py tests
+      - name: Pytest
+        run: uv run pytest
+
+  firmware-xtensa:
+    name: Firmware Xtensa Cross-Check (ESP32 & ESP32-S3)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install espup and Xtensa toolchain
+        run: |
+          cargo install espup --locked
+          espup install --targets esp32,esp32s3 --export-file "$HOME/export-esp.sh"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: firmware -> target
+      - name: Check firmware formatting
+        run: |
+          source "$HOME/export-esp.sh"
+          cd firmware && cargo +esp fmt --check
+      - name: Clippy ESP32 (RX-only bins)
+        run: |
+          source "$HOME/export-esp.sh"
+          cd firmware && cargo +esp clippy --release --target xtensa-esp32-none-elf --no-default-features --features esp32 --bins -- -D warnings
+      - name: Clippy ESP32-S3 (RX-only bins)
+        run: |
+          source "$HOME/export-esp.sh"
+          cd firmware && cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3 --bins -- -D warnings
+      - name: Clippy ESP32-S3 (+tx bins)
+        run: |
+          source "$HOME/export-esp.sh"
+          cd firmware && cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx --bins -- -D warnings
+      - name: Clippy ESP32-S3 (bridge +usb-jtag)
+        run: |
+          source "$HOME/export-esp.sh"
+          cd firmware && cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-jtag --bin bridge -- -D warnings

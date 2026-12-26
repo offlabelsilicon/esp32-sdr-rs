@@ -1,0 +1,12 @@
+[target.xtensa-esp32-none-elf]
+rustflags = ["-C", "link-arg=-nostartfiles", "-C", "link-arg=-Tlinkall.x"]
+
+[target.xtensa-esp32s3-none-elf]
+rustflags = ["-C", "link-arg=-nostartfiles", "-C", "link-arg=-Tlinkall.x"]
+
+[env]
+# Support classic ESP32 rev v1.0 (default in esp-hal is 300 / v3.0) and ESP32-S3 rev v0.0.
+ESP_HAL_CONFIG_MIN_CHIP_REVISION = "0"
+
+[unstable]
+build-std = ["core"]

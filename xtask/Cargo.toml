@@ -1,0 +1,19 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+sdr-ble = { path = "../crates/sdr-ble" }
+sdr-cc2510 = { path = "../crates/sdr-cc2510" }
+sdr-core = { path = "../crates/sdr-core" }
+sdr-esb = { path = "../crates/sdr-esb" }
+sdr-link = { path = "../crates/sdr-link", features = ["crypto-ccm"] }
+sdr-radar = { path = "../crates/sdr-radar" }
+sdr-zigbee = { path = "../crates/sdr-zigbee" }
+
+[lints]
+workspace = true

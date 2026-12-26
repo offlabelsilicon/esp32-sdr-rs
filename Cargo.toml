@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sdr-core",
+    "crates/sdr-esb",
+    "crates/sdr-dect",
+    "crates/sdr-cc2510",
+    "crates/sdr-link",
+    "crates/sdr-ble",
+    "crates/sdr-bridge",
+    "crates/sdr-radar",
+    "crates/sdr-zigbee",
+    "xtask",
+]
+exclude = ["firmware"]
+
+[workspace.package]
+edition = "2024"
+license = "GPL-3.0-or-later"
+rust-version = "1.85"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+module_name_repetitions = "allow"
+
+[profile.dev.package.sdr-core]
+opt-level = 2
+
+[profile.dev.package.sdr-link]
+opt-level = 2
+
+[profile.dev.package.xtask]
+opt-level = 2

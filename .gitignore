@@ -1,0 +1,7 @@
+/target
+/firmware/target
+/.internal/
+/tools/.venv/
+.DS_Store
+__pycache__/
+*.pyc
