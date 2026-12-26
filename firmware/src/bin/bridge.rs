@@ -54,7 +54,7 @@ const fn default_link_cfg() -> SdrLinkEndpointConfig {
         link,
         initial_mcs: Mcs::Msk2m,
         initial_epoch: 1,
-        rx_gain_pct: Some(50),
+        rx_gain_pct: Some(37),
         tx_amp: 184,
         rx_chunk_words: 256,
     }
@@ -481,7 +481,7 @@ fn main() -> ! {
     let mut ctx = init_app(BootConfig {
         app_name: "bridge",
         freq_khz: 2_475_000,
-        rx_gain_pct: Some(50),
+        rx_gain_pct: Some(37),
         uart_baud: if cfg!(feature = "bridge-usb-jtag") {
             115_200
         } else {

@@ -352,7 +352,7 @@ class SdrBridge:
         profile_id: int = 2,
         sync16: int = 0xD391,
         net_id: int = 0x1337,
-        rx_gain: int | None = 50,
+        rx_gain: int | None = 37,
         tx_amp: int = 192,
     ) -> None:
         """Configures Port 0 (`CC2510`)."""
@@ -370,7 +370,7 @@ class SdrBridge:
         node_addr: int = 0x0012,
         mcs: int = 3,
         ack_mode: int = 1,
-        rx_gain: int | None = 50,
+        rx_gain: int | None = 37,
         tx_amp: int = 184,
     ) -> None:
         """Configures Port 1 (`sdr-link`)."""
@@ -387,7 +387,7 @@ class SdrBridge:
         pan_id: int = 0x1A2B,
         short_addr: int = 0x0001,
         auto_ack: bool = True,
-        rx_gain: int | None = 50,
+        rx_gain: int | None = 37,
         tx_amp: int = 192,
     ) -> None:
         """Configures Port 2 (`IEEE 802.15.4 / Zigbee`)."""

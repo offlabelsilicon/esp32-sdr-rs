@@ -40,7 +40,7 @@ impl Cc2510EndpointConfig {
             profile: Cc2510Profile::Turbo1m,
             sync16: DEFAULT_SYNC16,
             network_id,
-            rx_gain_pct: Some(50),
+            rx_gain_pct: Some(37),
             tx_amp: 192,
             rx_chunk_words: 256,
         }

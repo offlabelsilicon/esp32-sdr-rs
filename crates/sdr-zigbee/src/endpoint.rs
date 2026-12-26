@@ -41,7 +41,7 @@ impl ZigbeeEndpointConfig {
             short_addr,
             auto_ack: true,
             max_retries: 3,
-            rx_gain_pct: Some(50),
+            rx_gain_pct: Some(37),
             tx_amp: 192,
         }
     }

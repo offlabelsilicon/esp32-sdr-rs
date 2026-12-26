@@ -54,7 +54,7 @@ impl SdrLinkEndpointConfig {
             link: LinkConfig::fixed(net_id, node_addr, mcs, freq_khz),
             initial_mcs: mcs,
             initial_epoch: 1,
-            rx_gain_pct: Some(50),
+            rx_gain_pct: Some(37),
             tx_amp: 184,
             rx_chunk_words: 256,
         }
