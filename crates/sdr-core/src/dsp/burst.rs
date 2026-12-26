@@ -317,9 +317,9 @@ impl<const MAX_WORDS: usize> BurstExtractor<MAX_WORDS> {
         } else {
             // Track quiet DC offset and noise floor on idle blocks. Use symmetric `>> 4`
             // tracking around the steady-state noise mean, switching to fast `>> 1`
-            // downward recovery only when `noise_ema > 8 * pwr` (+9 dB, unreachable on
-            // normal 64-sample idle variance, while recovering immediately if block 0
-            // seeded inside a loud burst under high-duty TX).
+            // downward recovery only when `noise_ema > 8 * pwr` (+9 dB), avoiding fast
+            // collapse on moderate quiet dips while still recovering immediately if
+            // block 0 seeded inside a loud burst under high-duty TX.
             self.dc_i += (bi - self.dc_i) >> 4;
             self.dc_q += (bq - self.dc_q) >> 4;
             let shift = if pwr.saturating_mul(8) < self.noise_ema {
@@ -452,9 +452,11 @@ mod tests {
             false_bursts, 0,
             "noisy idle should not false-trigger BurstExtractor (got {false_bursts})"
         );
+    }
 
-        // Also verify stride=4 (64-sample OFDM burst gate) does not bias noise_ema low.
-        let mut ofdm_ext = BurstExtractor::<4_096>::new();
+    #[test]
+    fn burst_extractor_ignores_moderate_idle_dips_and_stride_switches() {
+        let mut ext = BurstExtractor::<4_096>::new();
         let ofdm_gate = BurstGateConfig {
             stride: 4,
             min_peak: 2_048,
@@ -462,18 +464,61 @@ mod tests {
             contrast_den: 2,
             hang_blocks: 2,
         };
-        let mut ofdm_false = 0usize;
-        for _ in 0..80 {
-            for slot in &mut chunk {
-                *slot = Sample::new(next_i16(), next_i16()).to_esp_iq10();
+
+        let make_block = |amp: i16| -> [u32; 256] {
+            let pos = Sample::new(amp, amp).to_esp_iq10();
+            let neg = Sample::new(-amp, -amp).to_esp_iq10();
+            let mut blk = [0u32; 256];
+            for (i, slot) in blk.iter_mut().enumerate() {
+                // Zero-DC across stride=4, stride=8, and the 64-sample DC tap.
+                *slot = if ((i >> 2) ^ (i >> 6)) & 1 == 0 {
+                    pos
+                } else {
+                    neg
+                };
             }
-            ofdm_ext.push_chunk(&chunk, ofdm_gate, |_| {
-                ofdm_false += 1;
-            });
+            blk
+        };
+
+        // Seed on steady idle noise (amp=10, pwr=12,800 at stride=4).
+        let idle = make_block(10);
+        let mut false_bursts = 0usize;
+        for _ in 0..8 {
+            ext.push_chunk(&idle, ofdm_gate, |_| false_bursts += 1);
+        }
+        // Feed 3 quiet blocks at amp=4 (pwr=2,048 = 0.16x idle = -8 dB).
+        // Under the old `pwr * 2 < noise_ema` rule this fast-decayed `noise_ema`
+        // down to 3,392 and false-triggered when idle returned to amp=10 (2.5x gate).
+        let dip = make_block(4);
+        for _ in 0..3 {
+            ext.push_chunk(&dip, ofdm_gate, |_| false_bursts += 1);
+        }
+        for _ in 0..4 {
+            ext.push_chunk(&idle, ofdm_gate, |_| false_bursts += 1);
         }
         assert_eq!(
-            ofdm_false, 0,
-            "stride=4 OFDM burst gate should not false-trigger on noisy idle (got {ofdm_false})"
+            false_bursts, 0,
+            "moderate (-8 dB) idle dip must not collapse noise_ema into a false trigger"
+        );
+
+        // Switching stride from 8 (LOW_LATENCY_ISM) to 4 (OFDM) without reset must
+        // keep detecting real bursts cleanly.
+        let mut sw = BurstExtractor::<4_096>::new();
+        let quiet_lo = make_block(2);
+        let loud = make_block(120);
+        for _ in 0..4 {
+            sw.push_chunk(&quiet_lo, BurstGateConfig::LOW_LATENCY_ISM, |_| {});
+        }
+        let mut emitted = 0usize;
+        for _ in 0..4 {
+            sw.push_chunk(&loud, ofdm_gate, |_| emitted += 1);
+        }
+        for _ in 0..4 {
+            sw.push_chunk(&quiet_lo, ofdm_gate, |_| emitted += 1);
+        }
+        assert_eq!(
+            emitted, 1,
+            "stride 8 -> 4 switch should emit the real burst"
         );
     }
 }

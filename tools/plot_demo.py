@@ -1563,7 +1563,7 @@ def plot_ota_before_after(out_path: Path) -> None:
         ("link SACK 64Q\n(kbps)", 35.0, 86.4),
         ("link SACK 16Q\n(kbps)", 44.0, 88.8),
         ("TURBO-10M\n(RTT/s)", 1293.0, 2514.0),
-        ("OFDM-64Q Turbo\n(kbps)", 314.0, 370.0),
+        ("OFDM-64Q Turbo\n(kbps)", 314.0, 369.0),
         ("Nordic ESB\n(ack/s, HEAD)", 1051.0, 1044.0),
         ("RTSA 80M\n(sw/s)", 14493.0, 15006.0),
     ]
@@ -1620,7 +1620,7 @@ def plot_ota_before_after(out_path: Path) -> None:
     # --- Panel b: Packet Delivery / ACK Rate (Before vs. After, incl. paired A/B dips) ---
     ax = axes[0, 1]
     style_axes(ax)
-    # Paired A/B means for link_node tiers (ea9a2e0 vs post-fix HEAD, 13-14 rounds) + full sweeps.
+    # Pooled ea9a2e0 baselines (510 frames/tier) vs. post-fix HEAD (390-420 frames/tier).
     pdr_rows = [
         ("Zigbee 111-127 B", 0.0, 100.0, False),
         ("FDM BLE ch39", 19.3, 99.3, False),
@@ -1629,8 +1629,8 @@ def plot_ota_before_after(out_path: Path) -> None:
         ("link CSS-SF7 (A/B)", 32.0, 80.0, False),
         ("TURBO-10M PDR", 77.7, 95.1, False),
         ("Nordic ESB ACK", 99.8, 99.9, False),
-        ("link OFDM-QPSK", 80.9, 87.2, False),
-        ("link OFDM-16Q", 82.5, 83.8, False),
+        ("link OFDM-QPSK", 84.1, 87.2, False),
+        ("link OFDM-16Q", 82.2, 83.8, False),
         ("link OFDM-64Q", 75.7, 74.3, True),
         ("link CSS-SF8", 32.5, 26.9, True),
     ]
@@ -1951,7 +1951,7 @@ def plot_sdr_link_adaptive(data: dict[str, Any], out_path: Path) -> None:
     style_axes(ax2)
     rows: list[tuple[str, float, float | None, str, str]] = [
         ("MSK-4M\n(dual-core SACK)", 385.0, None, "360-410k (pk 463k)", AMBER),
-        ("OFDM-64QAM\n(dual-core SACK+HARQ)", 370.0, 314.0, "345-394k (99-100% ACK)", TEAL),
+        ("OFDM-64QAM\n(dual-core SACK+HARQ)", 369.0, 314.0, "345-394k (99-100% ACK)", TEAL),
         ("OFDM-16QAM\n(dual-core SACK)", 316.0, None, "296-337k (99.5-100%)", TEAL),
         ("OFDM-16QAM\n(single-core SACK)", 88.8, 44.0, "58-125k (2.02x)", NAVY),
         ("OFDM-64QAM\n(single-core SACK)", 86.4, 35.0, "64-116k (2.47x)", NAVY),
