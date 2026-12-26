@@ -33,7 +33,11 @@ static LAST_CFO: AtomicI32 = AtomicI32::new(0);
 
 #[esp_hal::main]
 fn main() -> ! {
-    let mut ctx = init_app(BootConfig::telemetry("cc2510-rx", 2_475_000, Some(37)));
+    let mut ctx = init_app(BootConfig::telemetry(
+        "cc2510-rx",
+        2_475_000,
+        Some(sdr_core::DEFAULT_RX_GAIN_PCT),
+    ));
     let (mut prod, mut cons) = BURST_Q.split();
 
     let mut cpu = CpuControl::new(ctx.cpu_ctrl);

@@ -31,6 +31,6 @@ pub use modem::{
     BurstAdapter, BurstAdapterState, BurstRxModem, FskBitsTxStream, FskBytesTxStream, RxMeta,
     StreamingRxModem, TxChunk, TxModem, TxStream,
 };
-pub use radio::{Radio, RadioCaps, StreamingRadio};
+pub use radio::{DEFAULT_RX_GAIN_PCT, Radio, RadioCaps, StreamingRadio};
 pub use sample::{Sample, SampleTime};
 pub use spectrum::{ISM_BASE_KHZ, ISM_BINS, ISM_SCAN_HOPS_KHZ, Spectrum83};

@@ -34,7 +34,11 @@ static SCRATCH: ConstStaticCell<EsbScratch> = ConstStaticCell::new(EsbScratch::n
 #[esp_hal::main]
 #[allow(clippy::too_many_lines)]
 fn main() -> ! {
-    let mut ctx = init_app(BootConfig::telemetry("esb-prx", 2_424_000, Some(37)));
+    let mut ctx = init_app(BootConfig::telemetry(
+        "esb-prx",
+        2_424_000,
+        Some(sdr_core::DEFAULT_RX_GAIN_PCT),
+    ));
     ctx.radio.set_tx_wideband(true);
     let extractor = EXTRACTOR.take();
     let scratch = SCRATCH.take();

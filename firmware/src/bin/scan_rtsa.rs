@@ -19,8 +19,8 @@ use esp32_sdr_fw::hal::pie::{
     viterbi_decode_soft_pie_i8, viterbi_decode_soft_pie_s16,
 };
 use sdr_core::{
-    CodeRate, Complex32, DspAccel, ISM_BINS, LoMode, SIN256_Q15, Sample, ScalarDsp, Spectrum83,
-    ViterbiScratch, conv_encode_bytes, fft_bfp, viterbi_decode_soft,
+    CodeRate, Complex32, DEFAULT_RX_GAIN_PCT, DspAccel, ISM_BINS, LoMode, SIN256_Q15, Sample,
+    ScalarDsp, Spectrum83, ViterbiScratch, conv_encode_bytes, fft_bfp, viterbi_decode_soft,
 };
 use static_cell::ConstStaticCell;
 
@@ -220,9 +220,14 @@ fn run_dsp_microbench(uart: &mut Uart<'_, esp_hal::Blocking>) {
     );
 }
 
+#[allow(clippy::too_many_lines)]
 #[esp_hal::main]
 fn main() -> ! {
-    let mut ctx = init_app(BootConfig::telemetry("scan-rtsa", 2_406_000, Some(37)));
+    let mut ctx = init_app(BootConfig::telemetry(
+        "scan-rtsa",
+        2_406_000,
+        Some(DEFAULT_RX_GAIN_PCT),
+    ));
     run_dsp_microbench(&mut ctx.uart);
 
     // Self-test 5/6 LO divider (EU DECT Ch0 = 1897.344 MHz) & direct SDM lock on 2441 MHz.

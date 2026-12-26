@@ -204,7 +204,11 @@ fn tx_encrypted_reply(radio: &mut SocRadio, mcs: Mcs, hdr: &LinkHeader, payload:
 #[allow(clippy::too_many_lines)]
 #[esp_hal::main]
 fn main() -> ! {
-    let mut ctx = init_app(BootConfig::telemetry("ofdm-turbo-rx", 2_475_000, Some(37)));
+    let mut ctx = init_app(BootConfig::telemetry(
+        "ofdm-turbo-rx",
+        2_475_000,
+        Some(sdr_core::DEFAULT_RX_GAIN_PCT),
+    ));
     warn_example_key(&mut ctx.uart);
     let (mut prod, mut cons) = RX_RING.split();
 

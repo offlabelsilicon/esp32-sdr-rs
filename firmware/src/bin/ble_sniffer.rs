@@ -28,7 +28,11 @@ static BLE_EP: ConstStaticCell<BleEndpoint<12_288, 6_144>> =
 
 #[esp_hal::main]
 fn main() -> ! {
-    let mut ctx = init_app(BootConfig::telemetry("ble-sniffer", 2_402_000, Some(37)));
+    let mut ctx = init_app(BootConfig::telemetry(
+        "ble-sniffer",
+        2_402_000,
+        Some(sdr_core::DEFAULT_RX_GAIN_PCT),
+    ));
     let ep = BLE_EP.take();
 
     let _ = writeln!(

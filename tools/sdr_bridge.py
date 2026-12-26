@@ -48,6 +48,12 @@ class Opcode(IntEnum):
     SPECTRUM_RESP = 0xB0
 
 
+# Matches `sdr_core::DEFAULT_RX_GAIN_PCT`: targets hardware gain index 30 of 0..=82
+# on ESP32-S3 (~30 dB above minimum) to avoid close-range ADC saturation while
+# preserving clean block-floating-point FFT headroom.
+DEFAULT_RX_GAIN_PCT: int = 37
+
+
 class ProtoId(IntEnum):
     """Wire protocol identifiers supported by `sdr-bridge`."""
 
@@ -352,7 +358,7 @@ class SdrBridge:
         profile_id: int = 2,
         sync16: int = 0xD391,
         net_id: int = 0x1337,
-        rx_gain: int | None = 37,
+        rx_gain: int | None = DEFAULT_RX_GAIN_PCT,
         tx_amp: int = 192,
     ) -> None:
         """Configures Port 0 (`CC2510`)."""
@@ -370,7 +376,7 @@ class SdrBridge:
         node_addr: int = 0x0012,
         mcs: int = 3,
         ack_mode: int = 1,
-        rx_gain: int | None = 37,
+        rx_gain: int | None = DEFAULT_RX_GAIN_PCT,
         tx_amp: int = 184,
     ) -> None:
         """Configures Port 1 (`sdr-link`)."""
@@ -387,7 +393,7 @@ class SdrBridge:
         pan_id: int = 0x1A2B,
         short_addr: int = 0x0001,
         auto_ack: bool = True,
-        rx_gain: int | None = 37,
+        rx_gain: int | None = DEFAULT_RX_GAIN_PCT,
         tx_amp: int = 192,
     ) -> None:
         """Configures Port 2 (`IEEE 802.15.4 / Zigbee`)."""

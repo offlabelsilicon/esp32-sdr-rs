@@ -40,7 +40,7 @@ impl BleEndpointConfig {
             phy: BlePhyMode::Le1m,
             access_addr: ADV_ACCESS_ADDR,
             crc_init: ADV_CRC_INIT,
-            rx_gain_pct: Some(37),
+            rx_gain_pct: Some(sdr_core::DEFAULT_RX_GAIN_PCT),
             tx_amp: 192,
         }
     }

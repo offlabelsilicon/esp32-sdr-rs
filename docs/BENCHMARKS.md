@@ -3,14 +3,14 @@
 This document records factual measurements collected on physical ESP32-S3 and classic ESP32 hardware alongside current post-refactor build and memory verification.
 
 > **Measurement Provenance Note**
-> Every protocol across Sections 2–7 was re-verified directly on **current post-refactor** production binaries on two physical `ESP32-S3-N8R2` boards (`CC2510 TURBO-1M/10M`, `Nordic ESB 1M`, `IEEE 802.15.4 Zigbee`, `BLE LE 1M`, `Host Bridge`, `link_node`/`link_peer` 8-tier adaptive `sdr-link`, `ofdm_turbo`, `css_deep`, `4-Protocol FDM`, `80 MS/s ZC-256 Radar`, and `80 MS/s RTSA`) and one local `ESP32-D0WD` board (`esp32_dect_rx`, `esp32_esb_rx`). Only the optional `CC2510 TURBO-4M/2M` profile rows remain tagged *(pre-refactor)*.
+> Every protocol across Sections 2–7 was re-verified directly on **current** production binaries on two `ESP32-S3-N8R2` boards (`CC2510 TURBO-1M/10M`, `Nordic ESB 1M`, `IEEE 802.15.4 Zigbee`, `BLE LE 1M`, `Host Bridge`, `link_node`/`link_peer` 8-tier adaptive `sdr-link`, `ofdm_turbo`, `css_deep`, `4-Protocol FDM`, `80 MS/s ZC-256 Radar`, and `80 MS/s RTSA`) and one `ESP32-D0WD` board (`esp32_dect_rx`, `esp32_esb_rx`). Only the optional `CC2510 TURBO-4M/2M` profile rows remain tagged *(pre-refactor)*.
 
 ---
 
 ## 1. Test Hardware & Methodology
 
-- **ESP32-S3 bench:** Two generic `ESP32-S3-N8R2` development boards (`240 MHz` Xtensa LX7 dual-core, `80 MHz` QIO flash, built-in PCB/ceramic antennas, ~0.3–1.5 m benchtop spacing in an indoor lab environment).
-- **Classic ESP32 bench:** One `ESP32-D0WD` board (`240 MHz` Xtensa LX6 dual-core, no PSRAM, RX-only).
+- **ESP32-S3:** Two `ESP32-S3-N8R2` development boards (`240 MHz` Xtensa LX7 dual-core, `80 MHz` QIO flash, onboard antennas).
+- **Classic ESP32:** One `ESP32-D0WD` board (`240 MHz` Xtensa LX6 dual-core, no PSRAM, RX-only).
 - **Timing instrumentation:**
   - DSP microbenchmarks use the Xtensa `240.000 MHz` `CCOUNT` cycle counter (`4.167 ns`/cycle) averaged over repeated iterations in release LTO builds (`opt-level = 3`, `lto = "fat"`).
   - OTA round-trip time (RTT) and turnaround time use `SYSTIMER_UNIT0` (`16.000 MHz`, crystal-locked 1:1 with `16 MS/s` RX) or `CCOUNT` latched directly at the hardware DMA `WRITE_INDEX` edge.
@@ -46,7 +46,7 @@ Measured via `scan_rtsa` boot self-test comparing pure-Rust scalar fallbacks (`S
 ## 3. Wideband Spectrum Analysis & PLL Tuning (`scan_rtsa`)
 
 - **Real-time `80 MS/s` RTSA *(post-refactor)*:** Fixed LO at `2,441 MHz` with `I2C_BB_FILTER` (`0x67`) opened to `40 MHz` wideband mode (`±35 MHz` usable span, zero PLL hops) and dual-core parallel `2 x 256-pt` PIE FFTs with DRAM-resident twiddle/bit-reversal tables:
-  - Sustained sweep rate: **`15,004–15,008 sweeps/s`** (`64–65 us`/sweep = `7–8 us` DMA capture + `55–56 us` parallel FFTs on quiet bench at `37%` RX gain / `idx = 30`).
+  - Sustained sweep rate: **`15,004–15,008 sweeps/s`** (`64–65 us`/sweep = `7–8 us` DMA capture + `55–56 us` parallel FFTs at `DEFAULT_RX_GAIN_PCT = 37%` / `idx = 30`).
 - **Direct `regi2c` PLL + `5/6` LO divider (`tune_hz_direct`) *(post-refactor)*:**
   - Verified lock across `1,842–2,790 MHz` (`381.47 Hz` / `457.76 Hz` SDM step).
   - Verified on live EU DECT carrier 0 (`1,897.344 MHz`): locked at `1,897,343,826 Hz` (`174 Hz` residual offset) and `2,441,000,061 Hz` direct-SDM (`61 Hz` residual).
@@ -56,7 +56,7 @@ Measured via `scan_rtsa` boot self-test comparing pure-Rust scalar fallbacks (`S
 ## 4. Interoperable 2.4 GHz Protocols (ESP32-S3 Live OTA)
 
 ![Live silicon before vs. after comparison across ESP32-S3 and classic ESP32](plots/ota_before_after.png)
-*Head-to-head live silicon comparison (`ea9a2e0` baseline vs. current build across paired `ESP32-S3-N8R2` and local `ESP32-D0WD` boards): throughput/frame-rate speedups, packet delivery (gains and open single-core A/B dips), stall & latency reductions, and native `40 MS/s` `CC2510 TURBO-10M` progression.*
+*Head-to-head live silicon comparison (`ea9a2e0` baseline vs. current build on `ESP32-S3-N8R2` and `ESP32-D0WD`): throughput/frame-rate speedups, packet delivery (gains and open single-core A/B dips), stall & latency reductions, and native `40 MS/s` `CC2510 TURBO-10M` progression.*
 
 ![ESP32-S3 over-the-air performance envelope](plots/rf_envelope.png)
 
@@ -69,7 +69,7 @@ Measured via `scan_rtsa` boot self-test comparing pure-Rust scalar fallbacks (`S
 | **Nordic ESB** (`esb_prx` / `esb_ptx`) *(post-refactor)* | `1 Mbps` 2-GFSK + Auto-ACK | **`1,100–1,105 ack/s`** (**`99.9%` ACK**, `5,522/5,523`), **`852 us` min / `884–886 us` avg RTT**, `342 us` min / `357 us` avg turnaround (exceeds pre-refactor `1,051 ack/s` by `+5%`) | `0` steady (`2` boot) |
 | **IEEE 802.15.4** (`zigbee_peer` + `bridge`) *(post-refactor)* | `250 kbps` O-QPSK DSSS + Imm-ACK | **`36/36` (`100.0%`)** Imm-ACK across full `22–127 B` PSDU sweep (`22 B`: `2.56 ms` min, `51 B`: `3.46 ms`, `71 B`: `4.09 ms`, `91 B`: `4.78 ms`, `111 B`: `5.39 ms`, **`127 B` max MTU: `5.90 ms` min / `5.95 ms` avg**, `25 dB` SNR) | `0` (peer) |
 | **BLE** (`ble_sniffer`) *(post-refactor)* | `LE 1M` / `LE 2M` GFSK (ch 37/38/39) | Live paired `ble_sniffer` TX/RX CRC-24 valid `ADV_NONCONN` beacons (`8/8` in 5 s, `name="ESP32-SDR-RS"`, `9–24 dB` SNR, `0 kHz` CFO) | `0` |
-| **Host Bridge** (`bridge` + `tools/sdr_bridge.py`) *(post-refactor)* | `921.6k` UART0 COBS+CRC16 RPC (`bridge-usb-jtag` compile-checked only) | **`17.6–18.2 ms`** end-to-end 83-bin ISM scan; `ping`/`caps`/Port 0–2 configs; **`100%` (`36/36`)** Port 2 Zigbee Imm-ACK (`22–127 B` PSDU); native `bridge-usb-jtag` not wired on remote bench | `0` |
+| **Host Bridge** (`bridge` + `tools/sdr_bridge.py`) *(post-refactor)* | `921.6k` UART0 COBS+CRC16 RPC (`bridge-usb-jtag` compile-checked only) | **`17.6–18.2 ms`** end-to-end 83-bin ISM scan; `ping`/`caps`/Port 0–2 configs; **`100%` (`36/36`)** Port 2 Zigbee Imm-ACK (`22–127 B` PSDU); `bridge-usb-jtag` compile-checked only | `0` |
 
 ---
 
@@ -86,7 +86,7 @@ All encrypted frames use RFC 3610 AES-128-CCM (8-byte MIC + sliding-window anti-
 
 | Mode & Apps | PHY Profile | Payload | Key Measured Results *(post-refactor 2x ESP32-S3 live OTA)* |
 | :--- | :--- | ---: | :--- |
-| **`link_node` / `link_peer`** *(post-refactor)* | `MCS 0..=7` (CSS / MSK / OFDM) + SACK + CSA | Variable | All 8 tiers verified continuously live OTA with PIE-accelerated MSK/OFDM/CSS (`2 MS/s` half-chip sub-chip timing + Jacobsen complex CFO), non-inverted `0..=82` RX gain, and exact whole-lap `CCOUNT` overrun detection. Same-bench 6-round A/B vs `ea9a2e0`: **`40/40` SACK** on `OFDM-64Q` (**`62–115 kbps`**, mean `83` vs `35 kbps` on `ea9a2e0`) and `OFDM-16Q` (**`86–105 kbps`**, mean `94` vs `44 kbps`; `39–40/40` across earlier sweeps), **`CSS-SF7` `80.0%`** (`8/10` × 6 rounds vs `32.0%` / `10–50%` on `ea9a2e0`), `MSK-2M` `90.0–100.0%` (mean `93.3%` vs `91.7%`), `MSK-1M-FEC` `95.0–100.0%` (mean `99.2%`), `MSK-4M` `70.0–90.0%` (mean `80.5%` vs `80.9%`), **`11 ms`** 83-bin scan, and encrypted CSA hops (`8–10/10` & `4–5/5`). **Open single-core stage dips vs `ea9a2e0` A/B:** `OFDM-64Q` `56.6–80.0%` (mean `68.3%` vs `76.6%`, `+180–200 us` min RTT), `OFDM-16Q` `76.6–86.6%` (`60–86.6%` full range, mean `81.6%` vs `87.1%`), `OFDM-QPSK` `70.0–90.0%` (`66.6–90%` full range, mean `77.8%` vs `80.9%`), and `CSS-SF8` `12.5–50.0%` (`0–62.5%` full range, mean `27.1%` vs `32.5%`, single-core `ovr=2–9`). |
+| **`link_node` / `link_peer`** *(post-refactor)* | `MCS 0..=7` (CSS / MSK / OFDM) + SACK + CSA | Variable | All 8 tiers verified continuously live OTA with PIE-accelerated MSK/OFDM/CSS (`2 MS/s` half-chip sub-chip timing + Jacobsen complex CFO), non-inverted `0..=82` RX gain, and exact whole-lap `CCOUNT` overrun detection. Paired 6-round A/B vs `ea9a2e0`: **`40/40` SACK** on `OFDM-64Q` (**`62–115 kbps`**, mean `83` vs `35 kbps` on `ea9a2e0`) and `OFDM-16Q` (**`86–105 kbps`**, mean `94` vs `44 kbps`; `39–40/40` across earlier sweeps), **`CSS-SF7` `80.0%`** (`8/10` × 6 rounds vs `32.0%` / `10–50%` on `ea9a2e0`), `MSK-2M` `90.0–100.0%` (mean `93.3%` vs `91.7%`), `MSK-1M-FEC` `95.0–100.0%` (mean `99.2%`), `MSK-4M` `70.0–90.0%` (mean `80.5%` vs `80.9%`), **`11 ms`** 83-bin scan, and encrypted CSA hops (`8–10/10` & `4–5/5`). **Open single-core stage dips vs `ea9a2e0` A/B:** `OFDM-64Q` `56.6–80.0%` (mean `68.3%` vs `76.6%`, `+180–200 us` min RTT), `OFDM-16Q` `76.6–86.6%` (`60–86.6%` full range, mean `81.6%` vs `87.1%`), `OFDM-QPSK` `70.0–90.0%` (`66.6–90%` full range, mean `77.8%` vs `80.9%`), and `CSS-SF8` `12.5–50.0%` (`0–62.5%` full range, mean `27.1%` vs `32.5%`, single-core `ovr=2–9`). |
 | **`ofdm_turbo_rx` / `ofdm_turbo_tx`** *(post-refactor)* | `MSK-4M` (`4 Mbps`, dual-core SACK) | `160 B` | **`360–410 kbps`** (`572–598/640` ACK, `ovr = 2–3` with whole-lap `CCOUNT` detection; peak **`463 kbps`** / `619/640` ACK with default `min_peak = 48,000`) |
 | **`ofdm_turbo_rx` / `ofdm_turbo_tx`** *(post-refactor)* | `OFDM-64QAM` (`64-pt FFT`, `K=7` Viterbi, SACK + HARQ) | `226 B` | **`361–381 kbps`** (**`214–216/216 = 99.1–100.0%` ACK**, `16–22 dB` MER, live HARQ recovery, **`ovr = 0`** across all rounds) |
 | **`ofdm_turbo_rx` / `ofdm_turbo_tx`** *(post-refactor)* | `OFDM-16QAM` (`64-pt FFT`, `K=7` Viterbi, SACK) | `160 B` | **`296–337 kbps`** (**`191–192/192 = 99.5–100.0%` ACK**, **`ovr = 0`** across all rounds) |
@@ -110,7 +110,7 @@ Measured with a single 64 KiB MAC dump aperture (`0x3FFE_8000`, `16,320` words =
 | App | Protocol | Capture Rate | Effective RX Duty | Live OTA / Silicon Result |
 | :--- | :--- | ---: | ---: | :--- |
 | `esp32_dect_rx` *(post-refactor)* | ETSI EU DECT (`1880–1900 MHz`, `4 MS/s` decimated) | **`691.0 snaps/s`** (`3,455` / 5 s) | `~70.0%` | **`938` CRC-OK A-field frames in 15 s** (`310` + `318` + `310`, **`0` SPSC drops across `1,469` bursts**, `rfpi=<redacted>`) against a live EU DECT base |
-| `esp32_esb_rx` *(post-refactor)* | Nordic ESB (`1 Mbps` 2-GFSK, `2.4 GHz`) | `586–605 snaps/s` (`2,920–3,073` / 5 s) | `~60–62%` | Live capture loop verified (`ok_pkts=0` with no active local ESB TX; pre-refactor baseline was `605.7 snaps/s`, `62.0%` duty against a commercial 2.4 GHz HID peripheral) |
+| `esp32_esb_rx` *(post-refactor)* | Nordic ESB (`1 Mbps` 2-GFSK, `2.4 GHz`) | `586–605 snaps/s` (`2,920–3,073` / 5 s) | `~60–62%` | Live capture loop verified (`ok_pkts=0` with no active ESB transmitter; pre-refactor baseline was `605.7 snaps/s`, `62.0%` duty against a commercial 2.4 GHz HID peripheral) |
 
 ---
 

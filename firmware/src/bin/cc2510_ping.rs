@@ -154,7 +154,11 @@ fn wait_for_pong(
 
 #[esp_hal::main]
 fn main() -> ! {
-    let mut ctx = init_app(BootConfig::telemetry("cc2510-ping", 2_475_000, Some(37)));
+    let mut ctx = init_app(BootConfig::telemetry(
+        "cc2510-ping",
+        2_475_000,
+        Some(sdr_core::DEFAULT_RX_GAIN_PCT),
+    ));
     ctx.radio.set_rx_wideband_40m(true, 0);
     ctx.radio.set_tx_wideband(true);
     let seam = SEAM.take();

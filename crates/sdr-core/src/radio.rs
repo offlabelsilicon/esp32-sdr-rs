@@ -6,6 +6,14 @@
 use crate::modem::TxStream;
 use crate::sample::{Sample, SampleTime};
 
+/// Default manual RX gain percentage (`37%`, mapping to hardware index `30` of `0..=82`
+/// on ESP32-S3, ~30 dB above minimum).
+///
+/// Chosen as a balanced short-to-medium-range operating point: avoids ADC saturation
+/// between nearby radios while keeping clean block-floating-point FFT headroom
+/// (higher idle gain increases noise-floor BFP shift work on `80 MS/s` wideband sweeps).
+pub const DEFAULT_RX_GAIN_PCT: u8 = 37;
+
 /// Static hardware capabilities reported by a radio backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RadioCaps {

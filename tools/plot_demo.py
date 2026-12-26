@@ -1547,7 +1547,7 @@ def plot_ota_before_after(out_path: Path) -> None:
     fig.text(
         0.04,
         0.952,
-        "Strict head-to-head measurements on paired ESP32-S3-N8R2 and classic ESP32-D0WD boards "
+        "Head-to-head measurements on ESP32-S3-N8R2 and classic ESP32-D0WD silicon "
         "(native 40 MS/s RX, whole-lap CCOUNT overruns, non-inverted 0..82 gain)",
         ha="left",
         fontsize=8.6,
@@ -1614,10 +1614,10 @@ def plot_ota_before_after(out_path: Path) -> None:
     )
     add_panel_title(ax, "a", "Live Throughput & Frame-Rate Speedups")
 
-    # --- Panel b: Packet Delivery / ACK Rate (Before vs. After, incl. same-bench A/B dips) ---
+    # --- Panel b: Packet Delivery / ACK Rate (Before vs. After, incl. paired A/B dips) ---
     ax = axes[0, 1]
     style_axes(ax)
-    # Same-bench A/B means for link_node tiers (ea9a2e0 vs HEAD, 5-6 rounds each) + full sweeps.
+    # Paired A/B means for link_node tiers (ea9a2e0 vs HEAD, 5-6 rounds each) + full sweeps.
     pdr_rows = [
         ("Zigbee 111-127 B", 0.0, 100.0, False),
         ("FDM BLE ch39", 19.3, 99.3, False),
