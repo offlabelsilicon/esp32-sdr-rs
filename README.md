@@ -4,7 +4,7 @@ A **modular, bare-metal `#![no_std]` Rust software-defined radio (SDR) framework
 
 - **Portable, safe DSP & protocol crates (`crates/*`)** — 9 `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap, fixed-point crates sharing static-dispatch traits (`StreamingRxModem`, `BurstRxModem`, `TxModem`, `PacketEndpoint`, `RadioMux`, `DspAccel`). Develop and test any PHY/MAC on your host with `cargo test`, multiplex protocols on one radio, and run the exact same code on silicon.
 - **Pluggable SoC & board HAL (`firmware/src/hal/`)** — Isolates all MMIO, IQ DMA, RF PLL, analog filter, 128-bit PIE SIMD, hardware AES-128, and `unsafe` code behind `Radio`, `StreamingRadio`, and `DspAccel` (see [docs/EXTENDING.md](docs/EXTENDING.md) to add boards or SoCs).
-- **22 bare-metal apps & Python host bridge (`firmware/src/bin/`, `tools/`)** — Standalone binaries covering standard 2.4 GHz / DECT protocols, a custom 13-tier encrypted adaptive link (`sdr-link`), simultaneous 4-protocol FDM, active radar, wideband RTSA, and a COBS+CRC16 host RPC bridge.
+- **22 bare-metal apps & Python host bridge (`firmware/src/bin/`, `tools/`)** — Standalone binaries covering standard 2.4 GHz / DECT protocols, a custom adaptive encrypted link (`sdr-link`), simultaneous 4-protocol FDM, active radar, wideband RTSA, and a COBS+CRC16 host RPC bridge.
 
 > **Transparency & Provenance**
 > Built iteratively with AI assistance on top of published community reverse-engineering of the ESP32/ESP32-S3 radio front-end (see [Credits](#credits--upstream-research)). Every DSP crate is unit-tested on host, and live figures in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) come from physical ESP32-S3 and ESP32 silicon—including open single-core dips and compile-only paths.
@@ -18,29 +18,32 @@ A **modular, bare-metal `#![no_std]` Rust software-defined radio (SDR) framework
 
 | Protocol / Capability | Crate | Targets | Highlights (Live Silicon) |
 | :--- | :--- | :--- | :--- |
-| **Custom Adaptive Encrypted Link** | [`sdr-link`](crates/sdr-link) | ESP32-S3 (RX/TX) | 13-tier PHY (`-17.2 dB` CSS → `381 kbps` 64-QAM OFDM), AES-128-CCM, SACK, HARQ, CSA *(see below)* |
+| **Custom Adaptive Encrypted Link** | [`sdr-link`](crates/sdr-link) | ESP32-S3 (RX/TX) | Adaptive 8-tier negotiated `MCS 0–7` (13 PHY tiers incl. `css-deep` to `-17.2 dB`), AES-128-CCM, SACK, HARQ, CSA *(see below)* |
 | **IEEE 802.15.4 / Zigbee** | [`sdr-zigbee`](crates/sdr-zigbee) | ESP32-S3 (RX/TX) | `250 kbps` O-QPSK DSSS + Imm-ACK; **`100%`** (`36/36`) across full `22–127 B` MTU (`2.56–5.90 ms` min RTT) |
 | **Bluetooth Low Energy** | [`sdr-ble`](crates/sdr-ble) | ESP32-S3 (RX/TX) | `LE 1M / 2M` advertising sniffer & beaconing (`ch 37/38/39`, CRC-24 + AD parsing) |
-| **Nordic ESB (`nRF24`)** | [`sdr-esb`](crates/sdr-esb) | S3 (RX/TX), ESP32 (RX) | `1 Mbps` 2-GFSK + Auto-ACK + HID parser (**`1,100–1,105 ack/s`**, `99.9%` ACK on S3) |
+| **Nordic ESB (`nRF24`)** | [`sdr-esb`](crates/sdr-esb) | S3 (RX/TX), ESP32 (RX) | `1 Mbps` 2-GFSK + Auto-ACK + HID parser (**`1,039–1,105 ack/s`**, `99.8–99.9%` ACK on S3) |
 | **TI CC2510 / RF4** | [`sdr-cc2510`](crates/sdr-cc2510) | ESP32-S3 (RX/TX) | `250 kbps – 10 Mbps` GFSK/MSK (`99.9%` PDR @ `1M`; **`2,457–2,571 RTT/s`**, **`290 us`** min RTT @ native `40 MS/s` `10M`) |
 | **ETSI DECT** | [`sdr-dect`](crates/sdr-dect) | ESP32 (RX), S3 (LO lock) | `1.88–1.90 GHz` GFSK A-field receiver (**`938` CRC-OK / 15 s**, `0` drops on classic ESP32; strictly RX-only) |
-| **4-Protocol Fixed-LO FDM** | `multich-rx/tx` | ESP32-S3 (RX/TX) | Zero-hop simultaneous decode of CC2510 + `sdr-link` CCM + Zigbee + BLE (**`98.5–99.5%`** across all 4, `0` steady ovr) |
-| **Active Radar & Ranging** | [`sdr-radar`](crates/sdr-radar) | ESP32-S3 (RX/TX) | `80 MS/s` Zadoff-Chu CIR, two-way ToF (**`1.14 kHz` PRF**, **`0.04–0.12 ns`** std), micro-Doppler (`±34.4 m/s`) |
+| **4-Protocol Fixed-LO FDM** | `multich-rx/tx` | ESP32-S3 (RX/TX) | Zero-hop simultaneous decode of CC2510 + `sdr-link` CCM + Zigbee + BLE (**`96.9–100%`** across all 4, `0` steady ovr) |
+| **Active Radar & Ranging** | [`sdr-radar`](crates/sdr-radar) | ESP32-S3 (RX/TX) | `80 MS/s` Zadoff-Chu CIR, two-way ToF (**`1.14 kHz` PRF**, **`0.04–0.18 ns`** std), micro-Doppler (`±34.4 m/s`) |
 | **Wideband RTSA** | `scan-rtsa` | ESP32-S3 (RX) | `80 MS/s` dual-core FFT spectrum analyzer (**`15,004–15,008 sweeps/s`**, `±35 MHz` span, zero hops) |
 | **Host RPC Bridge** | [`sdr-bridge`](crates/sdr-bridge) | ESP32-S3 (RX/TX) | Tri-port COBS+CRC16 bridge + `tools/sdr_bridge.py` (`921.6k` UART0: `17.6 ms` 83-bin scan; USB-JTAG compile-checked) |
 
 ---
 
-## Custom Encrypted Protocol (`sdr-link`)
+## Custom Adaptive Encrypted Protocol (`sdr-link`)
 
-Beyond interoperating with standard radios, `esp32-sdr-rs` includes **`sdr-link`**—a custom, clean-slate wireless link stack engineered to show what a full modern PHY+MAC+crypto pipeline can do on a `$2` microcontroller:
+Beyond standard radios, `esp32-sdr-rs` ships **`sdr-link`** — a custom PHY + MAC + crypto stack in pure `#![no_std]` Rust:
 
-- **13-tier adaptive rate ladder (`37 dB` SNR span):** Scales smoothly from sub-noise-floor **Chirp Spread Spectrum** (`CSS SF10..SF5`, live OTA decode down to **`-17.2 dB`** SNR) through constant-envelope **MSK** (`1M FEC / 2M / 4M`, up to `410–463 kbps`) up to **64-pt OFDM** (`BPSK / QPSK / 16-QAM / 64-QAM`, **`361–381 kbps`** authenticated goodput at `99.1–100%` ACK).
-- **Authenticated encryption & anti-replay:** Every encrypted frame uses **RFC 3610 AES-128-CCM** (RustCrypto `ccm 0.5`, 8-byte MIC, sliding-window replay protection), backed by the ESP32-S3 hardware AES engine with zero software AES tables linked (`sw_aes = 0`).
-- **Reliability & spectrum agility:** Supports Selective ACK (**SACK**) block bursts, soft-LLR **Chase-combining HARQ** (`3.0 us` PIE SIMD combine), and encrypted **Channel Switch Announcements (CSA)** driven by an `11 ms` 83-bin ISM scan.
+- **13 PHY tiers (`37 dB` SNR span), 8 auto-negotiated (`MCS 0–7`):** `LinkController` negotiates across `CSS-SF8/SF7`, `MSK 1M-FEC / 2M / 4M`, and 64-pt `OFDM QPSK / 16-QAM / 64-QAM` (up to **`345–394 kbps`** dual-core goodput at `98.6–100%` ACK), while standalone `css-deep` (`SF10..SF5`, live decode to **`-17.2 dB`** on `SF10`) and `OFDM-BPSK` extend the static PHY envelope.
+- **Hardware-backed encryption:** **RFC 3610 AES-128-CCM** (RustCrypto `ccm 0.5`, 8-byte MIC, 64-bit sliding replay window) running on the ESP32-S3 AES peripheral (`0` software AES tables linked).
+- **SACK, HARQ & CSA:** 16-packet Selective ACK bursts, `3.0 us` PIE Chase-combining HARQ, and encrypted 3-frame Channel Switch Announcements driven by an `11 ms` 83-bin ISM scan.
+
+![sdr-link adaptive MCS staircase, encrypted CSA hop, and live SACK goodput](docs/plots/sdr_link_adaptive.png)
+*Left: host simulation (lossless frames) of the real `LinkController` stepping down on a scripted fade, executing an encrypted 3-frame CSA hop (`ch 75 -> 18`), and climbing back up with hysteresis. Right: live ESP32-S3 authenticated SACK goodput.*
 
 ![ESP32-S3 over-the-air performance envelope](docs/plots/rf_envelope.png)
-*Left: `sdr-link` 13-tier Pareto frontier (`-16.2 dB` to `+20.5 dB`) vs. live ESP32-S3 AES-128-CCM goodput. Right: bidirectional protocol RTT latency before (`ea9a2e0`) and after optimization.*
+*Left: `sdr-link` 13-tier Pareto frontier (`-16.2 dB` to `+20.5 dB`). Right: bidirectional protocol RTT latency before (`ea9a2e0`) vs. current build.*
 
 ![Live silicon before vs. after comparison across ESP32-S3 and classic ESP32](docs/plots/ota_before_after.png)
 *Live silicon comparison (`ea9a2e0` baseline vs. current build): throughput speedups, delivery rates (including honest single-core A/B dips), stall/latency reductions, and native `40 MS/s` `CC2510 TURBO-10M` progression. Full tables, medians/ranges, and ELF audits live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md); silicon register details live in [docs/HARDWARE_NOTES.md](docs/HARDWARE_NOTES.md).*
@@ -58,7 +61,7 @@ esp32-sdr-rs/
 │   ├── sdr-cc2510/         #   TI CC2510 multi-rate GFSK/MSK packet radio (250 kbps – 10 Mbps)
 │   ├── sdr-zigbee/         #   IEEE 802.15.4 (Zigbee/Thread/Matter) 250 kbps O-QPSK DSSS + Imm-ACK
 │   ├── sdr-ble/            #   BLE LE 1M / 2M GFSK PHY & Advertising PDU parser/builder
-│   ├── sdr-link/           #   13-tier adaptive encrypted link (CSS, MSK, OFDM, SACK, HARQ, CSA, AES-CCM)
+│   ├── sdr-link/           #   Adaptive encrypted link: 8 negotiated MCS + css-deep (13 PHY tiers), SACK, HARQ, CSA, AES-CCM
 │   ├── sdr-radar/          #   Zadoff-Chu CIR, two-way ToF ranging, coherent micro-Doppler radar
 │   └── sdr-bridge/         #   COBS + CRC-16 framed binary RPC router for host-attached SDR bridge
 ├── firmware/               # Cross-compiled bare-metal firmware (+esp)

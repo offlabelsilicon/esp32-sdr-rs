@@ -40,6 +40,13 @@ const RX_LO_HOST: u32 = 4;
 const RX_LO_REG: u32 = 0;
 const RX_LO_MASK: u32 = 0x10;
 
+/// Power-domain settle after clearing `FORCE_OFF` before enabling MAC/BB clocks.
+const RADIO_POWER_SETTLE_US: u32 = 10;
+/// RFPLL settle after changing the `RX_LO` alternate-band divider (`block 0x65:0[4]`).
+const ALT_LO_SETTLE_US: u32 = 3_000;
+/// RFPLL settle after standard same-band `rom_set_rf_freq_offset` retune.
+const STD_LO_SETTLE_US: u32 = 1_500;
+
 unsafe extern "C" {
     fn set_chanfreq(mhz: u32, mode: u32);
     fn rom_set_rf_freq_offset(xsel: u32, mhz: u32, offset_1024: i32);
@@ -147,7 +154,7 @@ impl SocRadio {
 
         // Power up Wi-Fi domain and enable MAC + BB clocks before `esp-phy`.
         poke(RTC_CNTL_DIG_PWC, peek(RTC_CNTL_DIG_PWC) & !(1 << 17));
-        Delay::new().delay_micros(10);
+        Delay::new().delay_micros(RADIO_POWER_SETTLE_US);
         poke(
             DPORT_WIFI_CLK_EN,
             peek(DPORT_WIFI_CLK_EN) | WIFI_CLK_MAC_BB_EN,
@@ -247,9 +254,9 @@ impl Radio for SocRadio {
             rom_set_rxclk_en(1);
         }
         if lo_select_alt(alt) {
-            Delay::new().delay_micros(3_000);
+            Delay::new().delay_micros(ALT_LO_SETTLE_US);
         } else {
-            Delay::new().delay_micros(1_500);
+            Delay::new().delay_micros(STD_LO_SETTLE_US);
         }
         // Latch ADC_ON_FORCE and dump byte order once; MAC bank ownership is toggled
         // per capture in IRAM so CPU reads hit full-speed DRAM.

@@ -316,10 +316,12 @@ pub(crate) fn power_on() {
     const SYSTIMER_CONF: usize = 0x6002_3000;
     const RADIO_CLOCKS: u32 = 0x0078_078F | (1 << 6);
     const RADIO_RESETS: u32 = 0b10_1010_0001_1111;
+    /// Power-domain settle after clearing `FORCE_OFF` before enabling radio clocks.
+    const RADIO_POWER_SETTLE_US: u32 = 10;
 
     poke(SYSTIMER_CONF, peek(SYSTIMER_CONF) | (1 << 31) | (1 << 30));
     poke(POWER, peek(POWER) & !(1 << 17));
-    Delay::new().delay_micros(10);
+    Delay::new().delay_micros(RADIO_POWER_SETTLE_US);
     poke(CLOCKS, peek(CLOCKS) | RADIO_CLOCKS);
     poke(RESETS, peek(RESETS) | RADIO_RESETS);
     poke(RESETS, peek(RESETS) & !RADIO_RESETS);

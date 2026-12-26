@@ -170,6 +170,7 @@ Every binary in `firmware/src/bin/` stays short by reusing `esp32_sdr_fw::boot::
 use core::fmt::Write;
 use esp32_sdr_fw::boot::{BootConfig, init_app};
 use esp32_sdr_fw::hal::pie::Esp32S3Pie;
+use sdr_core::DEFAULT_RX_GAIN_PCT;
 use static_cell::ConstStaticCell;
 
 // Place large demodulator scratch in static `.bss` (never on the stack!).
@@ -180,10 +181,15 @@ static SCRATCH: ConstStaticCell<my_proto::MyScratch> =
 fn main() -> ! {
     // Sets CPU to 240 MHz, inits UART0, validates `_bss_end <= BANK0`,
     // initializes HW AES-128, brings up SocRadio, and tunes to 2,442 MHz.
-    let mut ctx = init_app(BootConfig::telemetry("my-app", 2_442_000, Some(60)));
+    let mut ctx = init_app(BootConfig::telemetry(
+        "my-app",
+        2_442_000,
+        Some(DEFAULT_RX_GAIN_PCT),
+    ));
     let scratch = SCRATCH.take();
 
     loop {
+        // Use `stream_gapless` (16 MS/s) or `stream_gapless_40m_ccount` (40 MS/s on ESP32-S3).
         ctx.radio.stream_gapless(3_200, |raw_iq10, _overrun| {
             // Feed `raw_iq10` into your modem with `Esp32S3Pie`!
             let _ = (&mut ctx.uart, &scratch, Esp32S3Pie, raw_iq10.len());

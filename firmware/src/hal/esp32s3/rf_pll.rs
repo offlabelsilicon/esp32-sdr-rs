@@ -20,6 +20,12 @@ const CKGEN_SETTLE_US: u32 = 3_000;
 const RFPLL_MANUAL_SETTLE_US: u32 = 1_000;
 /// RX frontend + RFPLL settle after `set_chanfreq` / `set_rf_freq_offset` + ROM RX bring-up.
 const ROM_TUNE_SETTLE_US: u32 = 3_000;
+/// Baseband enable pulse low-time so `FE_WIDTH_REG` / `BB_ENABLE_REG` latch the `40 MHz` RC bank.
+const BB_ENABLE_PULSE_US: u32 = 2;
+/// Polling / capacitor-step settle interval during direct `I2C_RFPLL` VCO calibration.
+const VCO_CAL_STEP_US: u32 = 20;
+/// Brief settle after `I2C_RFPLL` auto-cal done bit asserts before reading the auto cap word.
+const VCO_CAL_POST_US: u32 = 5;
 
 #[inline]
 fn ckgen_is_five_sixths() -> bool {
@@ -149,7 +155,7 @@ impl SocRadio {
         poke(BB_ENABLE_REG, (peek(BB_ENABLE_REG) & !0xC) | bb_bits);
         poke(BB_ENABLE_REG, peek(BB_ENABLE_REG) | 0x1000_0000);
         poke(BB_ENABLE_REG, peek(BB_ENABLE_REG) & !2);
-        Delay::new().delay_micros(2);
+        Delay::new().delay_micros(BB_ENABLE_PULSE_US);
         poke(BB_ENABLE_REG, peek(BB_ENABLE_REG) | 2);
         poke(FE_WIDTH_REG, (peek(FE_WIDTH_REG) & !0x003F_0000) | fe_bits);
         poke(BB_ENABLE_REG, (peek(BB_ENABLE_REG) & !0xC) | bb_bits);
@@ -325,7 +331,7 @@ impl SocRadio {
         analog_write_bits(I2C_RFPLL, 0, 0x40, 0x00);
         let mut cal_done = false;
         for _ in 0..100 {
-            delay.delay_micros(20);
+            delay.delay_micros(VCO_CAL_STEP_US);
             if (analog_read(I2C_RFPLL, 7) & 2) != 0 {
                 cal_done = true;
                 break;
@@ -336,7 +342,7 @@ impl SocRadio {
             self.invalidate_tune_state();
             return Err(RadioError::CaptureTimeout);
         }
-        delay.delay_micros(5);
+        delay.delay_micros(VCO_CAL_POST_US);
 
         // Scan VCO capacitors around the auto-cal value first (`±48`), falling back to a
         // full `0..512` sweep if needed, and pin the capacitor to the center of the locked run.
@@ -351,7 +357,7 @@ impl SocRadio {
             for cap in lo..hi {
                 analog_write(I2C_RFPLL, 1, cap as u8);
                 analog_write_bits(I2C_RFPLL, 2, 0x10, ((cap >> 8) << 4) as u8);
-                delay.delay_micros(20);
+                delay.delay_micros(VCO_CAL_STEP_US);
                 let locked = (analog_read(I2C_RFPLL, 12) & 0x0C) == 0;
                 if !locked {
                     run_len = 0;

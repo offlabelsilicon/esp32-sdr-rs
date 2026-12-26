@@ -17,16 +17,16 @@ use sdr_cc2510::{
 };
 use sdr_core::dsp::BurstGateConfig;
 use sdr_core::{
-    BurstRxModem, Complex32, SIN256_Q15, Sample, ScalarDsp, StreamingRxModem, TxModem, TxStream,
-    fft_bfp,
+    BurstRxModem, Complex32, RxMeta, SIN256_Q15, Sample, SampleTime, ScalarDsp, StreamingRxModem,
+    TxModem, TxStream, fft_bfp,
 };
 use sdr_esb::mx3::Mx3Report;
 use sdr_esb::{EsbModem, EsbProfile, EsbScratch, build_frame_bits};
 use sdr_link::{
-    CssDeepModem, CssDeepProfile, CssDeepSf, CssDeepState, FrameFlags, LinkHeader, LinkKey,
-    MAX_CSS_DEEP_SYMS, MAX_MSK_AIR_BYTES, MAX_WIRE_LEN, Mcs, MskModem, MskProfile, OfdmModem,
-    OfdmProfile, OfdmScratch, ROOT_ADDR, build_msk_air_bytes, encode_css_deep_symbols,
-    encode_frame,
+    AckMode, ChannelPolicy, CssDeepModem, CssDeepProfile, CssDeepSf, CssDeepState, FrameFlags,
+    LinkConfig, LinkController, LinkHeader, LinkKey, MAX_CSS_DEEP_SYMS, MAX_MSK_AIR_BYTES,
+    MAX_WIRE_LEN, Mcs, McsPolicy, MskModem, MskProfile, OfdmModem, OfdmProfile, OfdmScratch,
+    ROOT_ADDR, build_msk_air_bytes, decode_frame, encode_css_deep_symbols, encode_frame,
 };
 use sdr_radar::{RadarScratch, ZC_N, ZC256_Q15, correlate_zc256_with};
 use sdr_zigbee::{MAX_PSDU, ZigbeeModem, ZigbeeProfile, build_data_frame};
@@ -666,6 +666,169 @@ fn run_esb_sanity() -> Result<u8, String> {
     decoded_key.ok_or_else(|| "ESB roundtrip did not decode HID report".to_string())
 }
 
+struct AdaptiveLinkDemoOut {
+    step: Vec<usize>,
+    snr_db: Vec<i8>,
+    mcs: Vec<u8>,
+    ch: Vec<u8>,
+    csa_start: usize,
+    csa_commit: usize,
+    frames_auth_ok: usize,
+}
+
+fn adaptive_snr_at(step: usize, on_home: bool, csa_commit: usize) -> i8 {
+    if step < 10 {
+        28
+    } else if step < 42 {
+        let t = (step - 10) as i32;
+        (28 - (t * 37) / 31).clamp(-9, 28) as i8
+    } else if on_home {
+        -9
+    } else {
+        let t = step.saturating_sub(csa_commit) as i32;
+        (8 + (t * 20) / 36).clamp(8, 28) as i8
+    }
+}
+
+fn push_display_array<T: core::fmt::Display>(out: &mut String, vals: &[T]) {
+    out.push('[');
+    for (idx, v) in vals.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{v}");
+    }
+    out.push(']');
+}
+
+fn append_adaptive_link_json(json: &mut String, adaptive: &AdaptiveLinkDemoOut) {
+    let _ = write!(
+        json,
+        "  \"adaptive_link\": {{\"csa_start\": {}, \"csa_commit\": {}, \"step\": ",
+        adaptive.csa_start, adaptive.csa_commit
+    );
+    push_display_array(json, &adaptive.step);
+    json.push_str(", \"snr_db\": ");
+    push_display_array(json, &adaptive.snr_db);
+    json.push_str(", \"mcs\": ");
+    push_display_array(json, &adaptive.mcs);
+    json.push_str(", \"ch\": ");
+    push_display_array(json, &adaptive.ch);
+    json.push_str("},\n");
+}
+
+/// Runs two real `sdr-link` `LinkController` instances (`node` + `peer`) with AES-128-CCM
+/// authentication across a 120-frame fading + interferer-CSA + recovery trajectory.
+fn run_adaptive_link_demo() -> Result<AdaptiveLinkDemoOut, String> {
+    const HOME_CH: u8 = 75; // 2,475 MHz
+    const CLEAN_CH: u8 = 18; // 2,418 MHz
+    const N_STEPS: usize = 120;
+    const CSA_TRIGGER_STEP: usize = 50;
+
+    let base_cfg = |addr: u16| LinkConfig {
+        net_id: 0x1337,
+        node_addr: addr,
+        mcs_policy: McsPolicy::Auto {
+            min: Mcs::CssSf8,
+            max: Mcs::Ofdm64Qam,
+        },
+        ack_mode: AckMode::Immediate,
+        channel_policy: ChannelPolicy::Adaptive {
+            home_ch: HOME_CH,
+            scan_interval_s: 30,
+            cooldown_s: 60,
+        },
+        max_retries: 3,
+        up_streak_threshold: 5,
+        key: Some(DEMO_KEY),
+    };
+
+    let mut node = LinkController::new(base_cfg(0x0012), Mcs::Ofdm64Qam, 1);
+    let mut peer = LinkController::new(base_cfg(ROOT_ADDR), Mcs::Ofdm64Qam, 1);
+    let mut step = Vec::with_capacity(N_STEPS);
+    let mut snr_db = Vec::with_capacity(N_STEPS);
+    let mut mcs = Vec::with_capacity(N_STEPS);
+    let mut ch = Vec::with_capacity(N_STEPS);
+    let mut csa_commit = CSA_TRIGGER_STEP;
+    let mut frames_auth_ok = 0usize;
+    let mut wire = [0u8; MAX_WIRE_LEN];
+    let mut ack_wire = [0u8; MAX_WIRE_LEN];
+    let payload = b"ADAPTIVE-CCM-DEMO";
+
+    for i in 0..N_STEPS {
+        if i == CSA_TRIGGER_STEP {
+            node.schedule_csa(CLEAN_CH, 3);
+        }
+        let cur_snr = adaptive_snr_at(i, node.active_ch() == HOME_CH, csa_commit);
+
+        step.push(i);
+        snr_db.push(cur_snr);
+        mcs.push(node.current_mcs().as_u8());
+        ch.push(node.active_ch());
+
+        let hdr = node
+            .prepare_data_header(ROOT_ADDR, payload.len() as u8)
+            .map_err(|e| format!("adaptive node prepare_data_header failed: {e:?}"))?;
+        let wlen = encode_frame(&hdr, payload, Some(&DEMO_KEY), &mut wire)
+            .map_err(|e| format!("adaptive DATA encode failed: {e:?}"))?;
+        let rx_data = decode_frame(&wire[..wlen], Some(&DEMO_KEY))
+            .map_err(|e| format!("adaptive DATA decode failed: {e:?}"))?;
+
+        let meta = RxMeta {
+            rssi_dbm: (-80i8).saturating_add(cur_snr),
+            snr_db_q4: i16::from(cur_snr) * 16,
+            cfo_khz: 0,
+            timestamp: SampleTime(i as u64 * 10_000),
+        };
+        let (ack_hdr, ack_pay, peer_commit_mcs) = peer
+            .prepare_ack_for(&rx_data, meta)
+            .map_err(|e| format!("adaptive peer prepare_ack_for failed: {e:?}"))?;
+        let ack_len = encode_frame(&ack_hdr, &ack_pay, Some(&DEMO_KEY), &mut ack_wire)
+            .map_err(|e| format!("adaptive ACK encode failed: {e:?}"))?;
+        let rx_ack = decode_frame(&ack_wire[..ack_len], Some(&DEMO_KEY))
+            .map_err(|e| format!("adaptive ACK decode failed: {e:?}"))?;
+
+        if let Some(next_m) = peer_commit_mcs {
+            peer.apply_committed_mcs(next_m);
+        }
+        let _ = node.on_ack_received(&rx_ack, meta, hdr.seq, 650);
+        if let Some(csa) = rx_data.hdr.csa {
+            let _ = peer.on_csa_received(csa);
+        }
+        if node.commit_csa_on_ack(hdr.seq).is_some() {
+            csa_commit = i + 1;
+        }
+        if node.current_mcs() != peer.current_mcs() || node.active_ch() != peer.active_ch() {
+            return Err(format!(
+                "adaptive link desync at step {i}: node=({:?}, ch {}) peer=({:?}, ch {})",
+                node.current_mcs(),
+                node.active_ch(),
+                peer.current_mcs(),
+                peer.active_ch()
+            ));
+        }
+        frames_auth_ok += 1;
+    }
+
+    if node.current_mcs() != Mcs::Ofdm64Qam || node.active_ch() != CLEAN_CH {
+        return Err(format!(
+            "adaptive link did not recover to OFDM-64QAM on ch {CLEAN_CH}: got {:?} on ch {}",
+            node.current_mcs(),
+            node.active_ch()
+        ));
+    }
+
+    Ok(AdaptiveLinkDemoOut {
+        step,
+        snr_db,
+        mcs,
+        ch,
+        csa_start: CSA_TRIGGER_STEP,
+        csa_commit,
+        frames_auth_ok,
+    })
+}
+
 fn push_f64_array(out: &mut String, vals: &[f64], prec: usize) {
     out.push('[');
     for (i, v) in vals.iter().enumerate() {
@@ -711,6 +874,14 @@ pub fn run_demo(out_json: &Path) -> Result<(), String> {
     let hid_key = run_esb_sanity()?;
     eprintln!(
         "[PASS] sdr-esb 1 Mbps GFSK + HID parser  : CRC-16 OK, decoded HID usage=0x{hid_key:02X}"
+    );
+
+    let adaptive = run_adaptive_link_demo()?;
+    eprintln!(
+        "[PASS] sdr-link adaptive MCS + CSA trace : {}/{} AES-CCM frames, 8-tier fade + CSA ch 75->18 @ step {}",
+        adaptive.frames_auth_ok,
+        adaptive.step.len(),
+        adaptive.csa_commit
     );
 
     let fec_sweep = run_viterbi_ber_sweep();
@@ -762,6 +933,8 @@ pub fn run_demo(out_json: &Path) -> Result<(), String> {
     json.push_str(", \"cir_db\": ");
     push_f64_array(&mut json, &radar.cir_db, 2);
     json.push_str("},\n");
+
+    append_adaptive_link_json(&mut json, &adaptive);
 
     append_sweeps_json(&mut json, &fec_sweep, &css_sweep, &mcs_envelope);
     json.push_str("}\n");

@@ -3,7 +3,7 @@
 
 Reads real waveform/constellation/spectrum/CIR arrays exported by `cargo xtask demo`
 (`target/demo_data.json`) alongside verified silicon benchmark tables and renders
-seven publication-grade 300 DPI PNG figures in `docs/plots/`:
+eight publication-grade 300 DPI PNG figures in `docs/plots/`:
 
   1. `waveforms_4panel.png`  — 2x2 real-crate signal gallery (OFDM 64-QAM, CSS SF10,
                                4-protocol FDM, Zadoff-Chu ZC-256 Radar CIR)
@@ -13,6 +13,7 @@ seven publication-grade 300 DPI PNG figures in `docs/plots/`:
   5. `rf_tuning_map.png`     — RF synthesizer LO coverage & 2.4 GHz ISM band map
   6. `sram_dma_map.png`      — ESP32-S3 DRAM/DMA bank map & before/after .bss headroom
   7. `ota_before_after.png`  — Head-to-head live silicon before vs. after comparison
+  8. `sdr_link_adaptive.png` — sdr-link negotiated MCS/CSA trajectory & SACK goodput
 
 Usage:
   cargo xtask demo --plot
@@ -147,7 +148,7 @@ def plot_waveforms_4panel(
             0.04,
             0.952,
             "Captured live over the air at 2,475 MHz on paired ESP32-S3 boards running "
-            "post-refactor #![no_std] firmware with PIE SIMD & HW AES-128-CCM",
+            "#![no_std] firmware with PIE SIMD & HW AES-128-CCM",
             ha="left",
             fontsize=8.8,
             color=MUTED,
@@ -553,7 +554,7 @@ def plot_dsp_speedup(out_path: Path) -> None:
     fig.text(
         0.04,
         0.922,
-        "Measured via 240 MHz CCOUNT in post-refactor release LTO scan_rtsa on ESP32-S3-N8R2",
+        "Measured via 240 MHz CCOUNT in release LTO scan_rtsa on ESP32-S3-N8R2",
         ha="left",
         fontsize=8.4,
         color=MUTED,
@@ -705,7 +706,7 @@ def plot_rf_envelope(data: dict[str, Any], out_path: Path) -> None:
     add_badge(
         ax1,
         "Live 2x ESP32-S3 OTA (current):\n"
-        "MSK-4M 360-410k (pk 463k) | 64Q 361-381k\n"
+        "MSK-4M 360-410k (pk 463k) | 64Q 345-394k\n"
         "16Q 296-337k (99.5-100%) | SF10 -17.2 dB",
         x=0.98,
         y=0.035,
@@ -737,10 +738,10 @@ def plot_rf_envelope(data: dict[str, Any], out_path: Path) -> None:
             "816-943 us*",
         ),
         (
-            "Nordic ESB 1M\n(1,103/s, 99.9% ACK)",
+            "Nordic ESB 1M\n(1,039-1,105/s, 99.8-99.9%)",
             (849.0, 925.0),
-            (852.0, 885.0),
-            "852-885 us (1,103/s)",
+            (836.0, 933.0),
+            "836-933 us (HEAD: 1,044/s)",
         ),
         (
             "IEEE 802.15.4 Zigbee\n(22-127 B, 100% ACK)",
@@ -1270,7 +1271,7 @@ def plot_sram_dma_map(out_path: Path) -> None:
         gridspec_kw={"width_ratios": [1.0, 2.15]},
     )
     fig.suptitle(
-        "ESP32-S3 Internal SRAM Architecture & Post-Refactor ELF .bss Headroom",
+        "ESP32-S3 Internal SRAM Architecture & Release ELF .bss Headroom",
         x=0.04,
         y=0.975,
         ha="left",
@@ -1562,8 +1563,8 @@ def plot_ota_before_after(out_path: Path) -> None:
         ("link SACK 64Q\n(kbps)", 38.0, 88.0),
         ("link SACK 16Q\n(kbps)", 38.5, 88.0),
         ("TURBO-10M\n(RTT/s)", 1293.0, 2514.0),
-        ("OFDM-64Q Turbo\n(kbps)", 314.0, 371.0),
-        ("Nordic ESB\n(ack/s)", 1051.0, 1103.0),
+        ("OFDM-64Q Turbo\n(kbps)", 314.0, 370.0),
+        ("Nordic ESB\n(ack/s, HEAD)", 1051.0, 1044.0),
         ("RTSA 80M\n(sw/s)", 14493.0, 15006.0),
     ]
     y = np.arange(len(tp_rows))
@@ -1579,30 +1580,32 @@ def plot_ota_before_after(out_path: Path) -> None:
         label="Before (ea9a2e0 = 1.0x)",
         zorder=3,
     )
+    tp_cols = [SLATE if r < 1.0 else TEAL for r in ratios]
     ax.barh(
         y - h / 2,
         ratios,
         height=h,
-        color=TEAL,
-        edgecolor="#0B6B61",
-        linewidth=0.6,
+        color=tp_cols,
+        edgecolor="#0F172A",
+        linewidth=0.55,
         label="After (current build)",
         zorder=3,
     )
     ax.axvline(1.0, color=SLATE, linewidth=0.9, linestyle=":", zorder=2)
-    for idx, ((_lbl, bef, aft), r) in enumerate(zip(tp_rows, ratios, strict=True)):
+    for idx, ((_lbl, bef, aft), r, col) in enumerate(zip(tp_rows, ratios, tp_cols, strict=True)):
         b_s = f"{bef:.1f}" if bef < 10 else f"{bef:,.0f}"
         a_s = f"{aft:.1f}" if aft < 20 else f"{aft:,.0f}"
+        suffix = " [flat]" if r < 1.0 else ""
         ax.text(
             r + 0.08,
             idx - h / 2,
-            f"{r:.2f}x ({b_s} -> {a_s})",
+            f"{r:.2f}x ({b_s} -> {a_s}){suffix}",
             va="center",
             ha="left",
             fontsize=7.5,
             fontweight="bold",
             fontfamily="monospace",
-            color=TEAL,
+            color=col,
         )
     ax.set_xlim(0.0, 6.7)
     ax.set_yticks(y)
@@ -1697,7 +1700,6 @@ def plot_ota_before_after(out_path: Path) -> None:
         ("ESP32 DECT\nSPSC drops/10s", 0.0, "19 -> 0 (-100%)", TEAL),
         ("TURBO-10M\navg RTT (us)", 78.7, "417 -> 328 us (-21%)", NAVY),
         ("TURBO-10M\nmin RTT (us)", 85.1, "342 -> 291 us (-15%)", NAVY),
-        ("Nordic ESB\navg RTT (us)", 95.7, "925 -> 885 us (-4.3%)", NAVY),
     ]
     y = np.arange(len(red_rows))
     h = 0.36
@@ -1812,8 +1814,235 @@ def plot_ota_before_after(out_path: Path) -> None:
     plt.close(fig)
 
 
+def plot_sdr_link_adaptive(data: dict[str, Any], out_path: Path) -> None:
+    """Render Figure 8: Real sdr-link LinkController MCS+CSA trajectory & live SACK goodput."""
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.8, 5.1))
+    fig.suptitle(
+        "sdr-link Adaptive Mode: Negotiated MCS Ladder, Encrypted CSA & SACK Goodput",
+        x=0.04,
+        y=0.975,
+        ha="left",
+        fontsize=12.2,
+        fontweight="bold",
+        color=INK,
+    )
+    fig.text(
+        0.04,
+        0.922,
+        "Panel a: host sim (lossless) of #![no_std] LinkController (AES-CCM)  |  "
+        "Panel b: live ESP32-S3 SACK goodput",
+        ha="left",
+        fontsize=8.2,
+        color=MUTED,
+    )
+
+    # --- Panel a: Real LinkController Negotiated MCS + CSA Hop ---
+    style_axes(ax1)
+    ad = data["adaptive_link"]
+    steps = np.array(ad["step"], dtype=float)
+    snr = np.array(ad["snr_db"], dtype=float)
+    mcs = np.array(ad["mcs"], dtype=float)
+    csa_start = float(ad["csa_start"])
+    csa_commit = float(ad["csa_commit"])
+
+    mcs_labels = [
+        "0: CSS-SF8",
+        "1: CSS-SF7",
+        "2: MSK-1M+FEC",
+        "3: MSK-2M",
+        "4: MSK-4M",
+        "5: OFDM-QPSK",
+        "6: OFDM-16Q",
+        "7: OFDM-64Q",
+    ]
+
+    ax1.axvspan(
+        csa_start,
+        csa_commit,
+        color=AMBER,
+        alpha=0.20,
+        zorder=1,
+        label="Encrypted CSA countdown (ch 75 -> 18)",
+    )
+    ax1.axvline(csa_commit, color=AMBER, linewidth=1.2, linestyle="--", zorder=2)
+
+    l1 = ax1.step(
+        steps,
+        mcs,
+        where="post",
+        color=TEAL,
+        linewidth=2.2,
+        zorder=4,
+        label="Negotiated MCS (LinkController)",
+    )
+    ax1.set_xlim(0.0, float(steps[-1]))
+    ax1.set_ylim(-0.5, 7.8)
+    ax1.set_yticks(range(8))
+    ax1.set_yticklabels(mcs_labels, fontsize=7.6, color=INK)
+    ax1.set_xlabel("Encrypted Frame Exchange (#)")
+    ax1.set_ylabel("Active MCS Tier", color=TEAL, fontweight="bold")
+    ax1.tick_params(axis="y", colors=TEAL)
+
+    ax1_r = ax1.twinx()
+    ax1_r.spines["top"].set_visible(False)
+    ax1_r.spines["right"].set_color(NAVY)
+    ax1_r.axhline(0.0, color=LIGHT_SLATE, linewidth=0.8, linestyle=":", zorder=1)
+    l2 = ax1_r.plot(
+        steps,
+        snr,
+        color=NAVY,
+        linewidth=1.45,
+        linestyle="--",
+        alpha=0.82,
+        zorder=3,
+        label="Channel SNR (dB)",
+    )
+    ax1_r.set_ylim(-14.0, 34.0)
+    ax1_r.set_ylabel("Scripted SNR Input (dB)", color=NAVY, fontweight="bold")
+    ax1_r.tick_params(axis="y", colors=NAVY, labelsize=8.0)
+
+    ax1.annotate(
+        "Fast step-down\n(SNR < floor + 2 dB)",
+        xy=(25.0, 4.0),
+        xytext=(2.5, 2.75),
+        fontsize=7.0,
+        fontweight="bold",
+        color=CORAL,
+        arrowprops={"arrowstyle": "->", "color": CORAL, "lw": 0.9},
+        zorder=6,
+    )
+    ax1.annotate(
+        "CSA hop\nch 75->18",
+        xy=(csa_commit, 0.05),
+        xytext=(csa_commit + 6.0, 0.12),
+        fontsize=7.0,
+        fontweight="bold",
+        color=AMBER,
+        arrowprops={"arrowstyle": "->", "color": AMBER, "lw": 0.9},
+        zorder=6,
+    )
+    ax1.annotate(
+        "Conservative step-up\n(5 ACKs + >=5 dB margin)",
+        xy=(85.0, 4.0),
+        xytext=(73.0, 1.35),
+        fontsize=7.0,
+        fontweight="bold",
+        color=TEAL,
+        arrowprops={"arrowstyle": "->", "color": TEAL, "lw": 0.9},
+        zorder=6,
+    )
+
+    csa_patch = patches.Patch(
+        facecolor=AMBER, alpha=0.25, edgecolor=AMBER, label="CSA hop (ch 75 -> 18)"
+    )
+    handles = [l1[0], l2[0], csa_patch]
+    ax1.legend(
+        handles=handles,
+        loc="upper center",
+        bbox_to_anchor=(0.48, 0.99),
+        frameon=True,
+        facecolor="#FFFFFF",
+        edgecolor=BADGE_EDGE,
+        fontsize=6.7,
+    )
+    add_panel_title(ax1, "a", "Negotiated MCS Staircase & Encrypted CSA Hop")
+
+    # --- Panel b: Live ESP32-S3 SACK Pipelining & Dual-Core Goodput ---
+    style_axes(ax2)
+    rows: list[tuple[str, float, float | None, str, str]] = [
+        ("MSK-4M\n(dual-core SACK)", 385.0, None, "360-410k (pk 463k)", AMBER),
+        ("OFDM-64QAM\n(dual-core SACK+HARQ)", 370.0, 314.0, "345-394k (99-100% ACK)", TEAL),
+        ("OFDM-16QAM\n(dual-core SACK)", 316.0, None, "296-337k (99.5-100%)", TEAL),
+        ("OFDM-16QAM\n(single-core SACK)", 94.0, 44.0, "86-105k (2.14x)", NAVY),
+        ("OFDM-64QAM\n(single-core SACK)", 83.0, 35.0, "62-115k (2.37x)", NAVY),
+    ]
+    y = np.arange(len(rows))
+    h = 0.34
+    for i, (_lbl, after, before, note, col) in enumerate(rows):
+        if before is not None:
+            ax2.barh(
+                i + h / 2,
+                before,
+                height=h,
+                color=LIGHT_SLATE,
+                edgecolor="#475569",
+                linewidth=0.55,
+                zorder=3,
+                label="Baseline (ea9a2e0)" if i == 1 else None,
+            )
+            ax2.barh(
+                i - h / 2,
+                after,
+                height=h,
+                color=col,
+                edgecolor="#0F172A",
+                linewidth=0.55,
+                zorder=3,
+            )
+            y_txt = i - h / 2
+        else:
+            ax2.barh(
+                i,
+                after,
+                height=0.46,
+                color=col,
+                edgecolor="#0F172A",
+                linewidth=0.55,
+                zorder=3,
+            )
+            y_txt = float(i)
+        ax2.text(
+            after + 8.0,
+            y_txt,
+            note,
+            va="center",
+            ha="left",
+            fontsize=7.4,
+            fontweight="bold",
+            fontfamily="monospace",
+            color=col,
+        )
+
+    ax2.set_xlim(0.0, 595.0)
+    ax2.set_yticks(y)
+    ax2.set_yticklabels([r[0] for r in rows], fontsize=7.8, color=INK)
+    ax2.invert_yaxis()
+    ax2.set_xlabel("Authenticated AES-128-CCM Goodput (kbps, live ESP32-S3)")
+    ax2.legend(
+        handles=[
+            patches.Patch(facecolor=TEAL, edgecolor="#0F172A", label="Dual-core SACK (OFDM)"),
+            patches.Patch(facecolor=AMBER, edgecolor="#0F172A", label="Dual-core SACK (MSK-4M)"),
+            patches.Patch(facecolor=NAVY, edgecolor="#0F172A", label="Single-core SACK (current)"),
+            patches.Patch(facecolor=LIGHT_SLATE, edgecolor="#475569", label="Baseline (ea9a2e0)"),
+        ],
+        loc="lower right",
+        bbox_to_anchor=(0.99, 0.03),
+        frameon=True,
+        facecolor="#FFFFFF",
+        edgecolor=BADGE_EDGE,
+        fontsize=6.8,
+    )
+    add_panel_title(ax2, "b", "Live ESP32-S3 Authenticated SACK Goodput")
+
+    fig.text(
+        0.04,
+        0.018,
+        "Live ESP32-S3 adaptive telemetry: 83-bin ISM scan 11 ms  |  "
+        "Encrypted CSA hops 8-10/10  |  CSS-SF7 80% ACK  |  CSS-SF10 -17.2 dB floor  |  "
+        "HW AES-128-CCM 2.42 us/blk",
+        ha="left",
+        fontsize=7.5,
+        fontfamily="monospace",
+        color=MUTED,
+    )
+
+    fig.tight_layout(rect=(0.01, 0.055, 0.99, 0.895), w_pad=2.4)
+    fig.savefig(out_path, dpi=300)
+    plt.close(fig)
+
+
 def main() -> int:
-    """Parse CLI args and render all seven scientific figures."""
+    """Parse CLI args and render all eight scientific figures."""
     parser = argparse.ArgumentParser(description="Render esp32-sdr-rs scientific RF figures.")
     parser.add_argument("--data", type=Path, required=True, help="Path to demo_data.json")
     parser.add_argument(
@@ -1839,6 +2068,7 @@ def main() -> int:
     p5 = args.out_dir / "rf_tuning_map.png"
     p6 = args.out_dir / "sram_dma_map.png"
     p7 = args.out_dir / "ota_before_after.png"
+    p8 = args.out_dir / "sdr_link_adaptive.png"
     plot_waveforms_4panel(data, p1, ota_data=ota_data)
     plot_dsp_speedup(p2)
     plot_rf_envelope(data, p3)
@@ -1846,7 +2076,8 @@ def main() -> int:
     plot_rf_tuning_map(p5)
     plot_sram_dma_map(p6)
     plot_ota_before_after(p7)
-    rendered = ", ".join(p.name for p in (p1, p2, p3, p4, p5, p6, p7))
+    plot_sdr_link_adaptive(data, p8)
+    rendered = ", ".join(p.name for p in (p1, p2, p3, p4, p5, p6, p7, p8))
     print(f"Rendered: {rendered} -> {args.out_dir}")
     return 0
 
