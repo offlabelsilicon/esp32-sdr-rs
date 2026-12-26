@@ -50,7 +50,9 @@ pub(crate) static BITREV_BYTES_64: [u16; 64] = build_bitrev_bytes::<64>(6);
 pub(crate) static BITREV_BYTES_128: [u16; 128] = build_bitrev_bytes::<128>(7);
 #[unsafe(link_section = ".data.pie_bitrev256")]
 pub(crate) static BITREV_BYTES_256: [u16; 256] = build_bitrev_bytes::<256>(8);
+#[unsafe(link_section = ".data.pie_bitrev512")]
 pub(crate) static BITREV_BYTES_512: [u16; 512] = build_bitrev_bytes::<512>(9);
+#[unsafe(link_section = ".data.pie_bitrev1024")]
 pub(crate) static BITREV_BYTES_1024: [u16; 1024] = build_bitrev_bytes::<1024>(10);
 
 /// Linearly interpolated Q15 sine for `phase_1024 in 0..1024` (matches `sdr_core::fft`).
@@ -114,6 +116,7 @@ const fn build_fft_twiddles_1024() -> [i16; 2040] {
     out
 }
 
+#[unsafe(link_section = ".data.pie_tw1024")]
 pub(crate) static FFT_TWIDDLES_1024: Align16<[i16; 2040]> = Align16(build_fft_twiddles_1024());
 
 /// Generator polynomials `G0 = 0o171`, `G1 = 0o133` butterfly sign masks (`0` = `+1`, `-1` = `-1`).

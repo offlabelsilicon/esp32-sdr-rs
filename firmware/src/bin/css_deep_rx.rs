@@ -24,13 +24,14 @@ use sdr_link::{
 use static_cell::ConstStaticCell;
 
 const NET_ID: u16 = 0xBEEF;
-// 12B base hdr + 4B CCM epoch + 8B AES-128-CCM MIC + 2B CRC = 26B encrypted wire frame
-// (45 SF10 payload symbols = 46,080 chips -> fits 47,104-chip ring in 92 KiB SRAM).
+// 12B base hdr + 4B CCM epoch + 8B AES-128-CCM MIC + 2B CRC = 26B encrypted wire frame.
+// Incremental symbol-by-symbol `DecodePayload` only needs a 16,384-chip (power-of-two)
+// ring (`32 KiB`, saving `64 KiB` SRAM vs full-block buffering) for preamble/SFD lookback.
 const BLOCK_WIRE_BYTES: u8 = 26;
 
-// 4 x 256 packed words = 4 KiB SPSC chip queue (`4 x 512 chips = 2.048 ms` cushion).
-static CHIP_Q: BurstQueue<256, 4> = BurstQueue::new();
-static DEEP_STATE: ConstStaticCell<CssDeepState<48_128, 224>> =
+// 16 x 256 packed words = 16 KiB SPSC chip queue (`16 x 512 chips = 8.192 ms` cushion).
+static CHIP_Q: BurstQueue<256, 16> = BurstQueue::new();
+static DEEP_STATE: ConstStaticCell<CssDeepState<16_384, 224>> =
     ConstStaticCell::new(CssDeepState::new());
 static CORE1_STACK: ConstStaticCell<Stack<10_752>> = ConstStaticCell::new(Stack::new());
 
@@ -119,7 +120,7 @@ fn main() -> ! {
     let _guard = cpu
         .start_app_core(CORE1_STACK.take(), move || {
             let state = DEEP_STATE.take();
-            let modem: CssDeepModem<48_128, 224> = CssDeepModem;
+            let modem: CssDeepModem<16_384, 224> = CssDeepModem;
             let profile = deep_profile();
             modem.reset(state);
 
@@ -239,13 +240,13 @@ fn main() -> ! {
         if last_stat.elapsed() >= Duration::from_secs(5) {
             let _ = writeln!(
                 ctx.uart,
-                "[css-deep-rx] 5s(g={}%): total_ok={last_seen} pre={} sfd={} blk={} cfo_q8={} wlen={} qdrop={q_drops} ovr={dma_ovr}",
+                "[css-deep-rx] 5s: g={}% ok={last_seen} pre={} sfd={} blk={} cfo_q8={} wlen={} qdrop={q_drops} ovr={dma_ovr}",
                 gains[gain_idx],
                 DIAG_PRE.load(Ordering::Relaxed),
                 DIAG_SFD.load(Ordering::Relaxed),
                 DIAG_BLK.load(Ordering::Relaxed),
                 DIAG_CFO.load(Ordering::Relaxed),
-                DIAG_WLEN.load(Ordering::Relaxed)
+                DIAG_WLEN.load(Ordering::Relaxed),
             );
             last_stat = Instant::now();
         }

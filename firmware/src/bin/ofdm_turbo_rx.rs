@@ -32,7 +32,7 @@ const OFDM_TX_AMP: i16 = 196;
 const MSK_TX_AMP: i16 = 192;
 
 #[cfg(not(feature = "ota-dump"))]
-const RX_RING_WORDS: usize = 17_920; // 70 KiB zero-copy ring (stays clear below BANK0)
+const RX_RING_WORDS: usize = 16_896; // 66 KiB zero-copy ring (keeps >3.5 KiB headroom below BANK0)
 #[cfg(feature = "ota-dump")]
 const RX_RING_WORDS: usize = 15_360; // 60 KiB when ota-dump reserves 5.6 KiB constellation buffer
 const RX_MAX_BURST_WORDS: usize = 9_600;

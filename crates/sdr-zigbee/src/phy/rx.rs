@@ -208,61 +208,86 @@ impl ZigbeeRxState {
         (acc, asum)
     }
 
+    /// Single-symbol DC-removed correlation against a known symbol `sym`, used for fast
+    /// `±1`-sample timing lock checks (`16x` cheaper than a full 16-symbol correlation).
+    #[inline]
+    fn corr_known_sym(&self, pos: usize, sym: u8) -> i32 {
+        let seq = &DIFF_MSK_TABLE[usize::from(sym & 0x0F)];
+        let mut psum = 0i32;
+        let mut nsum = 0i32;
+        let mut pcnt = 0i32;
+        for (k, &c) in seq.iter().enumerate() {
+            let v = self.ring_cross[(pos + (k << 1)) & RING_MASK];
+            if c > 0 {
+                psum += v;
+                pcnt += 1;
+            } else {
+                nsum += v;
+            }
+        }
+        let dc = div31_approx(psum + nsum);
+        (psum - nsum) - dc * (2 * pcnt - 31)
+    }
+
     /// Branchless 4-chip Gray-tree 16-symbol soft correlator computing bit-identical
     /// 31-chip `+9 dB` DSSS correlations across all 16 IEEE 802.15.4 symbols.
     ///
-    /// Also accumulates pattern-unbiased `+1`/`-1` chip sums for CFO estimation.
+    /// Accumulates pattern-unbiased `+1`/`-1` chip sums over the first 16 symbols
+    /// (`496` chips, plenty for `< 1 kHz` CFO accuracy) so long `127 B` PSDUs avoid
+    /// redundant per-chip `i64` loops and stay well below the `16 MS/s` real-time budget.
     #[inline]
     fn correlate_symbol(&mut self, pos: usize, accum_cfo: bool) -> (u8, i32, i32) {
         let mut raw_chips = [0i32; 32];
         let mut sum = 0i32;
-        for (k, slot) in raw_chips[..31].iter_mut().enumerate() {
-            let v = self.ring_cross[(pos + (k << 1)) & RING_MASK];
+        let mut p = pos;
+        for slot in &mut raw_chips[..31] {
+            let v = self.ring_cross[p & RING_MASK];
             *slot = v;
             sum += v;
+            p = p.wrapping_add(2);
         }
         let dc = div31_approx(sum);
-        let mut chips = [0i32; 32];
         let mut asum = 0i32;
-        for (dst, &raw) in chips[..31].iter_mut().zip(raw_chips[..31].iter()) {
-            let x = raw - dc;
-            *dst = x;
-            asum += x.abs();
-        }
-
-        // Precompute all 16 signed 4-chip combinations for each of the 8 groups (`96` adds).
-        let mut gtbl = [[0i32; 16]; 8];
+        // Precompute the 8 positive-leading 4-chip combinations per group (`64` i32s on stack;
+        // indices `8..16` are exact negations of `0..8`), keeping stack traffic minimal.
+        let mut gtbl = [[0i32; 8]; 8];
         for (g, row) in gtbl.iter_mut().enumerate() {
-            let b = g * 4;
-            let p01 = chips[b] + chips[b + 1];
-            let m01 = chips[b] - chips[b + 1];
-            let p23 = chips[b + 2] + chips[b + 3];
-            let m23 = chips[b + 2] - chips[b + 3];
-            row[0] = p01 + p23; // + + + +
-            row[1] = p01 + m23; // + + + -
-            row[2] = p01 - m23; // + + - +
-            row[3] = p01 - p23; // + + - -
-            row[4] = m01 + p23; // + - + +
-            row[5] = m01 + m23; // + - + -
-            row[6] = m01 - m23; // + - - +
-            row[7] = m01 - p23; // + - - -
-            for i in 0..8 {
-                row[8 + i] = -row[i];
-            }
+            let b = g << 2;
+            let c0 = raw_chips[b] - dc;
+            let c1 = raw_chips[b + 1] - dc;
+            let c2 = raw_chips[b + 2] - dc;
+            let c3 = if g < 7 { raw_chips[b + 3] - dc } else { 0 };
+            asum += c0.abs() + c1.abs() + c2.abs() + c3.abs();
+            let p01 = c0 + c1;
+            let m01 = c0 - c1;
+            let p23 = c2 + c3;
+            let m23 = c2 - c3;
+            row[0] = p01 + p23;
+            row[1] = p01 + m23;
+            row[2] = p01 - m23;
+            row[3] = p01 - p23;
+            row[4] = m01 + p23;
+            row[5] = m01 + m23;
+            row[6] = m01 - m23;
+            row[7] = m01 - p23;
         }
 
-        // Evaluate base symbols `0..8` (`8 * 8 = 64` adds); negative scores select `sym + 8`.
+        // Evaluate base symbols `0..8`; negative scores select `sym + 8`.
+        let g_val = |row: &[i32; 8], idx: u8| -> i32 {
+            let v = row[usize::from(idx & 7)];
+            if (idx & 8) != 0 { -v } else { v }
+        };
         let mut best_sym = 0u8;
         let mut best_score = i32::MIN;
         for (sym, idxs) in SYM_G4_IDX.iter().enumerate() {
-            let acc = gtbl[0][usize::from(idxs[0])]
-                + gtbl[1][usize::from(idxs[1])]
-                + gtbl[2][usize::from(idxs[2])]
-                + gtbl[3][usize::from(idxs[3])]
-                + gtbl[4][usize::from(idxs[4])]
-                + gtbl[5][usize::from(idxs[5])]
-                + gtbl[6][usize::from(idxs[6])]
-                + gtbl[7][usize::from(idxs[7])];
+            let acc = g_val(&gtbl[0], idxs[0])
+                + g_val(&gtbl[1], idxs[1])
+                + g_val(&gtbl[2], idxs[2])
+                + g_val(&gtbl[3], idxs[3])
+                + g_val(&gtbl[4], idxs[4])
+                + g_val(&gtbl[5], idxs[5])
+                + g_val(&gtbl[6], idxs[6])
+                + g_val(&gtbl[7], idxs[7]);
             if acc >= 0 {
                 if acc > best_score {
                     best_score = acc;
@@ -273,17 +298,20 @@ impl ZigbeeRxState {
                 best_sym = (sym + 8) as u8;
             }
         }
-        if accum_cfo {
+        if accum_cfo && self.cfo_pos_cnt + self.cfo_neg_cnt < 512 {
             let seq = &DIFF_MSK_TABLE[usize::from(best_sym)];
+            let mut psum = 0i32;
+            let mut pcnt = 0i32;
             for (&raw, &c) in raw_chips[..31].iter().zip(seq.iter()) {
                 if c > 0 {
-                    self.cfo_pos_sum += i64::from(raw);
-                    self.cfo_pos_cnt += 1;
-                } else {
-                    self.cfo_neg_sum += i64::from(raw);
-                    self.cfo_neg_cnt += 1;
+                    psum += raw;
+                    pcnt += 1;
                 }
             }
+            self.cfo_pos_sum += i64::from(psum);
+            self.cfo_pos_cnt += i64::from(pcnt);
+            self.cfo_neg_sum += i64::from(sum - psum);
+            self.cfo_neg_cnt += i64::from(31 - pcnt);
         }
         (best_sym, best_score, asum)
     }
@@ -310,6 +338,7 @@ impl ZigbeeRxState {
     /// Decimates `16 MS/s` `iq10` words to `4 MS/s` (`2` samples/chip), computes the
     /// differential MSK discriminator `Im(z[n] * conj(z[n-1]))`, and writes into `ring_cross`.
     /// Returns the peak `|cross|` observed in this chunk for quiet-block gating.
+    #[allow(clippy::too_many_lines)]
     fn decimate_iq10_to_ring(&mut self, words: &[u32]) -> i32 {
         self.seed_dc_if_needed(words);
 
@@ -367,30 +396,48 @@ impl ZigbeeRxState {
         let mut blk_peak_cross = 0i32;
         let chunks = slice.chunks_exact(4);
         let rem = chunks.remainder();
-        for ch in chunks {
-            let s0 = Sample::from_esp_iq10(ch[0]);
-            let s2 = Sample::from_esp_iq10(ch[2]);
-            let raw_i = (i32::from(s0.re) + i32::from(s2.re)) << 1;
-            let raw_q = (i32::from(s0.im) + i32::from(s2.im)) << 1;
-            blk_sum_re += raw_i;
-            blk_sum_im += raw_q;
-            blk_n += 4;
-            let bi = raw_i - dc_re4;
-            let bq = raw_q - dc_im4;
-            if has_prev {
-                // Differential MSK phase discriminator: Im(z[n] * conj(z[n-1])) = q*prev_i - i*prev_q.
-                let cross = (bq * prev_i - bi * prev_q) >> 4;
-                self.ring_cross[wr & RING_MASK] = cross;
-                let a = cross.abs();
-                if a > blk_peak_cross {
-                    blk_peak_cross = a;
+        if tracking {
+            // Fast path while tracking an active frame: DC is frozen and quiet-block
+            // gating is unused, so skip per-sample DC/peak bookkeeping.
+            for ch in chunks {
+                let s0 = Sample::from_esp_iq10(ch[0]);
+                let s2 = Sample::from_esp_iq10(ch[2]);
+                let bi = ((i32::from(s0.re) + i32::from(s2.re)) << 1) - dc_re4;
+                let bq = ((i32::from(s0.im) + i32::from(s2.im)) << 1) - dc_im4;
+                if has_prev {
+                    self.ring_cross[wr & RING_MASK] = (bq * prev_i - bi * prev_q) >> 4;
+                    wr = wr.wrapping_add(1);
+                } else {
+                    has_prev = true;
                 }
-                wr = wr.wrapping_add(1);
-            } else {
-                has_prev = true;
+                prev_i = bi;
+                prev_q = bq;
             }
-            prev_i = bi;
-            prev_q = bq;
+        } else {
+            for ch in chunks {
+                let s0 = Sample::from_esp_iq10(ch[0]);
+                let s2 = Sample::from_esp_iq10(ch[2]);
+                let raw_i = (i32::from(s0.re) + i32::from(s2.re)) << 1;
+                let raw_q = (i32::from(s0.im) + i32::from(s2.im)) << 1;
+                blk_sum_re += raw_i;
+                blk_sum_im += raw_q;
+                blk_n += 4;
+                let bi = raw_i - dc_re4;
+                let bq = raw_q - dc_im4;
+                if has_prev {
+                    let cross = (bq * prev_i - bi * prev_q) >> 4;
+                    self.ring_cross[wr & RING_MASK] = cross;
+                    let a = cross.abs();
+                    if a > blk_peak_cross {
+                        blk_peak_cross = a;
+                    }
+                    wr = wr.wrapping_add(1);
+                } else {
+                    has_prev = true;
+                }
+                prev_i = bi;
+                prev_q = bq;
+            }
         }
         self.prev_i = prev_i;
         self.prev_q = prev_q;
@@ -559,14 +606,15 @@ impl ZigbeeRxState {
         self.psdu[self.byte_idx] = (nib << 4) | lo;
         self.byte_idx += 1;
 
-        // Gentle ±1 sample timing lock check every 16 bytes for long 127 B frames.
-        if self.byte_idx % 16 == 0 && self.wr >= self.next_sym + 65 {
-            let (_, s0, _) = self.correlate_symbol(self.next_sym, false);
-            let (_, sm, _) = self.correlate_symbol(self.next_sym - 1, false);
-            let (_, sp, _) = self.correlate_symbol(self.next_sym + 1, false);
-            if sm > s0 && sm >= sp {
+        // Gentle ±1 sample timing lock check every 16 bytes for long 127 B frames using
+        // the just-decoded symbol `nib` (`2` single-symbol correlations instead of `48`).
+        if self.byte_idx % 16 == 0 {
+            let sym_pos = self.next_sym - 64;
+            let sm = self.corr_known_sym(sym_pos - 1, nib);
+            let sp = self.corr_known_sym(sym_pos + 1, nib);
+            if sm > score && sm >= sp {
                 self.next_sym -= 1;
-            } else if sp > s0 {
+            } else if sp > score {
                 self.next_sym += 1;
             }
         }

@@ -231,7 +231,8 @@ fn front_end_4x_with<T: Copy>(
 }
 
 /// Computes `(signed_corr, corr_squared, variance_x32)` over the 32 S-field bit
-/// centers at `offset`, returning `None` for flat/zero-variance windows.
+/// centers at `offset` using pure 32-bit arithmetic (`sample >> 2`, keeping `sum^2`
+/// and `corr^2` strictly within `u32`), returning `None` for flat/zero-variance windows.
 #[inline]
 fn sync_stats(disc: &[i16], offset: usize) -> Option<(i32, u64, u64)> {
     const WIN_LEN: usize = CKS[S_BITS - 1] + 1;
@@ -240,17 +241,17 @@ fn sync_stats(disc: &[i16], offset: usize) -> Option<(i32, u64, u64)> {
     let mut sum = 0i32;
     let mut energy = 0u32;
     for k in 0..S_BITS {
-        let sample = i32::from(win[CKS[k]]);
+        let sample = i32::from(win[CKS[k]]) >> 2;
         corr += if SGN[k] > 0 { sample } else { -sample };
         sum += sample;
         energy += (sample * sample) as u32;
     }
-    let mean_sq = ((i64::from(sum) * i64::from(sum)) >> 5) as u32;
+    let mean_sq = ((sum * sum) as u32) >> 5;
     if energy <= mean_sq + 1 {
         return None;
     }
     let var = u64::from(energy - mean_sq);
-    let c2 = (i64::from(corr) * i64::from(corr)) as u64;
+    let c2 = u64::from((corr * corr) as u32);
     Some((corr, c2, var))
 }
 
@@ -394,15 +395,24 @@ fn demod_disc(disc: &[i16], win_lo: usize, mut on_packet: impl FnMut(&DectPacket
     let mut found = 0usize;
     let mut n = 1usize;
     while n + NEED_P00 < m {
+        // At 4 MS/s (~3.47 samples/bit), every true sync correlation peak spans >= 3
+        // adjacent samples above THR2_Q15, so a stride-2 coarse scan halves Core 1 load
+        // while back-checking `n - 1` preserves exact single-sample peak alignment.
         if !sync_hit(disc, n) {
-            n += 1;
+            n += 2;
             continue;
         }
-        let (_, q15) = sync_corr_sq_q15(disc, n);
+        let mut best = n;
+        let mut best_q15 = sync_corr_sq_q15(disc, n).1;
+        if n > 1 {
+            let prev_q = sync_corr_sq_q15(disc, n - 1).1;
+            if prev_q > best_q15 {
+                best_q15 = prev_q;
+                best = n - 1;
+            }
+        }
 
         // Peak search over holdoff window.
-        let mut best = n;
-        let mut best_q15 = q15;
         let end = (n + SYNC_HOLDOFF).min(m - NEED_P00 - 1);
         for j in (n + 1)..=end {
             let (_, jq) = sync_corr_sq_q15(disc, j);

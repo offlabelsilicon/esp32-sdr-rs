@@ -278,6 +278,7 @@ pub(crate) fn modulate_2fsk_bytes_dac_iq10_iram(
     written
 }
 
+#[esp_hal::ram]
 pub(crate) fn msk4m_find_sync_iram(
     fm: &[i16],
     ph: usize,
@@ -328,6 +329,7 @@ pub(crate) fn msk4m_find_sync_iram(
     }
 }
 
+#[esp_hal::ram]
 pub(crate) fn msk4m_slice_bytes_iram(
     fm: &[i16],
     start_idx: usize,

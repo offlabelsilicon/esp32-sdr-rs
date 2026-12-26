@@ -94,11 +94,11 @@ fn main() -> ! {
 
                     if calibrated {
                         let net_q8 = raw_rtt_q8 - i64::from(cal_offset_q8);
-                        // One-way ToF in 0.1 ns units at 80 MS/s (12.5 ns/tick -> 125/2 per 256 Q8).
-                        let tof_ns_x10 = ((net_q8 * 125) / 512) as i32;
-                        batch_tof[batch_n] = tof_ns_x10;
+                        // One-way ToF in picoseconds at 80 MS/s (12,500 ps/tick -> 12,500 / 512 per Q8).
+                        let tof_ps = ((net_q8 * 12_500) / 512) as i32;
+                        batch_tof[batch_n] = tof_ps;
                         batch_n += 1;
-                        win_tof_sum += i64::from(tof_ns_x10);
+                        win_tof_sum += i64::from(tof_ps);
                         win_tof_n += 1;
 
                         if batch_n >= DOPPLER_PULSES {
@@ -119,7 +119,7 @@ fn main() -> ! {
                                 let d = i64::from(v - mean);
                                 var += (d * d) as u64;
                             }
-                            let std_ns_x10 = isqrt_u64(var / (DOPPLER_PULSES as u64));
+                            let std_ps = isqrt_u64(var / (DOPPLER_PULSES as u64));
                             let dop = doppler.analyze_with(Esp32S3Pie, prf_hz);
                             batch_n = 0;
                             batch_start = Instant::now();
@@ -127,22 +127,23 @@ fn main() -> ! {
                             if last_print.elapsed() >= Duration::from_secs(1) {
                                 let dt_ms = last_print.elapsed().as_millis().max(1);
                                 let rate_hz = (u64::from(win_ok) * 1_000) / dt_ms;
-                                let avg1s = (win_tof_sum / win_tof_n.max(1)) as i32;
-                                let avg_sign = if avg1s < 0 { '-' } else { '+' };
-                                let avg_abs = avg1s.unsigned_abs();
-                                let avg_cm = (avg1s * 30) / 10;
-                                let std_cm = (std_ns_x10 * 30) / 10;
+                                let avg1s_ps = (win_tof_sum / win_tof_n.max(1)) as i32;
+                                let avg_sign = if avg1s_ps < 0 { '-' } else { '+' };
+                                let avg_abs = avg1s_ps.unsigned_abs();
+                                let avg_cm = (avg1s_ps * 3) / 100;
+                                let std_cm_x10 = (std_ps * 3) / 10;
                                 let f_sign = if dop.peak_dhz < 0 { '-' } else { '+' };
                                 let f_abs = dop.peak_dhz.unsigned_abs();
                                 let _ = writeln!(
                                     ctx.uart,
-                                    "[sdr-radar80] {rate_hz}Hz (1s={win_ok}/{win_tries} tot={total_ok}/{total_tries}) ToF_1s={avg_sign}{}.{}ns ({:+}cm) std1={}.{}ns ({}cm) rng=[{},{}]d10 psr={}.{}dB/{}.{}dB raw_q8={last_raw_q8} | dop({prf_hz}Hz): f={f_sign}{}.{}Hz v={:+}cm/s snr={}.{}dB mot={}",
-                                    avg_abs / 10,
-                                    avg_abs % 10,
+                                    "[sdr-radar80] {rate_hz}Hz (1s={win_ok}/{win_tries} tot={total_ok}/{total_tries}) ToF_1s={avg_sign}{}.{:02}ns ({:+}cm) std1={}.{:02}ns ({}.{}cm) rng=[{},{}]ps psr={}.{}dB/{}.{}dB raw_q8={last_raw_q8} | dop({prf_hz}Hz): f={f_sign}{}.{}Hz v={:+}cm/s snr={}.{}dB mot={}",
+                                    avg_abs / 1_000,
+                                    (avg_abs % 1_000) / 10,
                                     avg_cm,
-                                    std_ns_x10 / 10,
-                                    std_ns_x10 % 10,
-                                    std_cm,
+                                    std_ps / 1_000,
+                                    (std_ps % 1_000) / 10,
+                                    std_cm_x10 / 10,
+                                    std_cm_x10 % 10,
                                     b_min,
                                     b_max,
                                     pulse0_psr_q4 >> 4,

@@ -21,13 +21,13 @@ use sdr_link::{
 };
 use static_cell::ConstStaticCell;
 
-const CSS_RING_CHIPS: usize = 16_384;
+const CSS_RING_CHIPS: usize = 8_192;
 const MSK_BURST_WORDS: usize = 11_520;
 const MSK_VITERBI_BITS: usize = 512;
 const OFDM_VITERBI_BITS: usize = 1_056;
 const CSS_RX_CHUNK_WORDS: usize = 2_048;
 const MSK_RX_CHUNK_WORDS: usize = 256;
-const CSS_PACING: CssRxPacing = CssRxPacing::CONSTRAINED_SINGLE_CORE;
+const CSS_PACING: CssRxPacing = CssRxPacing::FULL_RATE;
 
 type BoardMskScratch = MskScratch<MSK_BURST_WORDS, MSK_VITERBI_BITS>;
 type BoardMskModem = MskModem<MSK_BURST_WORDS, MSK_VITERBI_BITS>;
@@ -131,7 +131,6 @@ fn rx_wait_frame(
             pacing: CSS_PACING,
         };
         let modem: BoardCssModem = CssModem;
-        modem.reset(rx.css);
         radio.stream_gapless(CSS_RX_CHUNK_WORDS, |raw, ovr| {
             if ovr {
                 overruns = overruns.wrapping_add(1);
@@ -142,7 +141,9 @@ fn rx_wait_frame(
                     got = Some((*frame, meta));
                 }
             });
-            got.is_none() && (!chunks.is_multiple_of(4) || start.elapsed() < limit)
+            let elapsed = start.elapsed();
+            let hold_active = rx.css.is_active() && elapsed < limit + limit;
+            got.is_none() && (!chunks.is_multiple_of(4) || elapsed < limit || hold_active)
         });
     } else if mcs.is_ofdm() {
         let mut profile = OfdmProfile::new(mcs, NET_ID);
@@ -200,6 +201,7 @@ fn rx_wait_frame(
 fn main() -> ! {
     let mut ctx = init_app(BootConfig::telemetry("link-peer", 2_475_000, Some(50)));
     warn_example_key(&mut ctx.uart);
+    ctx.radio.set_tx_wideband(true);
 
     let mut rx = RxStates {
         msk: MSK_STATE.take(),
@@ -242,11 +244,22 @@ fn main() -> ! {
     let mut in_sack_burst = false;
     let mut sack_peer_addr: u16 = 0;
     let mut sack_last_meta = RxMeta::default();
+    let mut last_rx_mcs = ctrl.current_mcs();
 
     loop {
         let cur_mcs = ctrl.current_mcs();
+        if cur_mcs != last_rx_mcs {
+            if cur_mcs.is_css() {
+                CssModem.reset(rx.css);
+            }
+            last_rx_mcs = cur_mcs;
+        }
         let rx_amp = if cur_mcs.is_ofdm() { 320 } else { 192 };
-        let wait_ms = if in_sack_burst { 28 } else { 200 };
+        let wait_ms = if in_sack_burst {
+            u64::from(cur_mcs.ack_timeout_ms(64))
+        } else {
+            200
+        };
 
         let (rx_opt, ovr) = rx_wait_frame(&mut ctx.radio, cur_mcs, &mut rx, wait_ms, |f| {
             f.hdr.dst_addr == ROOT_ADDR && !f.hdr.flags.has(FrameFlags::ACK)
@@ -277,6 +290,9 @@ fn main() -> ! {
                 let t_turn = Instant::now();
                 if let Ok((ack_hdr, ack_pay, commit_next)) = ctrl.prepare_ack_for(&frame, meta) {
                     let _ = tx_link_frame(&mut ctx.radio, cur_mcs, &ack_hdr, &ack_pay, rx_amp);
+                    if cur_mcs.is_css() {
+                        CssModem.reset(rx.css);
+                    }
                     let ack_us = t_turn.elapsed().as_micros();
 
                     if let Some(csa) = frame.hdr.csa

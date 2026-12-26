@@ -9,8 +9,8 @@ use sdr_core::{SampleTime, TxStream};
 
 use super::regs::{
     BANK0, BANK0_BIT, BANK1, BANK1_BIT, DUMP_MAX, MEMORY_USE, RUN, TX_CONTROL, TX_RATE_80M,
-    flip_tx_bank_at_us, now_ccount, peek, poke, poll_done_now_iram, start_circular_tx,
-    stop_circular_tx_at_us, trigger_at_ccount, trigger_tx_at,
+    flip_tx_bank_at_ccount, now_ccount, peek, poke, poll_done_now_iram, start_circular_tx_ccount,
+    stop_circular_tx_at_ccount, trigger_at_ccount, trigger_tx_at,
 };
 use super::{RadioError, SocRadio};
 
@@ -253,15 +253,24 @@ impl SocRadio {
         self.hold_transmitter(true);
         let ctrl = RUN | (DAC_BLOCK_WORDS as u32);
         let target = at.map_or(0, |t| t.0);
-        let t0 = start_circular_tx(target, mem_b0, ctrl);
+        // Exact `240 MHz / 40 MHz = 6` CPU cycles per DAC sample; advance `base_cc` each
+        // bank so arbitrary multi-second streams never hit 32-bit `CCOUNT` half-wrap.
+        let mut base_cc = start_circular_tx_ccount(target, mem_b0, ctrl);
+        let mut base_sample: usize = 0;
 
         let mut blk: usize = 0;
         while blk + 1 < banks_filled {
             // Switch dead-center inside the `25.4 us` (`1,016`-sample) overlap window.
             let sw_sample = (blk + 1) * DAC_LOOP_STEP + (DAC_OVERLAP / 2);
-            let sw_us = (sw_sample as u64) / 40;
+            let delta_cycles = ((sw_sample - base_sample) as u32).wrapping_mul(6);
             let next_is_b1 = ((blk + 1) & 1) == 1;
-            flip_tx_bank_at_us(t0, sw_us, if next_is_b1 { mem_b1 } else { mem_b0 });
+            flip_tx_bank_at_ccount(
+                base_cc,
+                delta_cycles,
+                if next_is_b1 { mem_b1 } else { mem_b0 },
+            );
+            base_cc = base_cc.wrapping_add(delta_cycles);
+            base_sample = sw_sample;
 
             // The bank that was just playing (`blk & 1`) is now released by DMA and owned by CPU.
             if !stream_done {
@@ -285,8 +294,9 @@ impl SocRadio {
             blk += 1;
         }
 
-        let end_us = (total as u64).div_ceil(40);
-        stop_circular_tx_at_us(t0, end_us, before);
+        let rem_samples = total.saturating_sub(base_sample);
+        let end_cycles = (rem_samples as u32).saturating_mul(6);
+        stop_circular_tx_at_ccount(base_cc, end_cycles, before);
         self.hold_transmitter(false);
         total
     }

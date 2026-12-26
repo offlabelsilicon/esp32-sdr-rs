@@ -139,6 +139,7 @@ pub struct BurstExtractor<const MAX_WORDS: usize> {
     noise_ema: u32,
     dc_i: i32,
     dc_q: i32,
+    last_stride: usize,
     seeded: bool,
     in_burst: bool,
     hang_left: u8,
@@ -161,6 +162,7 @@ impl<const MAX_WORDS: usize> BurstExtractor<MAX_WORDS> {
             noise_ema: 0,
             dc_i: 0,
             dc_q: 0,
+            last_stride: 0,
             seeded: false,
             in_burst: false,
             hang_left: 0,
@@ -248,6 +250,10 @@ impl<const MAX_WORDS: usize> BurstExtractor<MAX_WORDS> {
         on_burst: &mut impl FnMut(u32, &[u32]),
     ) {
         let stride = cfg.stride.max(1);
+        if self.last_stride != stride {
+            self.seeded = false;
+            self.last_stride = stride;
+        }
         let mut si = 0i32;
         let mut sq = 0i32;
         for &w in blk.iter().step_by(64) {

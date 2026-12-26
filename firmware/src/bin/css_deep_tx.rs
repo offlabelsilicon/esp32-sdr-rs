@@ -86,15 +86,16 @@ fn main() -> ! {
                 }
             }
 
+            // Physical inter-frame quiet guard derived from SF symbol duration (`8` symbols =
+            // `8.192 ms` at SF10, enough for RX sync reset + `+M` fallback check).
+            let guard_us = (8 * profile.sf.chips()) as u64;
             let gap = Instant::now();
-            while gap.elapsed() < Duration::from_millis(120) {}
+            while gap.elapsed() < Duration::from_micros(guard_us) {}
         }
 
         let _ = writeln!(
             ctx.uart,
             "[css-deep-tx] sent 4x SF10+FEC+CCM frames @ amp={amp} (seq={seq})"
         );
-        let pause = Instant::now();
-        while pause.elapsed() < Duration::from_millis(200) {}
     }
 }

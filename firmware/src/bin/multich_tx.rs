@@ -30,7 +30,13 @@ const ZIGBEE_PAN: u16 = 0x1A2B;
 const ZIGBEE_DST: u16 = 0x0002;
 const ZIGBEE_SRC: u16 = 0x0001;
 const BEACON_MAC: [u8; 6] = [0xC0, 0xFF, 0xEE, 0x53, 0x4C, 0x48];
-const MAX_FDM_WORDS: usize = 10_800; // 270 us @ 40 MS/s
+// Full BLE ADV_NONCONN_IND ("SDR-4CH" + 2B tag) is 35 air bytes = 280 bits * 40 + 160 = 11,360 words.
+const MAX_FDM_WORDS: usize = 11_600; // 290 us @ 40 MS/s
+// Guard >= 4x RX BurstExtractor 16 us hang blocks (`hang_blocks = 2` + margin) so the
+// wideband FDM burst closes cleanly before the companion Zigbee frame starts.
+const FDM_TO_ZIGBEE_GUARD_US: u64 = 320;
+// Pacing interval between 4-protocol FDM rounds (gives Core 1 ~2.5 ms demod + UART budget).
+const FDM_ROUND_GAP_MS: u64 = 5;
 
 // Exact 40 MS/s NCO phase steps: `round(freq_hz / 40e6 * 2^32)`.
 const DPHI_NEG5M: u32 = 0xE000_0000; // -5.000 MHz -> 2470 MHz CC2510
@@ -40,7 +46,6 @@ const DPHI_POS5M: u32 = 0x2000_0000; // +5.000 MHz -> 2480 MHz BLE ch39
 static FDM_I: ConstStaticCell<[i16; MAX_FDM_WORDS]> = ConstStaticCell::new([0; MAX_FDM_WORDS]);
 static FDM_Q: ConstStaticCell<[i16; MAX_FDM_WORDS]> = ConstStaticCell::new([0; MAX_FDM_WORDS]);
 static TMP_DAC: ConstStaticCell<[u32; MAX_FDM_WORDS]> = ConstStaticCell::new([0; MAX_FDM_WORDS]);
-static FDM_DAC: ConstStaticCell<[u32; MAX_FDM_WORDS]> = ConstStaticCell::new([0; MAX_FDM_WORDS]);
 
 fn mix_add_dac(dac: &[u32], dphi: u32, acc_i: &mut [i16], acc_q: &mut [i16]) {
     let mut ph = 0u32;
@@ -67,7 +72,6 @@ fn main() -> ! {
     let fdm_i = FDM_I.take();
     let fdm_q = FDM_Q.take();
     let tmp_dac = TMP_DAC.take();
-    let fdm_dac = FDM_DAC.take();
 
     let _ = writeln!(
         ctx.uart,
@@ -165,14 +169,13 @@ fn main() -> ! {
         }
 
         for idx in 0..fdm_len {
-            fdm_dac[idx] = Sample::new(fdm_i[idx].clamp(-240, 240), fdm_q[idx].clamp(-240, 240))
+            tmp_dac[idx] = Sample::new(fdm_i[idx].clamp(-240, 240), fdm_q[idx].clamp(-240, 240))
                 .to_esp_dac_iq10();
         }
-        let _ = ctx.radio.transmit_raw_dac_ccount(None, &fdm_dac[..fdm_len]);
+        let _ = ctx.radio.transmit_raw_dac_ccount(None, &tmp_dac[..fdm_len]);
 
-        // Brief 500 us quiet gap so RX BurstExtractor frames the FDM burst cleanly before Zigbee.
         let g_gap = Instant::now();
-        while g_gap.elapsed() < Duration::from_micros(500) {}
+        while g_gap.elapsed() < Duration::from_micros(FDM_TO_ZIGBEE_GUARD_US) {}
 
         // Layer 4 (0 MHz = 2475 MHz): IEEE 802.15.4 Zigbee ch 25.
         let mut psdu = [0u8; MAX_PSDU];
@@ -202,6 +205,6 @@ fn main() -> ! {
             last_stat = Instant::now();
         }
         let g4 = Instant::now();
-        while g4.elapsed() < Duration::from_millis(5) {}
+        while g4.elapsed() < Duration::from_millis(FDM_ROUND_GAP_MS) {}
     }
 }

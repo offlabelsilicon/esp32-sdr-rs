@@ -199,6 +199,70 @@ impl Mcs {
             Self::Ofdm64Qam => "OFDM-64QAM",
         }
     }
+
+    /// Approximate physical on-air duration in microseconds for a serialized wire frame
+    /// of `wire_len` bytes (including preamble, sync/SFD, and FEC tail).
+    #[must_use]
+    pub const fn frame_airtime_us(self, wire_len: usize) -> u32 {
+        match self {
+            // 8 preamble + 2 SFD + (2 hdr + wire_len) symbols @ 256 us/sym (1 MS/s).
+            Self::CssSf8 => ((10 + wire_len + 2) * 256) as u32,
+            // 8 preamble + 2 SFD + ceil((wire_len + 2) * 8 / 7) symbols @ 128 us/sym.
+            Self::CssSf7 => ((10 + ((wire_len + 2) * 8).div_ceil(7)) * 128) as u32,
+            // 10 B preamble/sync/len + K=7 R1/2 coded wire + tail @ 8 us/byte (1 Mbps).
+            Self::Msk1mFec => ((10 + wire_len * 2 + 2) * 8) as u32,
+            // 10 B preamble/sync/len + wire @ 4 us/byte (2 Mbps).
+            Self::Msk2m => ((10 + wire_len) * 4) as u32,
+            // 10 B preamble/sync/len + wire @ 2 us/byte (4 Mbps).
+            Self::Msk4m => ((10 + wire_len) * 2) as u32,
+            // 70 us (2 STF + 4 LTF + 1 SIG) + 10 us/data sym @ 8 MS/s (48 / 96 / 192 data bits/sym).
+            Self::OfdmQpsk => (70 + (wire_len * 8 + 22).div_ceil(48) * 10) as u32,
+            Self::Ofdm16Qam => (70 + (wire_len * 8 + 22).div_ceil(96) * 10) as u32,
+            Self::Ofdm64Qam => (70 + (wire_len * 8 + 22).div_ceil(192) * 10) as u32,
+        }
+    }
+
+    /// Physical round-trip ACK timeout in milliseconds for an encrypted frame carrying
+    /// `payload_len` bytes, derived from TX/ACK air times plus single-core demod/encode
+    /// turnaround and a 2x margin.
+    #[must_use]
+    pub const fn ack_timeout_ms(self, payload_len: usize) -> u32 {
+        let data_wire = BASE_HDR_LEN + 6 + payload_len + MIC_LEN + CRC_LEN;
+        let ack_wire = BASE_HDR_LEN + 4 + 2 + MIC_LEN + CRC_LEN;
+        let air_us = self.frame_airtime_us(data_wire) + self.frame_airtime_us(ack_wire);
+        // Demod + AES-CCM + ACK modulate turnaround budget on single-core MCU.
+        let turn_us: u32 = match self {
+            Self::CssSf8 => 6_000,
+            Self::CssSf7 => 4_000,
+            Self::Msk1mFec => 3_500,
+            Self::OfdmQpsk | Self::Ofdm16Qam | Self::Ofdm64Qam => 4_500,
+            Self::Msk2m | Self::Msk4m => 2_000,
+        };
+        let total_ms = (air_us + turn_us).saturating_mul(2).div_ceil(1_000);
+        if total_ms < 6 { 6 } else { total_ms }
+    }
+
+    /// Minimum inter-frame gap in microseconds needed by a single-core receiver to
+    /// demodulate and decrypt one burst of `payload_len` bytes before the next burst
+    /// arrives during a back-to-back SACK window.
+    #[must_use]
+    pub const fn single_core_ifg_us(self, payload_len: usize) -> u32 {
+        let wire = BASE_HDR_LEN + 4 + payload_len + MIC_LEN + CRC_LEN;
+        let air = self.frame_airtime_us(wire);
+        match self {
+            Self::OfdmQpsk | Self::Ofdm16Qam | Self::Ofdm64Qam => 2_200 + air,
+            Self::Msk1mFec => 1_800 + air,
+            Self::Msk2m | Self::Msk4m => 500 + air,
+            Self::CssSf7 | Self::CssSf8 => 1_000,
+        }
+    }
+
+    /// Physical SACK wait timeout in milliseconds after transmitting the final frame of a
+    /// burst window (derived from `ack_timeout_ms` plus burst-tail settle).
+    #[must_use]
+    pub const fn sack_timeout_ms(self, payload_len: usize) -> u32 {
+        self.ack_timeout_ms(payload_len).saturating_mul(2)
+    }
 }
 
 /// Bitflags carried in `ver_flags` bits `5..0`.
@@ -741,6 +805,22 @@ mod tests {
                 }
             }
             assert_eq!(fast, ref_buf);
+        }
+    }
+
+    #[test]
+    fn mcs_airtime_and_timeouts_scale_monotonically_with_phy_rate() {
+        assert!(Mcs::CssSf8.frame_airtime_us(34) > Mcs::CssSf7.frame_airtime_us(34));
+        assert!(Mcs::CssSf7.frame_airtime_us(34) > Mcs::Msk1mFec.frame_airtime_us(34));
+        assert!(Mcs::Msk1mFec.frame_airtime_us(34) > Mcs::Msk2m.frame_airtime_us(34));
+        assert!(Mcs::Msk2m.frame_airtime_us(34) > Mcs::Msk4m.frame_airtime_us(34));
+        assert!(Mcs::OfdmQpsk.frame_airtime_us(90) > Mcs::Ofdm16Qam.frame_airtime_us(90));
+        assert!(Mcs::Ofdm16Qam.frame_airtime_us(90) > Mcs::Ofdm64Qam.frame_airtime_us(90));
+        for idx in 0..=7u8 {
+            let mcs = Mcs::from_u8(idx);
+            assert!(mcs.ack_timeout_ms(64) >= 6);
+            assert!(mcs.sack_timeout_ms(64) >= mcs.ack_timeout_ms(64));
+            assert!(mcs.single_core_ifg_us(64) >= 500);
         }
     }
 }

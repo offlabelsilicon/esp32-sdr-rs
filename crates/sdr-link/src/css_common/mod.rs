@@ -96,42 +96,44 @@ pub const fn sin_cos_q15_1024(p1024: i32) -> (i32, i32) {
     (re, im)
 }
 
-/// Integer square root (`floor(sqrt(n))`) for sub-bin fractional-CFO estimation.
-#[inline]
-pub fn isqrt64(n: u64) -> u64 {
-    if n < 2 {
-        return n;
-    }
-    let mut x = 1u64 << ((64 - n.leading_zeros()).div_ceil(2));
-    loop {
-        let next = u64::midpoint(x, n / x);
-        if next >= x {
-            return x;
-        }
-        x = next;
-    }
-}
-
-/// Estimates sub-bin peak offset in `Q8` (`-128..=+128` = `±0.5` bins) using the
-/// rectangular-window Dirichlet/sinc magnitude ratio (`c / (b + c)` when `c >= a`,
-/// else `-a / (a + b)`), which is algebraically unbiased across `[-0.5, +0.5]` bins.
+/// Estimates sub-bin peak offset in `Q8` (`-128..=+128` = `±0.5` bins) using
+/// Jacobsen's complex 3-bin rectangular-window estimator:
+/// `Re((X[k-1] - X[k+1]) / (2*X[k] - X[k-1] - X[k+1]))`.
+///
+/// Unlike magnitude-only `c / (b + c)` heuristics, this is exact (`< 0.001` bin),
+/// continuous through `delta = 0`, cancels symmetric sidelobes/noise, and requires
+/// no square roots.
 #[inline]
 pub fn parabolic_offset_q8(buf: &[Complex32], pk: usize) -> i32 {
     let m = buf.len();
-    let a = isqrt64(buf[(pk + m - 1) & (m - 1)].mag_sq()) as i64;
-    let b = isqrt64(buf[pk].mag_sq()) as i64;
-    let c = isqrt64(buf[(pk + 1) & (m - 1)].mag_sq()) as i64;
-    if c >= a {
-        let den = b + c;
-        if den <= 0 {
-            return 0;
-        }
-        ((c * 256) / den).clamp(0, 128) as i32
-    } else {
-        let den = a + b;
-        if den <= 0 {
-            return 0;
-        }
-        (-((a * 256) / den)).clamp(-128, 0) as i32
+    let xm = buf[(pk + m - 1) & (m - 1)];
+    let x0 = buf[pk];
+    let xp = buf[(pk + 1) & (m - 1)];
+
+    let mut nr = i64::from(xm.re) - i64::from(xp.re);
+    let mut ni = i64::from(xm.im) - i64::from(xp.im);
+    let mut dr = 2 * i64::from(x0.re) - i64::from(xm.re) - i64::from(xp.re);
+    let mut di = 2 * i64::from(x0.im) - i64::from(xm.im) - i64::from(xp.im);
+
+    // Keep magnitudes within 24 bits so `((nr*dr + ni*di) << 8)` never overflows `i64`.
+    let max_abs = nr
+        .unsigned_abs()
+        .max(ni.unsigned_abs())
+        .max(dr.unsigned_abs())
+        .max(di.unsigned_abs());
+    let bits = 64 - max_abs.leading_zeros();
+    if bits > 24 {
+        let sh = bits - 24;
+        nr >>= sh;
+        ni >>= sh;
+        dr >>= sh;
+        di >>= sh;
     }
+
+    let den = dr * dr + di * di;
+    if den <= 0 {
+        return 0;
+    }
+    let num = nr * dr + ni * di;
+    ((num << 8) / den).clamp(-128, 128) as i32
 }

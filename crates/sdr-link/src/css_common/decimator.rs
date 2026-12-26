@@ -145,6 +145,90 @@ impl CssDecimatorCore {
         self.dc_seeded = dc_seeded;
         written
     }
+
+    /// Decimates `words` (`16 MS/s` packed `iq10`) to `2 MS/s` (half-chip spacing,
+    /// 4-sample anti-alias boxcar every 8 raw samples), calling `emit(i, q)` for every
+    /// completed half-chip. Returns the number of half-chips emitted.
+    #[inline]
+    pub fn decimate_words_2x(&mut self, words: &[u32], mut emit: impl FnMut(i8, i8)) -> usize {
+        let mut idx = 0usize;
+        let mut written = 0usize;
+        let mut dc_i = self.dc_i_q4;
+        let mut dc_q = self.dc_q_q4;
+        let mut dc_seeded = self.dc_seeded;
+
+        if self.dec_cnt != 0 {
+            let mut j = self.dec_cnt;
+            let mut ai = self.dec_acc_i;
+            let mut aq = self.dec_acc_q;
+            while idx < words.len() && j != 0 {
+                let w = words[idx];
+                idx += 1;
+                if j < 4 {
+                    let s = Sample::from_esp_iq10(w);
+                    ai += i32::from(s.re);
+                    aq += i32::from(s.im);
+                }
+                j = (j + 1) & 7;
+                if j == 4 {
+                    let (ci, cq) = Self::finish_chip(ai, aq, &mut dc_i, &mut dc_q, &mut dc_seeded);
+                    emit(ci, cq);
+                    written += 1;
+                    ai = 0;
+                    aq = 0;
+                }
+            }
+            self.dec_cnt = j;
+            self.dec_acc_i = ai;
+            self.dec_acc_q = aq;
+        }
+
+        let chunks = words[idx..].chunks_exact(8);
+        let tail = chunks.remainder();
+        for blk in chunks {
+            let [w0, w1, w2, w3, ..] = blk else {
+                continue;
+            };
+            let s0 = Sample::from_esp_iq10(*w0);
+            let s1 = Sample::from_esp_iq10(*w1);
+            let s2 = Sample::from_esp_iq10(*w2);
+            let s3 = Sample::from_esp_iq10(*w3);
+            let ai = i32::from(s0.re) + i32::from(s1.re) + i32::from(s2.re) + i32::from(s3.re);
+            let aq = i32::from(s0.im) + i32::from(s1.im) + i32::from(s2.im) + i32::from(s3.im);
+            let (ci, cq) = Self::finish_chip(ai, aq, &mut dc_i, &mut dc_q, &mut dc_seeded);
+            emit(ci, cq);
+            written += 1;
+        }
+
+        if !tail.is_empty() {
+            let mut j = 0u8;
+            let mut ai = 0i32;
+            let mut aq = 0i32;
+            for &w in tail {
+                if j < 4 {
+                    let s = Sample::from_esp_iq10(w);
+                    ai += i32::from(s.re);
+                    aq += i32::from(s.im);
+                }
+                j += 1;
+                if j == 4 {
+                    let (ci, cq) = Self::finish_chip(ai, aq, &mut dc_i, &mut dc_q, &mut dc_seeded);
+                    emit(ci, cq);
+                    written += 1;
+                    ai = 0;
+                    aq = 0;
+                }
+            }
+            self.dec_cnt = j;
+            self.dec_acc_i = ai;
+            self.dec_acc_q = aq;
+        }
+
+        self.dc_i_q4 = dc_i;
+        self.dc_q_q4 = dc_q;
+        self.dc_seeded = dc_seeded;
+        written
+    }
 }
 
 /// Lightweight `16 MS/s -> 1 MS/s` 4-sample boxcar decimator + integer DC tracker

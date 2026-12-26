@@ -27,7 +27,8 @@ use sdr_link::{
 use static_cell::ConstStaticCell;
 
 // Single-core S3 SRAM sizing keeping `.bss` clear below `BANK0` (`0x3FCB_0000`).
-const CSS_RING_CHIPS: usize = 16_384;
+// Incremental 1-symbol `DecodePayload` needs only lookback depth; 8,192 chips = 32 SF8 / 64 SF7 syms.
+const CSS_RING_CHIPS: usize = 8_192;
 // 11,520 words (720 us @ 16 MS/s) accommodates encrypted MSK-1M-FEC frames with 8-byte CCM MIC
 // plus pre/post burst-gate guards (~11,008 words).
 const MSK_BURST_WORDS: usize = 11_520;
@@ -35,7 +36,9 @@ const MSK_VITERBI_BITS: usize = 512;
 const OFDM_VITERBI_BITS: usize = 1_056;
 const CSS_RX_CHUNK_WORDS: usize = 2_048;
 const MSK_RX_CHUNK_WORDS: usize = 256;
-const CSS_PACING: CssRxPacing = CssRxPacing::CONSTRAINED_SINGLE_CORE;
+// PIE-accelerated `dechirp_and_fft_peak_bfp` + incremental 1-symbol `DecodePayload`
+// runs at < 50% single-core CPU load, enabling full-rate preamble/SFD pacing.
+const CSS_PACING: CssRxPacing = CssRxPacing::FULL_RATE;
 
 type BoardMskScratch = MskScratch<MSK_BURST_WORDS, MSK_VITERBI_BITS>;
 type BoardMskModem = MskModem<MSK_BURST_WORDS, MSK_VITERBI_BITS>;
@@ -151,7 +154,9 @@ fn rx_wait_frame(
                     got = Some((*frame, meta));
                 }
             });
-            got.is_none() && (!chunks.is_multiple_of(4) || start.elapsed() < limit)
+            let elapsed = start.elapsed();
+            let hold_active = rx.css.is_active() && elapsed < limit + limit;
+            got.is_none() && (!chunks.is_multiple_of(4) || elapsed < limit || hold_active)
         });
     } else if mcs.is_ofdm() {
         let mut profile = OfdmProfile::new(mcs, NET_ID);
@@ -254,15 +259,17 @@ fn run_sack_burst_bench(
                     *byte = ((i as u8).wrapping_mul(37)).wrapping_add(slot);
                 }
                 let _ = tx_link_frame(radio, mcs, &hdr, &pay, tx_amp);
-                // Sleep only between frames; open RX immediately after the last frame so
-                // the peer's ~1 ms SACK reply is not missed during an 8 ms sleep.
+                // Pace inter-frame gap to the peer's physical single-core demod turnaround;
+                // open RX immediately after the last frame so the peer's SACK reply is caught.
                 if rem_mask != 0 {
+                    let gap_us = u64::from(mcs.single_core_ifg_us(PAY_LEN));
                     let gap = Instant::now();
-                    while gap.elapsed() < Duration::from_millis(8) {}
+                    while gap.elapsed() < Duration::from_micros(gap_us) {}
                 }
             }
 
-            let (sack_opt, ovr) = rx_wait_frame(radio, mcs, rx, 48, |f| {
+            let sack_wait_ms = u64::from(mcs.sack_timeout_ms(PAY_LEN));
+            let (sack_opt, ovr) = rx_wait_frame(radio, mcs, rx, sack_wait_ms, |f| {
                 f.hdr.dst_addr == NODE_ADDR && f.sack_window().is_some()
             });
             total_ovr = total_ovr.wrapping_add(ovr);
@@ -366,8 +373,9 @@ fn run_live_csa_hop_demo(
             }
         }
 
+        let settle_us = u64::from(cur_mcs.single_core_ifg_us(8));
         let settle = Instant::now();
-        while settle.elapsed() < Duration::from_millis(6) {}
+        while settle.elapsed() < Duration::from_micros(settle_us) {}
 
         let mut acked = 0u32;
         let mut rtt_min = u64::MAX;
@@ -417,6 +425,8 @@ fn main() -> ! {
 
     let mut ctx = init_app(BootConfig::telemetry("link-node", 2_475_000, Some(50)));
     warn_example_key(&mut ctx.uart);
+    // Wideband TX filter prevents outer-subcarrier roll-off on 12 MHz OFDM-64QAM and MSK-4M.
+    ctx.radio.set_tx_wideband(true);
 
     let mut rx = RxStates {
         msk: MSK_STATE.take(),
@@ -514,13 +524,7 @@ fn main() -> ! {
                 *byte = (i as u8).wrapping_mul(19).wrapping_add(sent as u8);
             }
 
-            let ack_timeout_ms = match cur_mcs {
-                Mcs::CssSf8 => 85,
-                Mcs::CssSf7 => 45,
-                Mcs::Msk1mFec => 15,
-                Mcs::OfdmQpsk | Mcs::Ofdm16Qam | Mcs::Ofdm64Qam => 28,
-                _ => 6,
-            };
+            let ack_timeout_ms = u64::from(cur_mcs.ack_timeout_ms(pay_len));
 
             let t0 = Instant::now();
             let tx_ok = tx_link_frame(&mut ctx.radio, cur_mcs, &hdr, &pay[..pay_len], tx_amp);

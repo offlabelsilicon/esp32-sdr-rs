@@ -21,15 +21,23 @@ use static_cell::ConstStaticCell;
 const PING_ADDR: u8 = 0x50;
 const PONG_ADDR: u8 = 0x52;
 
-static SEAM: ConstStaticCell<[u32; 3_072]> = ConstStaticCell::new([0; 3_072]);
+// 4-byte TURBO-10M frame = 19 air bytes = 152 bits * 8 samples/bit = 1,216 samples (15.2 us @ 80 MS/s).
+const FRAME_WORDS_80M: usize = 19 * 8 * 8;
+const BURST_BUF_WORDS: usize = 2_048;
+const RX_CHUNK_WORDS_80M: usize = 2_048;
+const MIN_DEMOD_WORDS: usize = FRAME_WORDS_80M - 128;
+
+static SEAM: ConstStaticCell<[u32; BURST_BUF_WORDS]> = ConstStaticCell::new([0; BURST_BUF_WORDS]);
 static CC_SCRATCH: ConstStaticCell<Cc2510Scratch> = ConstStaticCell::new(Cc2510Scratch::new());
 
 #[esp_hal::ram]
 fn find_burst_span_80m_iram(raw: &[u32], thr_sq: i32) -> Option<(usize, usize)> {
     let n = raw.len();
-    if n < 64 {
+    if n < 8 {
         return None;
     }
+    let stride = if n >= 64 { 32 } else { 8 };
+    let min_hits = if n >= 64 { 2 } else { 1 };
     let mut si = 0i32;
     let mut sq = 0i32;
     let step = (n >> 4).max(1);
@@ -60,9 +68,9 @@ fn find_burst_span_80m_iram(raw: &[u32], thr_sq: i32) -> Option<(usize, usize)> 
             last = i;
             hits += 1;
         }
-        i += 32;
+        i += stride;
     }
-    if hits >= 2 {
+    if hits >= min_hits {
         Some((first.saturating_sub(128), (last + 160).min(n)))
     } else {
         None
@@ -71,20 +79,20 @@ fn find_burst_span_80m_iram(raw: &[u32], thr_sq: i32) -> Option<(usize, usize)> 
 
 fn wait_for_ping(
     radio: &mut SocRadio,
-    seam: &mut [u32; 3_072],
+    seam: &mut [u32; BURST_BUF_WORDS],
     scratch: &mut Cc2510Scratch,
     last_stat: Instant,
     ovrs: &mut u32,
 ) -> Option<(u32, Instant, u64, i16)> {
-    const SEAM_KEEP: usize = 1_536;
     const THR_SQ: i32 = 3_600;
+    const TARGET_ACC_WORDS: usize = FRAME_WORDS_80M + 384;
 
     let mut pending: Option<(u32, Instant, u64, i16)> = None;
-    let mut prev_tail = 0usize;
-    radio.stream_gapless_80m_ccount(2_048, |_, raw, ovr| {
+    let mut acc_len = 0usize;
+    radio.stream_gapless_80m_ccount(RX_CHUNK_WORDS_80M, |_, raw, ovr| {
         if ovr {
             *ovrs = ovrs.wrapping_add(1);
-            prev_tail = 0;
+            acc_len = 0;
         }
         let span = find_burst_span_80m_iram(raw, THR_SQ);
         let rx_done = Instant::now();
@@ -106,29 +114,30 @@ fn wait_for_ping(
             );
             found
         };
-        let mut ran_seam = false;
-        if prev_tail > 0 {
-            let take_cur = span
-                .map_or(SEAM_KEEP, |(_, hi)| hi)
+
+        if acc_len > 0 {
+            let take = span
+                .map_or(raw.len().min(256), |(_, hi)| hi)
                 .min(raw.len())
-                .min(seam.len() - prev_tail);
-            seam[prev_tail..prev_tail + take_cur].copy_from_slice(&raw[..take_cur]);
-            pending = try_demod(&seam[..prev_tail + take_cur]);
-            prev_tail = 0;
-            ran_seam = true;
-        }
-        if pending.is_none()
-            && let Some((lo, hi)) = span
-        {
-            // Avoid running a second full demod in the same 25.6 us chunk (which exceeds
-            // the 192 us 80 MS/s DMA ring budget and triggers bank overruns).
-            if !ran_seam && hi - lo >= 1_024 {
-                pending = try_demod(&raw[lo..hi]);
+                .min(BURST_BUF_WORDS - acc_len);
+            seam[acc_len..acc_len + take].copy_from_slice(&raw[..take]);
+            acc_len += take;
+            let burst_ended = span.is_none_or(|(_, hi)| hi + 64 < raw.len());
+            if burst_ended || acc_len >= TARGET_ACC_WORDS {
+                if acc_len >= MIN_DEMOD_WORDS {
+                    pending = try_demod(&seam[..acc_len]);
+                }
+                acc_len = 0;
             }
-            if pending.is_none() && hi + 256 >= raw.len() {
-                let keep = (raw.len() - lo).min(SEAM_KEEP);
-                seam[..keep].copy_from_slice(&raw[raw.len() - keep..]);
-                prev_tail = keep;
+        } else if let Some((lo, hi)) = span {
+            let hi_cap = hi.min(lo + BURST_BUF_WORDS);
+            let reaches_end = hi_cap + 64 >= raw.len();
+            if !reaches_end && hi_cap - lo >= MIN_DEMOD_WORDS {
+                pending = try_demod(&raw[lo..hi_cap]);
+            } else if reaches_end {
+                let take = (raw.len() - lo).min(BURST_BUF_WORDS);
+                seam[..take].copy_from_slice(&raw[lo..lo + take]);
+                acc_len = take;
             }
         }
         pending.is_none() && last_stat.elapsed() < Duration::from_secs(5)

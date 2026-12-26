@@ -21,7 +21,8 @@ use static_cell::ConstStaticCell;
 const CAP_SAMPLES: usize = 16_380; // 1.024 ms full aperture @ 16 MS/s
 const MAX_BURST_WORDS: usize = 8_192; // up to 512 us trimmed burst per SPSC slot
 
-static BURST_Q: BurstQueue<MAX_BURST_WORDS> = BurstQueue::new();
+// 4 x 8,192 words = 128 KiB SPSC queue (still leaves ~78 KiB free below 0x3FFE_8000).
+static BURST_Q: BurstQueue<MAX_BURST_WORDS, 4> = BurstQueue::new();
 static DECT_SCRATCH: ConstStaticCell<DectScratch> = ConstStaticCell::new(DectScratch::new());
 static CORE1_STACK: ConstStaticCell<Stack<8_192>> = ConstStaticCell::new(Stack::new());
 

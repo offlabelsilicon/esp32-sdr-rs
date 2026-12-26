@@ -32,12 +32,14 @@ const MSK_TX_AMP: i16 = 192;
 const MAX_DAC_WORDS: usize = 10_240;
 const SACK_BURST_WORDS: usize = 3_584;
 
-// `(MCS, payload_len, win_len, bursts, sack_wait_ms, ifg_us)`
-const SWEEPS: &[(Mcs, usize, u8, u32, u64, u64)] = &[
-    (Mcs::Msk4m, 160, 16, 40, 8, 180),
-    (Mcs::Msk4m, 128, 16, 40, 8, 160),
-    (Mcs::Ofdm64Qam, MAX_PAYLOAD, 9, 24, 24, 0),
-    (Mcs::Ofdm16Qam, 160, 8, 24, 24, 0),
+// `(MCS, payload_len, win_len, bursts, ifg_us)` — SACK wait timeouts derive from `Mcs::sack_timeout_ms`.
+// MSK-4M uses a short inter-frame gap matching Core 1's ~150 us demod turnaround; OFDM
+// bursts are naturally paced by Core 1's IFFT pre-modulation pipeline (`ifg_us = 0`).
+const SWEEPS: &[(Mcs, usize, u8, u32, u64)] = &[
+    (Mcs::Msk4m, 160, 16, 40, 180),
+    (Mcs::Msk4m, 128, 16, 40, 160),
+    (Mcs::Ofdm64Qam, MAX_PAYLOAD, 9, 24, 0),
+    (Mcs::Ofdm16Qam, 160, 8, 24, 0),
 ];
 
 static TX_DAC_Q: BurstQueue<MAX_DAC_WORDS, 2> = BurstQueue::new();
@@ -45,7 +47,7 @@ static SACK_EX: ConstStaticCell<BurstExtractor<SACK_BURST_WORDS>> =
     ConstStaticCell::new(BurstExtractor::new());
 static SACK_MSK_SCRATCH: ConstStaticCell<MskScratch<SACK_BURST_WORDS, 64>> =
     ConstStaticCell::new(MskScratch::new());
-static CORE1_STACK: ConstStaticCell<Stack<24_576>> = ConstStaticCell::new(Stack::new());
+static CORE1_STACK: ConstStaticCell<Stack<20_480>> = ConstStaticCell::new(Stack::new());
 
 static JOB_W0: AtomicU32 = AtomicU32::new(0);
 static JOB_W1: AtomicU32 = AtomicU32::new(0);
@@ -211,7 +213,8 @@ fn main() -> ! {
     let mut sweep_idx: usize = 0;
 
     loop {
-        let (mcs, pay_len, win_len, bursts, sack_wait_ms, ifg_us) = SWEEPS[sweep_idx];
+        let (mcs, pay_len, win_len, bursts, ifg_us) = SWEEPS[sweep_idx];
+        let sack_wait_ms = u64::from(mcs.sack_timeout_ms(pay_len));
         sweep_idx = (sweep_idx + 1) % SWEEPS.len();
         let win_mask: u16 = if win_len >= 16 {
             u16::MAX

@@ -115,31 +115,43 @@ mod ota_dump {
     }
 }
 
-/// Quick `< 2 us` baseband-vs-wideband power ratio classifier separating on-center
-/// `Zigbee` (`0 MHz`) from off-center 3-protocol FDM bursts (`-5 / +1 / +5 MHz`).
+/// Quick `< 2 us` DC-removed 4-tap baseband-vs-wideband AC power classifier separating
+/// on-center `2 MHz`-wide `Zigbee` (`0 MHz`, first null at `4 MHz` passes `> 85%` of
+/// O-QPSK power) from off-center 3-protocol FDM bursts (`-5 / +1 / +5 MHz`).
 fn is_baseband_zigbee(raw: &[u32]) -> bool {
-    let mut bb_pwr = 0u64;
-    let mut tot_pwr = 0u64;
-    let mut i = 0usize;
-    while i + 7 < raw.len() {
+    // 16-point DC estimate across the 1,024-word chunk so static LO leakage never trips the gate.
+    let mut dci = 0i32;
+    let mut dcq = 0i32;
+    let mut dc_idx = 0usize;
+    while dc_idx < raw.len() {
+        let smp = Sample::from_esp_iq10(raw[dc_idx]);
+        dci += i32::from(smp.re);
+        dcq += i32::from(smp.im);
+        dc_idx += 64;
+    }
+    let mi = dci >> 4;
+    let mq = dcq >> 4;
+
+    let mut bb_pwr = 0u32;
+    let mut tot_pwr = 0u32;
+    let mut blk_idx = 0usize;
+    while blk_idx + 3 < raw.len() {
         let mut sr = 0i32;
         let mut si = 0i32;
-        let mut k = 0usize;
-        while k < 8 {
-            let s = Sample::from_esp_iq10(raw[i + k]);
-            let r = i32::from(s.re);
-            let im = i32::from(s.im);
-            sr += r;
+        for tap in 0..4usize {
+            let smp = Sample::from_esp_iq10(raw[blk_idx + tap]);
+            let re = i32::from(smp.re) - mi;
+            let im = i32::from(smp.im) - mq;
+            sr += re;
             si += im;
-            tot_pwr += (r * r + im * im) as u64;
-            k += 1;
+            tot_pwr = tot_pwr.saturating_add((re * re + im * im) as u32);
         }
-        let br = sr >> 3;
-        let bi = si >> 3;
-        bb_pwr += ((br * br + bi * bi) as u64) << 3;
-        i += 32;
+        let br = sr >> 2;
+        let bi = si >> 2;
+        bb_pwr = bb_pwr.saturating_add(((br * br + bi * bi) as u32) << 2);
+        blk_idx += 32;
     }
-    bb_pwr > 320_000 && bb_pwr.saturating_mul(5) > tot_pwr.saturating_mul(3)
+    bb_pwr > 80_000 && bb_pwr.saturating_mul(10) > tot_pwr.saturating_mul(6)
 }
 
 #[esp_hal::main]
@@ -287,13 +299,12 @@ fn main() -> ! {
     let mut last_stat = Instant::now();
 
     loop {
-        let win = Instant::now();
         ctx.radio.stream_gapless(1_024, |raw, ovr| {
             if ovr {
                 dma_ovr = dma_ovr.wrapping_add(1);
             }
-            if is_baseband_zigbee(raw) {
-                zb_hang = 2;
+            if !wb_ex.in_burst() && is_baseband_zigbee(raw) {
+                zb_hang = 3;
             }
             if zb_hang > 0 {
                 zb_hang -= 1;
@@ -317,7 +328,8 @@ fn main() -> ! {
                     }
                 });
             }
-            win.elapsed() < Duration::from_millis(500)
+            // Exit only on the 2 s telemetry boundary while idle (never mid-burst).
+            last_stat.elapsed() < Duration::from_secs(2) || wb_ex.in_burst() || zb_hang > 0
         });
 
         if last_stat.elapsed() >= Duration::from_secs(2) {

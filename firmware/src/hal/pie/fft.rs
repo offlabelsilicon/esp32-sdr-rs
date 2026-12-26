@@ -100,6 +100,7 @@ fn fft_bfp_pie_work(
     buf: &mut [Complex32],
     work_ptr: *mut i16,
     rev_bytes: *const u16,
+    tw_ptr: *const i16,
     inverse: bool,
 ) -> u8 {
     let n = buf.len();
@@ -119,11 +120,6 @@ fn fft_bfp_pie_work(
         pie_c32_pack_bitrev_s16(buf_ptr, work_ptr, n_u32, rev_bytes, shift, inv_u32);
     }
 
-    let tw_ptr = if n <= 256 {
-        FFT_TWIDDLES_256_DRAM.0.as_ptr()
-    } else {
-        FFT_TWIDDLES_1024.0.as_ptr()
-    };
     // SAFETY: `work_ptr` was just initialized across all `2 * n` elements and `tw_ptr` covers `n`.
     let stage_shifts = unsafe { run_fft_stages_pie(work_ptr, n, tw_ptr) };
 
@@ -145,8 +141,10 @@ fn fft_bfp_pie_work(
 }
 
 /// Dispatches power-of-two `N in {64, 128, 256, 512, 1024}` to PIE SIMD, falling back
-/// to `sdr_core` for smaller sizes.
-#[esp_hal::ram]
+/// to `sdr_core` for smaller sizes. Kept `#[inline]` so callers with statically-sized
+/// `[Complex32; 64]`/`[Complex32; 256]` buffers dead-code-eliminate the 5 KiB 512/1024-pt
+/// DRAM tables while `fft_bfp_pie_work` remains in IRAM.
+#[inline]
 pub(crate) fn fft_dispatch(buf: &mut [Complex32], inverse: bool) -> u8 {
     match buf.len() {
         64 => {
@@ -155,6 +153,7 @@ pub(crate) fn fft_dispatch(buf: &mut [Complex32], inverse: bool) -> u8 {
                 buf,
                 work.0.as_mut_ptr().cast::<i16>(),
                 BITREV_BYTES_64.as_ptr(),
+                FFT_TWIDDLES_256_DRAM.0.as_ptr(),
                 inverse,
             )
         }
@@ -164,6 +163,7 @@ pub(crate) fn fft_dispatch(buf: &mut [Complex32], inverse: bool) -> u8 {
                 buf,
                 work.0.as_mut_ptr().cast::<i16>(),
                 BITREV_BYTES_128.as_ptr(),
+                FFT_TWIDDLES_256_DRAM.0.as_ptr(),
                 inverse,
             )
         }
@@ -173,6 +173,7 @@ pub(crate) fn fft_dispatch(buf: &mut [Complex32], inverse: bool) -> u8 {
                 buf,
                 work.0.as_mut_ptr().cast::<i16>(),
                 BITREV_BYTES_256.as_ptr(),
+                FFT_TWIDDLES_256_DRAM.0.as_ptr(),
                 inverse,
             )
         }
@@ -182,6 +183,7 @@ pub(crate) fn fft_dispatch(buf: &mut [Complex32], inverse: bool) -> u8 {
                 buf,
                 work.0.as_mut_ptr().cast::<i16>(),
                 BITREV_BYTES_512.as_ptr(),
+                FFT_TWIDDLES_1024.0.as_ptr(),
                 inverse,
             )
         }
@@ -191,6 +193,7 @@ pub(crate) fn fft_dispatch(buf: &mut [Complex32], inverse: bool) -> u8 {
                 buf,
                 work.0.as_mut_ptr().cast::<i16>(),
                 BITREV_BYTES_1024.as_ptr(),
+                FFT_TWIDDLES_1024.0.as_ptr(),
                 inverse,
             )
         }

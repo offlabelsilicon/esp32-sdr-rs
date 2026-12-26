@@ -4,8 +4,6 @@
 use core::ptr::{read_volatile, write_volatile};
 
 use esp_hal::delay::Delay;
-#[cfg(feature = "tx")]
-use esp_hal::time::{Duration, Instant};
 
 /// Base address of ESP32-S3 IQ DMA Bank 0 (64 KiB, `16,384` packed 32-bit IQ words).
 /// Static `.bss` must finish strictly at or below this address.
@@ -175,7 +173,8 @@ pub(crate) fn trigger_tx_at(at: u64, go: u32) -> u64 {
 }
 
 #[cfg(feature = "tx")]
-pub(crate) fn start_circular_tx(at: u64, mem_b0: u32, ctrl: u32) -> Instant {
+#[esp_hal::ram]
+pub(crate) fn start_circular_tx_ccount(at: u64, mem_b0: u32, ctrl: u32) -> u32 {
     let mut now = clock_16m();
     while now < at {
         now = clock_16m();
@@ -185,20 +184,22 @@ pub(crate) fn start_circular_tx(at: u64, mem_b0: u32, ctrl: u32) -> Instant {
     poke(TX_CONTROL, ctrl);
     // Holding `TRIGGER` high runs the DAC engine in continuous circular mode modulo `DAC_BLOCK_WORDS`.
     poke(TX_CONTROL, ctrl | TRIGGER);
-    Instant::now()
+    now_ccount()
 }
 
+/// Waits in IRAM until `target_cycles` (`240 MHz` CPU cycles, exact `6:1` with `40 MS/s` DAC)
+/// have elapsed since `base_cc`, flips `MEMORY_USE`, and returns the updated `CCOUNT` reference.
 #[cfg(feature = "tx")]
-pub(crate) fn flip_tx_bank_at_us(t0: Instant, target_us: u64, next_mem: u32) {
-    let limit = Duration::from_micros(target_us);
-    while t0.elapsed() < limit {}
+#[esp_hal::ram]
+pub(crate) fn flip_tx_bank_at_ccount(base_cc: u32, target_cycles: u32, next_mem: u32) {
+    while now_ccount().wrapping_sub(base_cc) < target_cycles {}
     poke(MEMORY_USE, next_mem);
 }
 
 #[cfg(feature = "tx")]
-pub(crate) fn stop_circular_tx_at_us(t0: Instant, end_us: u64, before_mem: u32) {
-    let limit = Duration::from_micros(end_us);
-    while t0.elapsed() < limit {}
+#[esp_hal::ram]
+pub(crate) fn stop_circular_tx_at_ccount(base_cc: u32, end_cycles: u32, before_mem: u32) {
+    while now_ccount().wrapping_sub(base_cc) < end_cycles {}
     poke(TX_CONTROL, 0);
     poke(MEMORY_USE, before_mem);
 }
@@ -243,17 +244,22 @@ pub(crate) fn poll_and_flip_ring_ccount_iram(
         let cc = now_ccount();
         let delta = cur.wrapping_sub(expected_start) & RING_MASK;
         if delta >= min_words {
-            // Lock `cc` onto the exact sample `WRITE_INDEX` edge (<= 1 sample wait)
-            // for single-digit-nanosecond ToF repeatability in gapless circular mode.
+            // Lock `cc` onto the exact sample `WRITE_INDEX` edge (<= 1 sample wait),
+            // flip `MEMORY_USE`, and sample `WRITE_INDEX` right after the flip so at
+            // `80 MS/s` (3 CPU cycles/sample) `expected` advances to the true flip index
+            // instead of exposing stale samples from the previous lap of the new bank.
             let mut cur2 = cur;
             let mut edge_guard = 0u32;
             while cur2 == cur && edge_guard < 32 {
                 cur2 = (peek(WRITE_INDEX) as usize) & RING_MASK;
                 edge_guard = edge_guard.wrapping_add(1);
             }
-            let cc_edge = now_ccount();
             poke(MEMORY_USE, next_mem);
-            let delta2 = cur2.wrapping_sub(expected_start) & RING_MASK;
+            let cur_after = (peek(WRITE_INDEX) as usize) & RING_MASK;
+            let cc_edge = now_ccount();
+            let slip = cur_after.wrapping_sub(cur2) & RING_MASK;
+            let flip_idx = cur2.wrapping_add(slip >> 1) & RING_MASK;
+            let delta2 = flip_idx.wrapping_sub(expected_start) & RING_MASK;
             let overrun = delta2 > (RING_WORDS - 1_024);
             return (delta2, cc_edge, overrun);
         }

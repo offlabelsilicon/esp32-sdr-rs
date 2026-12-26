@@ -45,8 +45,8 @@ Measured via `scan_rtsa` boot self-test comparing pure-Rust scalar fallbacks (`S
 
 ## 3. Wideband Spectrum Analysis & PLL Tuning (`scan_rtsa`)
 
-- **Real-time `80 MS/s` RTSA *(post-refactor)*:** Fixed LO at `2,441 MHz` with `I2C_BB_FILTER` (`0x67`) opened to `40 MHz` wideband mode (`±35 MHz` usable span, zero PLL hops) and dual-core parallel `2 x 256-pt` PIE FFTs:
-  - Sustained sweep rate: **`14,493 sweeps/s`** (`67–68 us`/sweep = `7–8 us` DMA capture + `57–58 us` parallel FFTs; `101,442` sweeps in 7 s).
+- **Real-time `80 MS/s` RTSA *(post-refactor)*:** Fixed LO at `2,441 MHz` with `I2C_BB_FILTER` (`0x67`) opened to `40 MHz` wideband mode (`±35 MHz` usable span, zero PLL hops) and dual-core parallel `2 x 256-pt` PIE FFTs with DRAM-resident twiddle/bit-reversal tables:
+  - Sustained sweep rate: **`14,981 sweeps/s`** (`14,975–14,982 sweeps/s`, `65 us`/sweep = `7–8 us` DMA capture + `55–56 us` parallel FFTs; `119,837` sweeps in 8 s).
 - **Direct `regi2c` PLL + `5/6` LO divider (`tune_hz_direct`) *(post-refactor)*:**
   - Verified lock across `1,842–2,790 MHz` (`381.47 Hz` / `457.76 Hz` SDM step).
   - Verified on live EU DECT carrier 0 (`1,897.344 MHz`): locked at `1,897,343,826 Hz` (`174 Hz` residual offset) and `2,441,000,061 Hz` direct-SDM (`61 Hz` residual).
@@ -59,14 +59,14 @@ Measured via `scan_rtsa` boot self-test comparing pure-Rust scalar fallbacks (`S
 
 | Protocol & Apps | Modulation / Rate | Key Measured Results | Overruns |
 | :--- | :--- | :--- | ---: |
-| **TI CC2510** (`cc2510_rx` / `cc2510_tx`) *(post-refactor)* | `TURBO-1M` GFSK (`16 MS/s` gapless) | **`2,425 CRC-OK pkt/s`** (`12,123/12,133 = 99.92%` PDR, `0.08%` PER, `0` drops) | `0` |
-| **TI CC2510 RTT** (`cc2510_ping` / `cc2510_pong`) *(post-refactor; open regression)* | `TURBO-10M` (`80 MS/s`, `10 Mbps` MSK) | `6,360/8,258`–`6,570/8,383` (`77.0–78.3%` PDR), `1,272–1,314 RTT/s` (`1,495–1,527 replies/s`), `341–342 us` min / `416–418 us` avg RTT, `149–155 us` min turnaround (open regression vs pre-refactor `1,629 RTT/s`, `315 us` min @ 1,024w, `0` overruns) | `19–29` (ping) / `61–75` (pong) |
+| **TI CC2510** (`cc2510_rx` / `cc2510_tx`) *(post-refactor)* | `TURBO-1M` GFSK (`16 MS/s` gapless) | **`2,413–2,425 CRC-OK pkt/s`** (`12,063/12,132 = 99.4%`–`99.9%` PDR, `0` drops) | `0` |
+| **TI CC2510 RTT** (`cc2510_ping` / `cc2510_pong`) *(post-refactor)* | `TURBO-10M` (`80 MS/s`, `10 Mbps` MSK) | **`1,871–2,053 RTT/s`** (`2,015–2,036 replies/s`, **`92.2–95.4%` PDR**), `353–354 us` min / `421–424 us` avg RTT, `157 us` min / `178 us` avg turnaround (exceeds pre-refactor `1,629 RTT/s` by `+15–26%`) | `0` (ping); `0` steady / `4` boot (pong) |
 | **TI CC2510 RTT** (`cc2510_ping` / `cc2510_pong`) *(pre-refactor)* | `TURBO-4M` (`4 Mbps`) | `570 us` min / `718 us` avg RTT, `1,228 RTT/s` (`98.6%` PDR) | `0` |
 | **TI CC2510 RTT** (`cc2510_ping` / `cc2510_pong`) *(pre-refactor)* | `TURBO-2M` (`2 Mbps`) | `816 us` min / `943 us` avg RTT (`98.8%` PDR) | `0` |
-| **Nordic ESB** (`esb_prx` / `esb_ptx`) *(post-refactor)* | `1 Mbps` 2-GFSK + Auto-ACK | **`1,051 ack/s`** (`5,257/5,266 = 99.8%` ACK), `849 us` min / `925 us` avg RTT, `342 us` min turnaround | `0` |
-| **IEEE 802.15.4** (`zigbee_peer` + `bridge`) *(post-refactor; partial >70 B)* | `250 kbps` O-QPSK DSSS + Imm-ACK | **`100%`** Imm-ACKed at `22 B` (`6/6`, **`3.22 ms`** min / `3.70 ms` avg), `31 B` (`6/6`, `3.61 ms`), and `51 B` PSDU (`6/6`, **`4.58 ms`** min / `4.76 ms` avg, `25 dB` SNR); `71 B` PSDU `2–4/6` (`5.58 ms`); `111–127 B` PSDUs `0/6` (open issue) | `5` (peer) |
-| **BLE** (`ble_sniffer`) *(post-refactor)* | `LE 1M` / `LE 2M` GFSK (ch 37/38/39) | Live paired `ble_sniffer` TX/RX CRC-24 valid `ADV_NONCONN` beacons (`name="ESP32-SDR-RS"`, `9–24 dB` SNR, `0 kHz` CFO) | `0` |
-| **Host Bridge** (`bridge` + `tools/sdr_bridge.py`) *(post-refactor)* | `921.6k` UART0 COBS+CRC16 RPC | **`17.6–18.2 ms`** end-to-end 83-bin ISM scan; `ping`/`caps`/Port 0–2 configs; `100%` Port 2 Zigbee Imm-ACK (`22–51 B` PSDU) | `0` |
+| **Nordic ESB** (`esb_prx` / `esb_ptx`) *(post-refactor)* | `1 Mbps` 2-GFSK + Auto-ACK | **`943–955 ack/s`** (`98.2–98.6%` ACK), `839–840 us` min / `967 us` avg RTT, `342 us` min turnaround (earlier baseline on unmodified ESB code: `1,051 ack/s`, `99.8%` ACK) | `0` |
+| **IEEE 802.15.4** (`zigbee_peer` + `bridge`) *(post-refactor)* | `250 kbps` O-QPSK DSSS + Imm-ACK | **`36/36` (`100.0%`)** Imm-ACK across full `22–127 B` PSDU sweep (`22 B`: `2.56 ms` min, `51 B`: `3.45 ms`, `71 B`: `4.07 ms`, `91 B`: `4.70 ms`, `111 B`: `5.38 ms`, **`127 B` max MTU: `5.92 ms` min / `5.94 ms` avg**, `25 dB` SNR) | `0` (peer) |
+| **BLE** (`ble_sniffer`) *(post-refactor)* | `LE 1M` / `LE 2M` GFSK (ch 37/38/39) | Live paired `ble_sniffer` TX/RX CRC-24 valid `ADV_NONCONN` beacons (`8/8` in 5 s, `name="ESP32-SDR-RS"`, `9–24 dB` SNR, `0 kHz` CFO) | `0` |
+| **Host Bridge** (`bridge` + `tools/sdr_bridge.py`) *(post-refactor)* | `921.6k` UART0 COBS+CRC16 RPC (`bridge-usb-jtag` compile-checked only) | **`17.6–18.2 ms`** end-to-end 83-bin ISM scan; `ping`/`caps`/Port 0–2 configs; **`100%` (`36/36`)** Port 2 Zigbee Imm-ACK (`22–127 B` PSDU); native `bridge-usb-jtag` not wired on remote bench | `0` |
 
 ---
 
@@ -83,19 +83,19 @@ All encrypted frames use RFC 3610 AES-128-CCM (8-byte MIC + sliding-window anti-
 
 | Mode & Apps | PHY Profile | Payload | Key Measured Results *(post-refactor 2x ESP32-S3 live OTA)* |
 | :--- | :--- | ---: | :--- |
-| **`link_node` / `link_peer`** *(post-refactor)* | `MCS 0..=7` (CSS / MSK / OFDM) + SACK + CSA | Variable | All 8 tiers verified continuously live OTA with PIE-accelerated MSK/OFDM/CSS + HW AES-128-CCM (`OFDM-64Q` `57–83%`, `16Q` `83–90%`, `QPSK` `83–93%`, `MSK-4M` `80%` @ `1.11 ms` RTT, `MSK-2M` `83–93%` @ `2.41 ms` RTT, `MSK-1M-FEC` `100%` @ `8.58 ms` RTT, `CSS-SF7` `30–60%`, `CSS-SF8` `25–38%`), **`40/40` (`100%`) SACK** on both `OFDM-64Q` (`36–40 kbps`, `22 dB` MER) and `OFDM-16Q` (`35–42 kbps`, `21 dB` MER), **`11 ms`** 83-bin scan, and coordinated encrypted CSA hops (`ch75 -> ch74 -> ch75`, `9–10/10` & `5/5`) |
-| **`ofdm_turbo_rx` / `ofdm_turbo_tx`** *(post-refactor)* | `MSK-4M` (`4 Mbps`, dual-core SACK) | `160 B` | **`366 kbps`** median (`345–375 kbps` across 3 rounds, `543–559/640` ACK, `0` DMA overruns; peak **`463 kbps`** / `619/640` ACK in initial run with default `min_peak = 48,000`) |
-| **`ofdm_turbo_rx` / `ofdm_turbo_tx`** *(post-refactor)* | `OFDM-64QAM` (`64-pt FFT`, `K=7` Viterbi, SACK + HARQ) | `226 B` | **`314 kbps`** median (`121–339 kbps` across 3 rounds; steady rounds `213–214/216 = 98.6–99.1%` ACK at `314–339 kbps`, **`22.3 dB` live OTA MER** across `1,440` symbols / `-4 kHz` CFO from the same run, live HARQ recovery, `0` DMA overruns; separate `min_peak = 12,000` run peaked at `353 kbps`, `214/216` ACK, `20.7 dB` MER) |
-| **`ofdm_turbo_rx` / `ofdm_turbo_tx`** *(post-refactor)* | `OFDM-16QAM` (`64-pt FFT`, `K=7` Viterbi, SACK) | `160 B` | **`300 kbps`** median (`297–319 kbps` across 3 rounds: `192/192` at `297–300 kbps`, `191/192` at `319 kbps`, `0` DMA overruns) |
-| **`css_deep_rx` / `css_deep_tx`** *(post-refactor)* | `CSS SF10` (`M = 1,024`, `K=7 R=1/2` Viterbi, incremental `MeasureCfo`) | Encrypted | Production build decoded **`30` frames in 12 s** including **`amp = 1` (`1 LSB`, `2/4`) down to `-16.8 dB` live OTA SNR** (`0` DMA overruns); 32 s `ota-dump` sweep logged `79/136` (`58.1%`) overall (`amp=64: 14/24`, `16: 19/24`, `8: 17/24`, `4: 16/24`, `2: 13/20` to `-10.8 dB`, `amp=1: 0/20`). Core 1 `try_decode_block` takes `~96 ms`/block (`~187` `CHIP_Q` drops/frame during `css_deep_tx`'s `120 ms` idle gap). Host AWGN 85%-PDR frontier `-16.2 dB` (`SF10`) .. `-2.0 dB` (`SF5`) |
+| **`link_node` / `link_peer`** *(post-refactor)* | `MCS 0..=7` (CSS / MSK / OFDM) + SACK + CSA | Variable | All 8 tiers verified continuously live OTA with PIE-accelerated MSK/OFDM/CSS (`2 MS/s` half-chip sub-chip timing + Jacobsen complex CFO) + HW AES-128-CCM (full observed range across final binary runs: `OFDM-64Q` `36.6–80.0%` [typical `57–80%`], `16Q` `76.6–90.0%`, `QPSK` `63.3–93.3%`, `MSK-4M` `76.6–86.6%` @ `1.12 ms` RTT, `MSK-2M` `76.6–100.0%` @ `2.41 ms` RTT, `MSK-1M-FEC` `95.0–100.0%` @ `8.58 ms` RTT, **`CSS-SF7` `80.0%`** [`8/10` across 5/5 rounds, `ovr=0–1`, `7–8 dB` SNR], **`CSS-SF8` `75–87.5%` median** [`37.5–87.5%` full range across 4 rounds: `7/8, 7/8, 3/8, 6/8`, `ovr=2–6` on single-core `FULL_RATE`, `6–7 dB` SNR]), **`40/40` (`100%`) SACK** on both `OFDM-64Q` (`57–127 kbps`, `22–24 dB` MER) and `OFDM-16Q` (`82–125 kbps`, `21–24 dB` MER), **`11 ms`** 83-bin scan, and coordinated encrypted CSA hops (`ch75 -> ch68/69/74 -> ch75`, `8–10/10` & `5/5`) |
+| **`ofdm_turbo_rx` / `ofdm_turbo_tx`** *(post-refactor)* | `MSK-4M` (`4 Mbps`, dual-core SACK) | `160 B` | **`385 kbps`** median (`288–411 kbps` across 3 rounds, `536–593/640` ACK, `0` DMA overruns; peak **`463 kbps`** / `619/640` ACK with default `min_peak = 48,000`) |
+| **`ofdm_turbo_rx` / `ofdm_turbo_tx`** *(post-refactor)* | `OFDM-64QAM` (`64-pt FFT`, `K=7` Viterbi, SACK + HARQ) | `226 B` | **`325 kbps`** median (`323–352 kbps` across 3 rounds, **`215/216 = 99.5%` ACK** every round, **`22.3 dB` live OTA MER** across `1,440` symbols / `-4 kHz` CFO, live HARQ recovery, `0` DMA overruns) |
+| **`ofdm_turbo_rx` / `ofdm_turbo_tx`** *(post-refactor)* | `OFDM-16QAM` (`64-pt FFT`, `K=7` Viterbi, SACK) | `160 B` | **`312 kbps`** median (`292–316 kbps` across 3 rounds, **`192/192 = 100.0%` ACK** every round, `0` DMA overruns) |
+| **`css_deep_rx` / `css_deep_tx`** *(post-refactor)* | `CSS SF10` (`M = 1,024`, `K=7 R=1/2` Viterbi, incremental 1-step `DecodePayload`) | Encrypted | Production build decoded **`250–263` frames in 22 s** (`~11.4–12.0 frames/s`) with **`qdrop = 0`, `ovr = 0`** across all gain steps (`10% -> 1%`), decoding **`amp = 1` (`1 LSB`, `32–44` frames)** down to **`-12.2 dB`–`-16.8 dB`** live OTA SNR (`p4 = 424 us` avg `< 512 us` Core 1 budget, `8 * sf.chips()` physical TX guard). Host AWGN 85%-PDR frontier `-16.2 dB` (`SF10`) .. `-2.0 dB` (`SF5`) |
 
 ### Zero-Hop 4-Protocol Simultaneous FDM (`multich_rx` / `multich_tx`) *(post-refactor)*
 - Fixed LO at `2,475 MHz` (`0` PLL hops, `16 MS/s` RX): simultaneously decodes `CC2510 @ -5 MHz` (`2,470 MHz`), `sdr-link AES-CCM @ +1 MHz` (`2,476 MHz`), `Zigbee ch 25 @ 0 MHz` (`2,475 MHz`), and `BLE ch 39 @ +5 MHz` (`2,480 MHz`).
-- Live 2x `ESP32-S3` verification (`586` TX rounds): simultaneous CRC/CCM-valid reception across all 4 protocols (`CC2510 = 521` / `88.9%`, `sdr-link AES-CCM = 519` / `88.6%`, `Zigbee ch 25 = 188`, `BLE ch 39 = 113`) with live 256-pt composite spectrum capture.
+- Live 2x `ESP32-S3` verification (`488` TX rounds, `MAX_FDM_WORDS = 11,600` covering full BLE CRC-24): simultaneous CRC/CCM-valid reception across all 4 protocols (`CC2510 = 430–463/488` / `88.1–94.9%`, `sdr-link AES-CCM = 424–460/488` / `86.9–94.3%`, **`BLE ch 39 = 429–463/488` / `87.9–94.9%`**, **`Zigbee ch 25 = 477–480/488` / `97.7–98.4%`**; `qdrop=9–18` and `ovr=20–63` per 2 s stat window under continuous composite traffic) with live 256-pt composite spectrum capture.
 
 ### Active Radar & Two-Way Ranging (`radar_init` / `radar_resp`) *(post-refactor)*
-- `80 MS/s` Zadoff-Chu `ZC-256` waveform, `355 us` fixed transponder turnaround, single-cycle `nop.n` sled + `CCOUNT`-edge timestamping:
-  - Production build (`--features esp32s3,tx`): **`1,123–1,138 Hz` PRF** (`8,128 / 8,272 = 98.3%` valid exchanges), **`0.0 ns` std** across `7/7` 1 s windows, **`0.0 ns`** 1 s mean drift, **`32.6–37.6 dB` PSR**, `0` DMA overruns (unambiguous micro-Doppler span **`±34.4 m/s`**).
+- `80 MS/s` Zadoff-Chu `ZC-256` waveform, `355 us` fixed transponder turnaround, single-cycle `nop.n` sled + `CCOUNT`-edge timestamping + picosecond (`10 ps` display) ToF math:
+  - Production build (`--features esp32s3,tx`): **`1,130–1,143 Hz` PRF** (`12,736 / 12,801 = 99.5%` valid exchanges), **`0.04–0.07 ns` (`1.2–2.2 cm`)** single-shot std across `11/11` 1 s windows (`rng = [-48, 146] ps`), **`32.5–36.3 dB` PSR**, `0` DMA overruns (unambiguous micro-Doppler span **`±34.4 m/s`**).
   - `ota-dump` CIR capture run (with UART dump enabled): `996 Hz` median (`927–1,091 Hz`), `12,544/15,711` (`79.8%`) valid, `0.1 ns` std in `10/12` windows (`2` wrap outliers at `198 ns`), `18.7–24.9 ns` 1 s mean wander, 24-tap indoor CIR resolved down to `-46 dB` (`12.5 ns` / `3.75 m` tap spacing).
 
 ---
@@ -106,8 +106,8 @@ Measured with a single 64 KiB MAC dump aperture (`0x3FFE_8000`, `16,320` words =
 
 | App | Protocol | Capture Rate | Effective RX Duty | Live OTA / Silicon Result |
 | :--- | :--- | ---: | ---: | :--- |
-| `esp32_dect_rx` *(post-refactor)* | ETSI EU DECT (`1880–1900 MHz`, `4 MS/s` decimated) | `676.2 snaps/s` (`3,382` + `3,380` / 5 s) | `~69.0%` | `626` CRC-OK A-field frames in 10 s (`310` + `316`, `19` SPSC drops: `3` + `16`, `rfpi=<redacted>`) against a live EU DECT base |
-| `esp32_esb_rx` *(post-refactor)* | Nordic ESB (`1 Mbps` 2-GFSK, `2.4 GHz`) | `605.2 snaps/s` (`2,979` + `3,073` / 5 s) | `~61–62%` | Live capture loop verified (`ok_pkts=0` with no active local ESB TX; live decode unverified post-refactor; pre-refactor baseline was `605.7 snaps/s`, `62.0%` duty against a commercial 2.4 GHz HID peripheral) |
+| `esp32_dect_rx` *(post-refactor)* | ETSI EU DECT (`1880–1900 MHz`, `4 MS/s` decimated) | **`691.0 snaps/s`** (`3,455` / 5 s) | `~70.0%` | **`938` CRC-OK A-field frames in 15 s** (`310` + `318` + `310`, **`0` SPSC drops across `1,469` bursts**, `rfpi=<redacted>`) against a live EU DECT base |
+| `esp32_esb_rx` *(post-refactor)* | Nordic ESB (`1 Mbps` 2-GFSK, `2.4 GHz`) | `586–605 snaps/s` (`2,920–3,073` / 5 s) | `~60–62%` | Live capture loop verified (`ok_pkts=0` with no active local ESB TX; pre-refactor baseline was `605.7 snaps/s`, `62.0%` duty against a commercial 2.4 GHz HID peripheral) |
 
 ---
 
@@ -122,23 +122,23 @@ Every one of the 22 post-refactor release LTO firmware binaries (`cargo xtask bu
 | Binary | Target | `_bss_end` | DMA Base | Free SRAM Below DMA | SW AES Symbols |
 | :--- | :--- | :--- | :--- | ---: | ---: |
 | `esp32_esb_rx` | `esp32` | `0x3FFB_36BB` | `0x3FFE_8000` | `215,365 B` | N/A |
-| `esp32_dect_rx` | `esp32` | `0x3FFC_533B` | `0x3FFE_8000` | `142,533 B` | N/A |
-| `css_deep_tx` | `esp32s3` | `0x3FC8_D6FA` | `0x3FCB_0000` | `141,574 B` | `0` |
-| `zigbee_peer` | `esp32s3` | `0x3FC8_DD3E` | `0x3FCB_0000` | `139,970 B` | `0` |
+| `esp32_dect_rx` | `esp32` | `0x3FFD_534B` | `0x3FFE_8000` | `76,981 B` | N/A |
+| `css_deep_tx` | `esp32s3` | `0x3FC8_D782` | `0x3FCB_0000` | `141,438 B` | `0` |
+| `zigbee_peer` | `esp32s3` | `0x3FC8_DDC6` | `0x3FCB_0000` | `139,834 B` | `0` |
 | `cc2510_tx` | `esp32s3` | `0x3FC8_E426` | `0x3FCB_0000` | `138,202 B` | `0` |
-| `radar_init` | `esp32s3` | `0x3FC8_F3EE` | `0x3FCB_0000` | `134,162 B` | `0` |
-| `radar_resp` | `esp32s3` | `0x3FC9_14F6` | `0x3FCB_0000` | `125,706 B` | `0` |
-| `scan_rtsa` | `esp32s3` | `0x3FC9_2C22` | `0x3FCB_0000` | `119,774 B` | `0` |
-| `cc2510_ping` / `cc2510_pong` | `esp32s3` | `0x3FC9_36A2` | `0x3FCB_0000` | `117,086 B` | `0` |
-| `esb_prx` | `esp32s3` | `0x3FC9_5216` | `0x3FCB_0000` | `110,058 B` | `0` |
-| `esb_ptx` | `esp32s3` | `0x3FC9_527A` | `0x3FCB_0000` | `109,958 B` | `0` |
-| `ble_sniffer` | `esp32s3` | `0x3FC9_D2BE` | `0x3FCB_0000` | `77,122 B` | `0` |
-| `cc2510_rx` | `esp32s3` | `0x3FCA_B2FE` | `0x3FCB_0000` | `19,714 B` | `0` |
-| `bridge` | `esp32s3` | `0x3FCA_CA92` | `0x3FCB_0000` | `13,678 B` | `0` |
-| `multich_tx` | `esp32s3` | `0x3FCA_E19E` | `0x3FCB_0000` | `7,778 B` | `0` |
-| `multich_rx` | `esp32s3` | `0x3FCA_F2FE` | `0x3FCB_0000` | `3,330 B` | `0` |
-| `css_deep_rx` | `esp32s3` | `0x3FCA_F5F2` | `0x3FCB_0000` | `2,574 B` | `0` |
-| `link_peer` | `esp32s3` | `0x3FCA_F7F2` | `0x3FCB_0000` | `2,062 B` | `0` |
-| `link_node` | `esp32s3` | `0x3FCA_F842` | `0x3FCB_0000` | `1,982 B` | `0` |
-| `ofdm_turbo_rx` | `esp32s3` | `0x3FCA_FC7E` | `0x3FCB_0000` | `898 B` | `0` |
-| `ofdm_turbo_tx` | `esp32s3` | `0x3FCA_FE32` | `0x3FCB_0000` | `462 B` | `0` |
+| `radar_init` | `esp32s3` | `0x3FC8_F3DE` | `0x3FCB_0000` | `134,178 B` | `0` |
+| `radar_resp` | `esp32s3` | `0x3FC9_1516` | `0x3FCB_0000` | `125,674 B` | `0` |
+| `cc2510_ping` / `cc2510_pong` | `esp32s3` | `0x3FC9_2B12` | `0x3FCB_0000` | `120,046 B` | `0` |
+| `scan_rtsa` | `esp32s3` | `0x3FC9_3F72` | `0x3FCB_0000` | `114,830 B` | `0` |
+| `esb_prx` | `esp32s3` | `0x3FC9_521A` | `0x3FCB_0000` | `110,054 B` | `0` |
+| `esb_ptx` | `esp32s3` | `0x3FC9_527E` | `0x3FCB_0000` | `109,954 B` | `0` |
+| `ble_sniffer` | `esp32s3` | `0x3FC9_D34E` | `0x3FCB_0000` | `76,978 B` | `0` |
+| `css_deep_rx` | `esp32s3` | `0x3FCA_3ED2` | `0x3FCB_0000` | `49,454 B` | `0` |
+| `multich_tx` | `esp32s3` | `0x3FCA_5232` | `0x3FCB_0000` | `44,494 B` | `0` |
+| `cc2510_rx` | `esp32s3` | `0x3FCA_B732` | `0x3FCB_0000` | `18,638 B` | `0` |
+| `link_peer` | `esp32s3` | `0x3FCA_C6EA` | `0x3FCB_0000` | `14,614 B` | `0` |
+| `link_node` | `esp32s3` | `0x3FCA_C74A` | `0x3FCB_0000` | `14,518 B` | `0` |
+| `bridge` | `esp32s3` | `0x3FCA_CF22` | `0x3FCB_0000` | `12,510 B` | `0` |
+| `ofdm_turbo_rx` | `esp32s3` | `0x3FCA_F0AE` | `0x3FCB_0000` | `3,922 B` | `0` |
+| `ofdm_turbo_tx` | `esp32s3` | `0x3FCA_F246` | `0x3FCB_0000` | `3,514 B` | `0` |
+| `multich_rx` | `esp32s3` | `0x3FCA_F722` | `0x3FCB_0000` | `2,270 B` | `0` |
