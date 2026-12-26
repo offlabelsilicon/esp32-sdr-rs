@@ -1,29 +1,33 @@
 ![esp32-sdr-rs](docs/images/esp32-s3-software-radio.png)
 
-Bare-metal Rust software-defined radio (SDR) library and firmware suite for **ESP32-S3** (RX/TX) and **classic ESP32** (RX-only).
+A **modular, bare-metal `#![no_std]` Rust software-defined radio (SDR) framework** — cleanly separating portable, safe RF protocol & DSP crates from pluggable SoC/board radio HALs, hardware accelerators, and standalone firmware apps.
 
-Standard ESP32 firmware hides the 2.4 GHz radio behind closed Wi-Fi and Bluetooth stacks. By driving the silicon's undocumented IQ baseband DMA engines, analog baseband filters, and fractional-N RF synthesizer directly from bare-metal Rust (`esp-hal` + `esp-phy`, with no FreeRTOS or ESP-IDF), an off-the-shelf microcontroller becomes a raw complex-baseband transceiver capable of sampling up to **80 MS/s** (million complex I/Q samples per second) and demodulating, transmitting, or bridging completely custom and non-Wi-Fi protocols in software.
+Rather than another monolithic chip-specific sketch locked to one protocol or SDK, `esp32-sdr-rs` splits the stack into three composable layers:
+
+- **Portable, safe DSP & protocol crates (`crates/*`)** — 9 `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap, fixed-point crates sharing zero-cost traits (`StreamingRxModem`, `BurstRxModem`, `TxModem`, `PacketEndpoint`, `RadioMux`, `DspAccel`). Write and verify any PHY/MAC on your laptop with `cargo test`, multiplex protocols on a single radio, and reuse the exact same code on bare-metal silicon.
+- **Pluggable SoC & board target profiles (`firmware/src/hal/`)** — All undocumented IQ DMA, analog filter, RF PLL, SIMD, and `unsafe` code is isolated behind `Radio`, `StreamingRadio`, and `DspAccel`. The repository ships **two target profiles today**—**ESP32-S3** (RX/TX, `1.84–2.79 GHz`, up to `80 MS/s`, 128-bit PIE SIMD + HW AES-128) and **classic ESP32** (RX-only, `16 MS/s`)—designed so new boards, RF front-ends, or additional targets plug in without touching a single protocol crate (see [docs/EXTENDING.md](docs/EXTENDING.md)).
+- **Composable bare-metal apps & host bridge (`firmware/src/bin/`, `tools/`)** — 22 standalone binaries (`esp-hal` + `esp-phy`, no FreeRTOS or ESP-IDF) plus a tri-port COBS+CRC16 host RPC bridge demonstrating **Nordic ESB**, **ETSI DECT**, **TI CC2510 (up to `10 Mbps`)**, **IEEE 802.15.4 / Zigbee**, **BLE**, a **13-tier AES-128-CCM adaptive link (`-16.8 dB` CSS → `64-QAM` OFDM)**, **fixed-LO 4-protocol FDM**, **`80 MS/s` Zadoff-Chu radar**, and **`80 MS/s` real-time spectrum analysis**.
 
 > **Transparency & Provenance**
-> This repository was developed iteratively with AI assistance on top of published community reverse-engineering of the ESP32/ESP32-S3 radio front-end (see [Credits & Upstream Research](#credits--upstream-research)). Every DSP crate is covered by host unit tests, and the live over-the-air numbers in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) reflect actual measurements on physical boards—with test setups, measurement methods, and unverified areas stated plainly.
+> This repository was developed iteratively with AI assistance on top of published community reverse-engineering of the ESP32/ESP32-S3 radio front-end (see [Credits & Upstream Research](#credits--upstream-research)). Every DSP crate is covered by host unit tests, and the live over-the-air numbers in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) reflect actual measurements on physical boards—with test setups, measurement methods, open regressions, and unverified areas stated plainly.
 
 ---
 
 ## Why `esp32-sdr-rs`?
 
-Most ESP32 SDR experiments are single-purpose C sketches wrapped in ESP-IDF/FreeRTOS or receive-only USB snapshot dumpers that push 1 ms captures to a PC for offline decoding. `esp32-sdr-rs` is built around four engineering goals:
+Most microcontroller SDR projects are single-purpose C sketches tied to ESP-IDF/FreeRTOS or receive-only USB dumpers that stream 1 ms captures to a PC for offline decoding. `esp32-sdr-rs` is architected as a reusable stack around four principles:
 
-1. **100% on-chip, real-time, bare-metal RX/TX.**
-   No ESP-IDF, no FreeRTOS, and no tethered host PC required for DSP. On ESP32-S3, Core 0 drives **gapless ~100% duty-cycle dual-bank circular RX (`16 / 40 / 80 MS/s`)**, **`40 / 80 MS/s` DAC TX**, and **`~1 us` RX↔TX turnaround**, while Core 1 runs real-time demodulation, FEC, encryption, and framing directly on the microcontroller.
-2. **Squeezed to the silicon.**
-   Every signal-processing crate is pure integer/fixed-point `#![no_std]` with zero heap allocation and zero floats. On ESP32-S3, the `DspAccel` trait transparently plugs in hand-written **128-bit Xtensa LX7 PIE SIMD assembly in IRAM** (`3.7×–9.0×` speedups on FFTs, `K=7` soft Viterbi, CSS dechirp, and HARQ), the **hardware AES-128 peripheral** (`0` software AES symbols linked in release ELFs), **single-cycle (`4.17 ns`) `nop.n`-sled `CCOUNT` trigger alignment**, and **cached-register PLL hopping**.
-3. **Swappable RF stacks over a shared, improving core.**
-   Every protocol crate (`sdr-esb`, `sdr-dect`, `sdr-cc2510`, `sdr-zigbee`, `sdr-ble`, `sdr-link`, `sdr-radar`) builds on the same zero-cost static-dispatch traits in `sdr-core` (`StreamingRxModem`, `BurstRxModem`, `TxModem`, `PacketEndpoint`, `DspAccel`). You can write your own custom PHY/MAC in safe Rust (`#![forbid(unsafe_code)]`), verify it on your laptop with `ScalarDsp` in `cargo test`, multiplex it alongside existing protocols via `RadioMux`, and automatically pick up future improvements to the shared DSP/SIMD core without touching radio registers.
-4. **Clean separation between SoC/board HAL and application code.**
-   All chip-specific MMIO registers, IQ DMA banks, PLL tuning, and `unsafe` invariants live in `firmware/src/hal/` behind the `Radio` / `StreamingRadio` traits and shared `firmware/src/boot.rs`. Applications live as small, standalone binaries in `firmware/src/bin/`—so you can drop in your own app binary, or add a new board/SoC HAL (custom pinout, antenna switch, or another ESP32 target), without rewriting any protocol crate.
+1. **Swappable RF stacks over one shared, improving core.**
+   Every protocol crate (`sdr-esb`, `sdr-dect`, `sdr-cc2510`, `sdr-zigbee`, `sdr-ble`, `sdr-link`, `sdr-radar`) builds on the same zero-cost static-dispatch traits in `sdr-core`. Drop in your own PHY/MAC in safe Rust (`#![forbid(unsafe_code)]`), verify it deterministically on your host with `ScalarDsp` in `cargo test`, combine multiple stacks on one radio via `RadioMux`, and inherit every shared DSP/SIMD improvement automatically.
+2. **Pluggable SoC & board profiles — two today, built to grow.**
+   Every chip-specific detail (MMIO registers, IQ DMA banks, PLL tuning, antenna/front-end switches, and `unsafe` invariants) stays inside `firmware/src/hal/` and `firmware/src/boot.rs`. Applications live as small, standalone binaries in `firmware/src/bin/`, so adding a new board profile or another SoC HAL unlocks the entire protocol library at once without rewriting any modem.
+3. **100% on-chip, real-time, bare-metal RX/TX.**
+   No ESP-IDF, no FreeRTOS, and no tethered PC required for DSP. On the ESP32-S3 profile, Core 0 drives **gapless ~100% duty-cycle dual-bank circular RX (`16 / 40 / 80 MS/s`)**, **`40 / 80 MS/s` DAC TX**, and **`~1 us` RX↔TX turnaround**, while Core 1 runs real-time demodulation, FEC, encryption, and framing directly on the microcontroller.
+4. **Hardware acceleration without polluting portable DSP.**
+   Every protocol crate is pure integer/fixed-point `#![no_std]` with zero heap and zero floats, parameterized over `DspAccel`. On host tests, `ScalarDsp` runs automatically; on ESP32-S3, `Esp32S3Pie` swaps in hand-written **128-bit Xtensa LX7 PIE SIMD assembly in IRAM** (`3.6×–9.4×` speedups on FFTs, `K=7` soft Viterbi, CSS dechirp, and `3.0 us` HARQ), the **hardware AES-128 peripheral** (`0` software AES symbols across all 20 S3 release ELFs), **single-cycle (`4.17 ns`) `nop.n`-sled `CCOUNT` trigger alignment**, and **cached-register PLL hopping**.
 
-![Zero-hardware pure-Rust DSP signal gallery](docs/plots/waveforms_4panel.png)
-*Generated directly from the `#![no_std]` Rust crates via `cargo xtask demo --plot` (no hardware required): equalized 64-QAM OFDM constellation (`AES-128-CCM`), `-15.0 dB` sub-noise CSS SF10 dechirp peak, 4-protocol fixed-LO FDM spectrum, and `80 MS/s` Zadoff-Chu `ZC-256` radar multipath CIR.*
+![Live over-the-air 2x ESP32-S3 signal gallery](docs/plots/waveforms_4panel.png)
+*Captured live over the air at `2,475 MHz` on paired `ESP32-S3-N8R2` boards (tracked in `docs/ota_silicon_data.json` and reproduced by `cargo xtask demo --plot`): equalized 64-QAM OFDM constellation (`22.3 dB` MER, `AES-128-CCM`), `-7.4 dB` live sub-noise CSS SF10 dechirp peak (bin `928`, `+22.2 dB` above median), fixed-LO 4-protocol FDM composite spectrum, and `80 MS/s` Zadoff-Chu `ZC-256` indoor room CIR (`37.6 dB` PSR).*
 
 ---
 
@@ -50,16 +54,17 @@ esp32-sdr-rs/
 │   ├── sdr-cc2510/         #   TI CC2510 multi-rate GFSK/MSK packet radio (250 kbps – 10 Mbps)
 │   ├── sdr-zigbee/         #   IEEE 802.15.4 (Zigbee/Thread/Matter) 250 kbps O-QPSK DSSS + Imm-ACK
 │   ├── sdr-ble/            #   BLE LE 1M / 2M GFSK PHY & Advertising PDU parser/builder
-│   ├── sdr-link/           #   Adaptive encrypted link (CSS, MSK, 64-pt OFDM, SACK, CSA, AES-128-CCM)
+│   ├── sdr-link/           #   13-tier adaptive encrypted link (CSS SF5–10, MSK, 64-pt OFDM, SACK, CSA, AES-128-CCM)
 │   ├── sdr-radar/          #   Zadoff-Chu CIR, two-way ToF ranging, coherent micro-Doppler radar
 │   └── sdr-bridge/         #   COBS + CRC-16 framed binary RPC router for host-attached SDR bridge
 ├── firmware/               # Excluded from host workspace; cross-compiled with +esp
 │   ├── src/hal/            # Layer 2: Bare-metal SoC HAL (esp32, esp32s3, PIE SIMD ASM, SPSC, HW AES)
 │   ├── src/boot.rs         #   Shared clock, UART, .bss-vs-DMA bounds check, and TX warning banner
 │   └── src/bin/            # Layer 3: 22 standalone runnable firmware examples
-├── tools/                  # Python 3 host client for the `bridge` firmware (uv + ruff + mypy + pytest)
+├── tools/                  # Python 3 host client & plot generator (uv + ruff + mypy + pytest)
 ├── xtask/                  # Workspace task runner (`list`, `test`, `demo`, `clippy`, `build`, `flash`)
-└── docs/                   # Benchmarks, hardware register notes, extending guide, and scientific plots
+├── AGENTS.md               # Coding-agent instructions, invariants, and verification commands
+└── docs/                   # Benchmarks, live OTA capture JSON, hardware notes, extending guide, and plots
 ```
 
 ### Design Invariants
@@ -83,21 +88,21 @@ See **[docs/EXTENDING.md](docs/EXTENDING.md)** for minimal copy-paste skeletons 
 | :--- | :--- | :--- | :--- |
 | Host DSP & protocol unit tests (`crates/*`) | N/A | N/A | Verified in CI (`cargo xtask test`) |
 | `16 / 40 / 80 MS/s` RX & `40 / 80 MS/s` TX DMA | RX + TX | `16 MS/s` RX only | ESP32-S3 RX/TX & classic ESP32 RX verified on silicon; classic ESP32 TX is **unverified and unimplemented** |
-| Wideband RTSA (`80 MS/s` dual-core FFT, `5/6` LO divider) | `scan-rtsa` | — | Verified on ESP32-S3 (`15,000 sweeps/s`, EU DECT Ch 0 lock verified) |
-| Nordic ESB (`1 Mbps` GFSK, Auto-ACK) | `esb-prx` / `esb-ptx` | `esp32-esb-rx` (RX-only) | Verified live OTA on ESP32-S3 and classic ESP32 |
-| ETSI DECT (`1.88–1.90 GHz` GFSK, A-field) | Via `tune_hz_direct` | `esp32-dect-rx` (RX-only) | Verified live RX on classic ESP32 (`esp32-dect-rx`) & S3 `5/6` LO carrier lock |
-| TI CC2510 (`250k / 1M / 2M / 4M / 10M` GFSK/MSK) | `cc2510-rx/tx/ping/pong` | — | Verified live OTA up to `10 Mbps` (`335 us` min RTT) |
-| IEEE 802.15.4 (Zigbee / Thread O-QPSK DSSS + Imm-ACK) | `zigbee-peer` + `bridge` | — | Verified live OTA (`100%` Imm-ACK + ambient commercial frames) |
-| BLE LE 1M / 2M advertising sniffer & beaconing | `ble-sniffer` | — | Verified live OTA across ch 37/38/39 |
-| `sdr-link` (`MCS 0–7`: CSS, MSK, 64-pt OFDM, AES-CCM, CSA) | `link-node/peer`, `ofdm-turbo-*`, `css-deep-*` | — | Verified live OTA (`454 kbps` MSK / `412 kbps` OFDM-64QAM / `-8 dB` CSS SF10) |
+| Wideband RTSA (`80 MS/s` dual-core FFT, `5/6` LO divider) | `scan-rtsa` | — | Verified post-refactor on ESP32-S3 (`13,433–14,493 sweeps/s`, EU DECT Ch 0 lock verified) |
+| Nordic ESB (`1 Mbps` GFSK, Auto-ACK) | `esb-prx` / `esb-ptx` | `esp32-esb-rx` (RX-only) | Verified live OTA on ESP32-S3 (`1,051 ack/s`, `99.8%` ACK); classic ESP32 capture loop verified (`~61–62%` duty; live decode unverified post-refactor) |
+| ETSI DECT (`1.88–1.90 GHz` GFSK, A-field) | Via `tune_hz_direct` | `esp32-dect-rx` (RX-only) | Verified live RX on classic ESP32 (`626` CRC-OK frames / 10 s, `~69%` duty) & S3 `5/6` LO carrier lock |
+| TI CC2510 (`250k / 1M / 2M / 4M / 10M` GFSK/MSK) | `cc2510-rx/tx/ping/pong` | — | `TURBO-1M` verified (`2,425 pkt/s`, `99.92%` PDR, `0` ovr); `TURBO-10M` runs (`341 us` min RTT, `1,272–1,314 RTT/s`, open overrun regression) |
+| IEEE 802.15.4 (Zigbee / Thread O-QPSK DSSS + Imm-ACK) | `zigbee-peer` + `bridge` | — | Verified live OTA (`100%` Imm-ACK `22–51 B` PSDU, `3.22–4.58 ms` min RTT; `71 B` partial; `>71 B` open issue) |
+| BLE LE 1M / 2M advertising sniffer & beaconing | `ble-sniffer` | — | Verified live OTA across ch 37/38/39 (`CRC-24` valid beacons) |
+| `sdr-link` (13-tier frontier: `CSS SF5–10`, `MSK`, `OFDM BPSK–64QAM`, SACK, CSA, AES-CCM) | `link-node/peer`, `ofdm-turbo-*`, `css-deep-*` | — | Verified live OTA: 8-tier `link-node/peer` + `40/40` SACK + CSA; `ofdm-turbo` (`366–463k` MSK-4M, `314–367k` 64-QAM @ `22.3 dB` MER); `css-deep` SF10 down to **`-16.8 dB`** (`amp=1`) |
 | Simultaneous 4-protocol FDM (`multich-*`, fixed LO) | `multich-rx` / `multich-tx` | — | Verified live OTA (CC2510 + sdr-link + BLE + Zigbee, zero PLL hops) |
-| Active radar (Zadoff-Chu CIR, two-way ToF, micro-Doppler) | `radar-init` / `radar-resp` | — | Verified live OTA (`1,131 Hz` PRF, `2.9 ns` single-shot ToF std) |
-| Host-attached tri-port binary RPC bridge (`tools/sdr_bridge.py`) | `bridge` | — | Verified live over 921.6k UART0 (USB-Serial-JTAG compiles cleanly, host-tested) |
+| Active radar (Zadoff-Chu CIR, two-way ToF, micro-Doppler) | `radar-init` / `radar-resp` | — | Verified live OTA (`1,136–1,140 Hz` PRF, `99.1%` valid, `0.0–0.1 ns` ToF std, `0` ovr) |
+| Host-attached tri-port binary RPC bridge (`tools/sdr_bridge.py`) | `bridge` | — | Verified live over 921.6k UART0 (`17.6–18.2 ms` 83-bin scan, `100%` Zigbee Imm-ACK; USB-Serial-JTAG compiles cleanly) |
 
-See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the exact numbers, hardware configurations, and pre-/post-refactor status, and [docs/HARDWARE_NOTES.md](docs/HARDWARE_NOTES.md) for the underlying silicon register documentation.
+See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the exact post-refactor measurements, medians/ranges, open regressions, and ELF SRAM/HW-AES audits, and [docs/HARDWARE_NOTES.md](docs/HARDWARE_NOTES.md) for the underlying silicon register documentation.
 
 ![ESP32-S3 over-the-air performance envelope](docs/plots/rf_envelope.png)
-*Panel a plots instantaneous on-air PHY bitrate vs. measured AWGN threshold; the callout box shows real sustained wall-clock AES-128-CCM goodput between two ESP32-S3 boards (which includes SACK turnarounds, framing, and 240 MHz CPU demodulation time—~3.0–3.3 ms/frame for 64-QAM OFDM vs. lightweight PIE FM slicing for MSK-4M).*
+*Panel a plots the closed 13-tier `sdr-link` Pareto frontier (`-16.2 dB` to `+20.5 dB`, `37 dB` span: `CSS SF10–SF5`, `MSK-1M FEC/2M/4M`, `OFDM BPSK/QPSK/16-QAM/64-QAM`) alongside post-refactor 2× ESP32-S3 live OTA wall-clock AES-128-CCM goodput; Panel b shows measured bidirectional protocol RTT latency.*
 
 ---
 
@@ -178,7 +183,7 @@ cargo xtask clippy
 | `esp32-dect-rx` | `esp32` | RX-only | Dual-core ETSI EU DECT (`1880–1900 MHz`) A-field receiver |
 | `scan-rtsa` | `esp32s3` | RX-only | `80 MS/s` real-time spectrum analyzer + PIE/HW-AES microbenchmark |
 | `cc2510-rx` | `esp32s3` | RX-only | Gapless `16 MS/s` TI CC2510 multi-rate packet receiver |
-| `css-deep-rx` | `esp32s3` | RX-only | Sub-noise-floor CSS (`SF8–SF10`) + soft Viterbi + AES-CCM receiver |
+| `css-deep-rx` | `esp32s3` | RX-only | Sub-noise-floor CSS (`SF5–SF10`, default `SF10`) + soft Viterbi + AES-CCM receiver |
 | `multich-rx` | `esp32s3` | RX-only | Fixed-LO 4-protocol simultaneous FDM receiver (CC2510, sdr-link, BLE, Zigbee) |
 | `esb-prx` | `esp32s3` | Optional | Nordic ESB primary receiver (sends Auto-ACK when built with `--tx`) |
 | `zigbee-peer` | `esp32s3` | Optional | IEEE 802.15.4 O-QPSK receiver (sends standard Imm-ACK with `--tx`) |
@@ -189,7 +194,7 @@ cargo xtask clippy
 | `cc2510-ping` / `cc2510-pong` | `esp32s3` | `--tx` | Ultra-low-latency `2M / 4M / 10M` ping-pong RTT benchmark pair |
 | `link-node` / `link-peer` | `esp32s3` | `--tx` | Adaptive `sdr-link` `MCS 0–7` encrypted transceiver pair with CSA hopping |
 | `ofdm-turbo-rx` / `ofdm-turbo-tx` | `esp32s3` | `--tx` | High-throughput dual-core SACK engine (`MSK-4M` & `OFDM-16/64QAM` + AES-CCM) |
-| `css-deep-tx` | `esp32s3` | `--tx` | Stepped-amplitude CSS (`SF8–SF10`) transmitter for sensitivity testing |
+| `css-deep-tx` | `esp32s3` | `--tx` | Stepped-amplitude CSS (`SF5–SF10`, default `SF10`) transmitter for sensitivity testing |
 | `multich-tx` | `esp32s3` | `--tx` | Simultaneous multi-protocol FDM transmitter at fixed LO |
 | `radar-init` / `radar-resp` | `esp32s3` | `--tx` | `80 MS/s` Zadoff-Chu CIR, two-way ToF ranging, and micro-Doppler pair |
 
