@@ -75,7 +75,10 @@ pub const OFDM_BURST_GATE: BurstGateConfig = BurstGateConfig {
     hang_blocks: 2,
 };
 
-/// OFDM sub-MCS tier (`MCS 5..=7`).
+/// OFDM sub-MCS tier (`BPSK R1/2`, `QPSK R1/2`, `16-QAM R1/2`, `64-QAM R2/3`).
+///
+/// The 2-bit `sub_mcs` field inside every OFDM `SIG` symbol carries this exact code so
+/// receivers decode all four tiers automatically without out-of-band negotiation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum OfdmMod {
@@ -85,6 +88,8 @@ pub enum OfdmMod {
     Qam16R1_2 = 1,
     /// `MCS 7`: 64-QAM + `K=7` R2/3 (`14.4 Mbps` net).
     Qam64R2_3 = 2,
+    /// Low-SNR coherent OFDM tier: BPSK + `K=7` R1/2 (`2.4 Mbps` net, `SIG` code `3`).
+    BpskR1_2 = 3,
 }
 
 impl OfdmMod {
@@ -108,33 +113,35 @@ impl OfdmMod {
             0 => Some(Self::QpskR1_2),
             1 => Some(Self::Qam16R1_2),
             2 => Some(Self::Qam64R2_3),
+            3 => Some(Self::BpskR1_2),
             _ => None,
         }
     }
 
-    /// Converts back to [`Mcs`].
+    /// Converts back to the closest 3-bit wire [`Mcs`] tag.
     #[must_use]
     #[inline]
     pub const fn to_mcs(self) -> Mcs {
         match self {
-            Self::QpskR1_2 => Mcs::OfdmQpsk,
+            Self::BpskR1_2 | Self::QpskR1_2 => Mcs::OfdmQpsk,
             Self::Qam16R1_2 => Mcs::Ofdm16Qam,
             Self::Qam64R2_3 => Mcs::Ofdm64Qam,
         }
     }
 
-    /// Coded bits per data subcarrier (`2`, `4`, or `6`).
+    /// Coded bits per data subcarrier (`1`, `2`, `4`, or `6`).
     #[must_use]
     #[inline]
     pub const fn bits_per_sc(self) -> usize {
         match self {
+            Self::BpskR1_2 => 1,
             Self::QpskR1_2 => 2,
             Self::Qam16R1_2 => 4,
             Self::Qam64R2_3 => 6,
         }
     }
 
-    /// Coded bits per 48-subcarrier OFDM symbol (`96`, `192`, or `288`).
+    /// Coded bits per 48-subcarrier OFDM symbol (`48`, `96`, `192`, or `288`).
     #[must_use]
     #[inline]
     pub const fn bits_per_sym(self) -> usize {
@@ -146,7 +153,7 @@ impl OfdmMod {
     #[inline]
     pub const fn code_rate(self) -> CodeRate {
         match self {
-            Self::QpskR1_2 | Self::Qam16R1_2 => CodeRate::R1_2,
+            Self::BpskR1_2 | Self::QpskR1_2 | Self::Qam16R1_2 => CodeRate::R1_2,
             Self::Qam64R2_3 => CodeRate::R2_3,
         }
     }
@@ -155,7 +162,7 @@ impl OfdmMod {
     #[inline]
     pub(crate) const fn llr_shift(self) -> u32 {
         match self {
-            Self::QpskR1_2 => 6,
+            Self::BpskR1_2 | Self::QpskR1_2 => 6,
             Self::Qam16R1_2 => 5,
             Self::Qam64R2_3 => 4,
         }
@@ -166,9 +173,12 @@ impl OfdmMod {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OfdmProfile {
     /// Target TX OFDM MCS (`OfdmQpsk`, `Ofdm16Qam`, or `Ofdm64Qam`).
-    /// On RX, the `SIG` symbol self-describes the exact sub-MCS (`MCS 5/6/7`), so a
-    /// single `OfdmModem` decodes all three tiers automatically.
+    /// On RX, the `SIG` symbol self-describes the exact sub-MCS (`BPSK/QPSK/16-QAM/64-QAM`),
+    /// so a single `OfdmModem` decodes all four tiers automatically.
     pub mcs: Mcs,
+    /// Optional explicit [`OfdmMod`] override (e.g., `Some(OfdmMod::BpskR1_2)` for the
+    /// `2.4 Mbps` BPSK R1/2 tier carried by 2-bit `SIG` code `3`).
+    pub ofdm_mod: Option<OfdmMod>,
     /// 16-bit `sdr-link` network identifier (binds `SIG` CRC-6 and PN9 whitening).
     pub net_id: u16,
     /// Burst gate configuration.
@@ -183,9 +193,32 @@ impl OfdmProfile {
     pub const fn new(mcs: Mcs, net_id: u16) -> Self {
         Self {
             mcs,
+            ofdm_mod: None,
             net_id,
             gate: OFDM_BURST_GATE,
             key: None,
+        }
+    }
+
+    /// Creates an OFDM profile targeting an explicit [`OfdmMod`] (including [`OfdmMod::BpskR1_2`]).
+    #[must_use]
+    pub const fn with_mod(ofdm_mod: OfdmMod, net_id: u16) -> Self {
+        Self {
+            mcs: ofdm_mod.to_mcs(),
+            ofdm_mod: Some(ofdm_mod),
+            net_id,
+            gate: OFDM_BURST_GATE,
+            key: None,
+        }
+    }
+
+    /// Effective TX modulation tier (`ofdm_mod` if set, otherwise derived from `mcs`).
+    #[must_use]
+    #[inline]
+    pub const fn effective_mod(self) -> Option<OfdmMod> {
+        match self.ofdm_mod {
+            Some(m) => Some(m),
+            None => OfdmMod::from_mcs(self.mcs),
         }
     }
 }

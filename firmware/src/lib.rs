@@ -17,6 +17,7 @@ compile_error!("select exactly one SoC feature: `esp32` or `esp32s3`");
 #[cfg(not(any(feature = "esp32", feature = "esp32s3")))]
 compile_error!("select a SoC feature: `--features esp32` or `--features esp32s3`");
 
+use core::fmt::{self, Write};
 use core::panic::PanicInfo;
 
 pub mod boot;
@@ -24,7 +25,17 @@ pub mod hal;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
+struct EmergencyUart;
+impl Write for EmergencyUart {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        hal::uart_emergency_write_str(s);
+        Ok(())
+    }
+}
+
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
+fn panic(info: &PanicInfo) -> ! {
+    let mut u = EmergencyUart;
+    let _ = writeln!(u, "\r\n[PANIC] {info}");
     loop {}
 }

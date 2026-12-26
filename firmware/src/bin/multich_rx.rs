@@ -41,7 +41,7 @@ static MSK_SCRATCH: ConstStaticCell<MskScratch<MAX_WB_WORDS, 64>> =
 static BLE_SCRATCH: ConstStaticCell<BleScratch<MAX_WB_WORDS>> =
     ConstStaticCell::new(BleScratch::new());
 static ZB_STATE: ConstStaticCell<ZigbeeRxState> = ConstStaticCell::new(ZigbeeRxState::new());
-static CORE1_STACK: ConstStaticCell<Stack<10_240>> = ConstStaticCell::new(Stack::new());
+static CORE1_STACK: ConstStaticCell<Stack<12_288>> = ConstStaticCell::new(Stack::new());
 
 static CNT_CC2510: AtomicU32 = AtomicU32::new(0);
 static CNT_LINK: AtomicU32 = AtomicU32::new(0);
@@ -50,6 +50,70 @@ static CNT_BURSTS: AtomicU32 = AtomicU32::new(0);
 static LAST_CC_SEQ: AtomicU32 = AtomicU32::new(0);
 static LAST_LINK_SEQ: AtomicU32 = AtomicU32::new(0);
 static LAST_BLE_SEQ: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(feature = "ota-dump")]
+static ZB_PSD: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+
+#[cfg(feature = "ota-dump")]
+mod ota_dump {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use esp32_sdr_fw::hal::pie::Esp32S3Pie;
+    use sdr_core::{Complex32, DspAccel, Sample};
+
+    pub static FDM: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+    pub static FDM_STATE: AtomicU32 = AtomicU32::new(0);
+
+    #[inline(never)]
+    pub fn compute_psd256_atomic(words: &[u32], out: &[AtomicU32; 256]) {
+        for slot in out {
+            slot.store(0, Ordering::Relaxed);
+        }
+        let mut buf = [Complex32::ZERO; 256];
+        let mut n_avg = 0u32;
+        let mut off = 0usize;
+        while off + 256 <= words.len() && n_avg < 4 {
+            let mut si = 0i32;
+            let mut sq = 0i32;
+            for &w in &words[off..off + 256] {
+                let s = Sample::from_esp_iq10(w);
+                si += i32::from(s.re);
+                sq += i32::from(s.im);
+            }
+            let dc_i = si >> 8;
+            let dc_q = sq >> 8;
+            for k in 0..256 {
+                let s = Sample::from_esp_iq10(words[off + k]);
+                let w_tri = if k < 128 {
+                    (k as i32) + 1
+                } else {
+                    (256 - k) as i32
+                };
+                buf[k] = Complex32::new(
+                    ((i32::from(s.re) - dc_i) * w_tri) >> 6,
+                    ((i32::from(s.im) - dc_q) * w_tri) >> 6,
+                );
+            }
+            let _ = Esp32S3Pie.fft_bfp(&mut buf);
+            for (k, slot) in out.iter().enumerate() {
+                let shifted = (k + 128) & 255;
+                let v = (buf[shifted].mag_sq() >> 2).min(u64::from(u32::MAX)) as u32;
+                slot.fetch_add(v, Ordering::Relaxed);
+            }
+            off += 256;
+            n_avg += 1;
+        }
+    }
+
+    #[inline(never)]
+    pub fn maybe_capture_fdm(words: &[u32]) {
+        if FDM_STATE.load(Ordering::Relaxed) != 0 || words.len() < 1_024 {
+            return;
+        }
+        let start = (words.len() / 4).min(words.len() - 1_024);
+        compute_psd256_atomic(&words[start..], &FDM);
+        FDM_STATE.store(1, Ordering::Release);
+    }
+}
 
 /// Quick `< 2 us` baseband-vs-wideband power ratio classifier separating on-center
 /// `Zigbee` (`0 MHz`) from off-center 3-protocol FDM bursts (`-5 / +1 / +5 MHz`).
@@ -167,6 +231,13 @@ fn main() -> ! {
                             },
                         );
                     }
+                    #[cfg(feature = "ota-dump")]
+                    if CNT_CC2510.load(Ordering::Relaxed) > 0
+                        && CNT_LINK.load(Ordering::Relaxed) > 0
+                        && CNT_BLE.load(Ordering::Relaxed) > 0
+                    {
+                        ota_dump::maybe_capture_fdm(words);
+                    }
                 });
                 if !consumed {
                     core::hint::spin_loop();
@@ -209,6 +280,10 @@ fn main() -> ! {
     let mut q_drops: u32 = 0;
     let mut dma_ovr: u32 = 0;
     let mut zb_hang: u8 = 0;
+    #[cfg(feature = "ota-dump")]
+    let mut zb_dumped = false;
+    #[cfg(feature = "ota-dump")]
+    let mut zb_psd_ready = false;
     let mut last_stat = Instant::now();
 
     loop {
@@ -222,12 +297,19 @@ fn main() -> ! {
             }
             if zb_hang > 0 {
                 zb_hang -= 1;
+                let mut got_zb = false;
                 let _ = zb_modem.push_iq10(zb_prof, raw, zb_state, |mac, _| {
                     if mac.hdr.dst_pan == Some(ZIGBEE_PAN) {
                         cnt_zb = cnt_zb.wrapping_add(1);
                         last_zb_seq = mac.hdr.seq;
+                        got_zb = true;
                     }
                 });
+                #[cfg(feature = "ota-dump")]
+                if got_zb && !zb_dumped && !zb_psd_ready {
+                    ota_dump::compute_psd256_atomic(raw, &ZB_PSD);
+                    zb_psd_ready = true;
+                }
             } else {
                 wb_ex.push_chunk(raw, wb_gate, |burst| {
                     if burst.len() >= 1_024 && !prod.try_push(burst, 0) {
@@ -239,6 +321,30 @@ fn main() -> ! {
         });
 
         if last_stat.elapsed() >= Duration::from_secs(2) {
+            #[cfg(feature = "ota-dump")]
+            if ota_dump::FDM_STATE.load(Ordering::Acquire) == 1 {
+                let _ = write!(ctx.uart, "[ota-fdm256] bins=");
+                for (i, slot) in ota_dump::FDM.iter().enumerate() {
+                    if i > 0 {
+                        let _ = write!(ctx.uart, ",");
+                    }
+                    let _ = write!(ctx.uart, "{}", slot.load(Ordering::Relaxed));
+                }
+                let _ = writeln!(ctx.uart);
+                ota_dump::FDM_STATE.store(2, Ordering::Release);
+            }
+            #[cfg(feature = "ota-dump")]
+            if zb_psd_ready && !zb_dumped {
+                let _ = write!(ctx.uart, "[ota-zb256] bins=");
+                for (i, slot) in ZB_PSD.iter().enumerate() {
+                    if i > 0 {
+                        let _ = write!(ctx.uart, ",");
+                    }
+                    let _ = write!(ctx.uart, "{}", slot.load(Ordering::Relaxed));
+                }
+                let _ = writeln!(ctx.uart);
+                zb_dumped = true;
+            }
             let cc = CNT_CC2510.load(Ordering::Relaxed);
             let lk = CNT_LINK.load(Ordering::Relaxed);
             let bl = CNT_BLE.load(Ordering::Relaxed);

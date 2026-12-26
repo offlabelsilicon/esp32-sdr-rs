@@ -72,7 +72,7 @@ impl<A: DspAccel> OfdmTxStream<A> {
     pub fn new_with(accel: A, profile: OfdmProfile, wire_frame: &[u8], amp: i16) -> Self {
         let mut st = Self {
             accel,
-            ofdm_mod: OfdmMod::from_mcs(profile.mcs).unwrap_or(OfdmMod::QpskR1_2),
+            ofdm_mod: profile.effective_mod().unwrap_or(OfdmMod::QpskR1_2),
             amp,
             n_data_syms: 0,
             inter_bits: [0; MAX_TX_CODED_BITS],
@@ -88,7 +88,7 @@ impl<A: DspAccel> OfdmTxStream<A> {
             invalid: true,
         };
 
-        let Some(ofdm_mod) = OfdmMod::from_mcs(profile.mcs) else {
+        let Some(ofdm_mod) = profile.effective_mod() else {
             return st;
         };
         if wire_frame.len() < BASE_HDR_LEN + CRC_LEN || wire_frame.len() > MAX_WIRE_LEN {
@@ -170,6 +170,7 @@ impl<A: DspAccel> OfdmTxStream<A> {
             for (sc_idx, &(_, bin)) in DATA_CARRIERS.iter().enumerate() {
                 let off = base + sc_idx * bpsc;
                 let (re, im) = match self.ofdm_mod {
+                    OfdmMod::BpskR1_2 => (if self.inter_bits[off] != 0 { Q12 } else { -Q12 }, 0),
                     OfdmMod::QpskR1_2 => (
                         if self.inter_bits[off] != 0 {
                             QPSK_A

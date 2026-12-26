@@ -30,9 +30,9 @@ const BLOCK_WIRE_BYTES: u8 = 26;
 
 // 4 x 256 packed words = 4 KiB SPSC chip queue (`4 x 512 chips = 2.048 ms` cushion).
 static CHIP_Q: BurstQueue<256, 4> = BurstQueue::new();
-static DEEP_STATE: ConstStaticCell<CssDeepState<47_104, 320>> =
+static DEEP_STATE: ConstStaticCell<CssDeepState<48_128, 224>> =
     ConstStaticCell::new(CssDeepState::new());
-static CORE1_STACK: ConstStaticCell<Stack<12_288>> = ConstStaticCell::new(Stack::new());
+static CORE1_STACK: ConstStaticCell<Stack<10_752>> = ConstStaticCell::new(Stack::new());
 
 static RX_OK: AtomicU32 = AtomicU32::new(0);
 static DIAG_PRE: AtomicU32 = AtomicU32::new(0);
@@ -45,13 +45,66 @@ static LAST_SNR_Q4: AtomicI32 = AtomicI32::new(0);
 static LAST_CFO: AtomicI32 = AtomicI32::new(0);
 static LAST_TX_AMP: AtomicU32 = AtomicU32::new(0);
 
+#[cfg(feature = "ota-dump")]
+mod ota_dump {
+    use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering};
+    use sdr_core::{Complex32, power_to_db_q4};
+
+    // Stores 1024 bins as `power_to_db_q4` offset by `peak_db_q4 - 255` (`0.0625 dB`? No: `0.25 dB`/LSB
+    // via `>> 2`, giving `63.75 dB` dynamic range below peak in 1 KiB of SRAM).
+    pub static SPEC: [AtomicU8; 1_024] = [const { AtomicU8::new(0) }; 1_024];
+    pub static STATE: AtomicU32 = AtomicU32::new(0);
+    pub static CAP_SNR_Q4: AtomicI32 = AtomicI32::new(0);
+    pub static CAP_AMP: AtomicU32 = AtomicU32::new(0);
+    pub static CAP_PEAK: AtomicU32 = AtomicU32::new(0);
+
+    pub fn maybe_capture(fft: &[Complex32], snr_q4: i16, tx_amp: u8) {
+        if STATE.load(Ordering::Relaxed) != 0 || fft.len() < 1_024 {
+            return;
+        }
+        // Wait for a genuine sub-noise frame (SNR <= -5.0 dB).
+        if snr_q4 > -80 {
+            return;
+        }
+        let mut pk_bin = 0u32;
+        let mut pk_mag = 1u64;
+        for (i, c) in fft.iter().take(1_024).enumerate() {
+            let m = c.mag_sq();
+            if m > pk_mag {
+                pk_mag = m;
+                pk_bin = i as u32;
+            }
+        }
+        // Skip bin-0 (DC) symbols so the plotted spectrum shows a clearly interior symbol bin.
+        if pk_bin == 0 {
+            return;
+        }
+        let pk_db_q4 = i32::from(power_to_db_q4(pk_mag, 0));
+        for (i, c) in fft.iter().take(1_024).enumerate() {
+            let db_q4 = i32::from(power_to_db_q4(c.mag_sq().max(1), 0));
+            // Relative to peak in 0.25 dB units: 255 = peak (0 dB), 0 = -63.75 dB below peak.
+            let below_q2 = ((pk_db_q4 - db_q4).max(0) >> 2).min(255);
+            SPEC[i].store((255 - below_q2) as u8, Ordering::Relaxed);
+        }
+        CAP_SNR_Q4.store(i32::from(snr_q4), Ordering::Relaxed);
+        CAP_AMP.store(u32::from(tx_amp), Ordering::Relaxed);
+        CAP_PEAK.store(pk_bin, Ordering::Relaxed);
+        STATE.store(1, Ordering::Release);
+    }
+}
+
 fn deep_profile() -> CssDeepProfile {
     CssDeepProfile {
         sf: CssDeepSf::Sf10,
         net_id: NET_ID,
         block_wire_bytes: BLOCK_WIRE_BYTES,
         key: Some(INSECURE_EXAMPLE_AES128_KEY),
-        pacing: CssRxPacing::FULL_RATE,
+        pacing: CssRxPacing {
+            preamble_stride_sf7: 2,
+            preamble_stride_sf8: 2,
+            sfd_stride_syms: 1,
+            header_pace_syms: 1,
+        },
     }
 }
 
@@ -66,26 +119,36 @@ fn main() -> ! {
     let _guard = cpu
         .start_app_core(CORE1_STACK.take(), move || {
             let state = DEEP_STATE.take();
-            let modem: CssDeepModem<47_104, 320> = CssDeepModem;
+            let modem: CssDeepModem<48_128, 224> = CssDeepModem;
             let profile = deep_profile();
             modem.reset(state);
 
             loop {
                 let consumed = cons.try_consume(|packed, _| {
+                    #[cfg(feature = "ota-dump")]
+                    let mut cap_info: Option<(i16, u8)> = None;
                     modem.push_packed_chips_with(
                         Esp32S3Pie,
                         profile,
                         packed,
                         state,
                         |frame, meta| {
-                            LAST_TX_AMP
-                                .store(u32::from(frame.hdr.rx_snr_db as u8), Ordering::Relaxed);
+                            let tx_amp = frame.hdr.rx_snr_db as u8;
+                            LAST_TX_AMP.store(u32::from(tx_amp), Ordering::Relaxed);
                             LAST_SEQ.store(u32::from(frame.hdr.seq), Ordering::Relaxed);
                             LAST_SNR_Q4.store(i32::from(meta.snr_db_q4), Ordering::Relaxed);
                             LAST_CFO.store(i32::from(meta.cfo_khz), Ordering::Relaxed);
+                            #[cfg(feature = "ota-dump")]
+                            {
+                                cap_info = Some((meta.snr_db_q4, tx_amp));
+                            }
                             RX_OK.fetch_add(1, Ordering::Release);
                         },
                     );
+                    #[cfg(feature = "ota-dump")]
+                    if let Some((snr_q4, tx_amp)) = cap_info {
+                        ota_dump::maybe_capture(state.last_fft_buf(), snr_q4, tx_amp);
+                    }
                     DIAG_PRE.store(state.diag.0, Ordering::Relaxed);
                     DIAG_SFD.store(state.diag.1, Ordering::Relaxed);
                     DIAG_BLK.store(state.diag.2, Ordering::Relaxed);
@@ -138,6 +201,25 @@ fn main() -> ! {
 
         let cur = RX_OK.load(Ordering::Acquire);
         if cur != last_seen {
+            #[cfg(feature = "ota-dump")]
+            if ota_dump::STATE.load(Ordering::Acquire) == 1 {
+                let snr_q4 = ota_dump::CAP_SNR_Q4.load(Ordering::Relaxed);
+                let amp = ota_dump::CAP_AMP.load(Ordering::Relaxed);
+                let pk = ota_dump::CAP_PEAK.load(Ordering::Relaxed);
+                let _ = write!(
+                    ctx.uart,
+                    "[ota-css10] snr_q4={snr_q4} amp={amp} g={}% peak={pk} bins=",
+                    gains[gain_idx]
+                );
+                for (i, slot) in ota_dump::SPEC.iter().enumerate() {
+                    if i > 0 {
+                        let _ = write!(ctx.uart, ",");
+                    }
+                    let _ = write!(ctx.uart, "{}", slot.load(Ordering::Relaxed));
+                }
+                let _ = writeln!(ctx.uart);
+                ota_dump::STATE.store(2, Ordering::Release);
+            }
             last_seen = cur;
             let seq = LAST_SEQ.load(Ordering::Relaxed);
             let snr_q4 = LAST_SNR_Q4.load(Ordering::Relaxed);

@@ -576,22 +576,25 @@ fn run_demo_cmd(root: &Path, make_plots: bool) -> Result<(), String> {
     if make_plots {
         let script = root.join("tools/plot_demo.py");
         let out_dir = root.join("docs/plots");
-        run(
-            Command::new("uv").current_dir(root.join("tools")).args([
-                "run",
-                "--with",
-                "matplotlib",
-                "--with",
-                "numpy",
-                "python",
-                script.to_str().ok_or("non-UTF8 script path")?,
-                "--data",
-                data_path.to_str().ok_or("non-UTF8 data path")?,
-                "--out-dir",
-                out_dir.to_str().ok_or("non-UTF8 out path")?,
-            ]),
-            "uv run plot_demo.py",
-        )?;
+        let ota_path = root.join("docs/ota_silicon_data.json");
+        let mut cmd = Command::new("uv");
+        cmd.current_dir(root.join("tools")).args([
+            "run",
+            "--with",
+            "matplotlib",
+            "--with",
+            "numpy",
+            "python",
+            script.to_str().ok_or("non-UTF8 script path")?,
+            "--data",
+            data_path.to_str().ok_or("non-UTF8 data path")?,
+            "--out-dir",
+            out_dir.to_str().ok_or("non-UTF8 out path")?,
+        ]);
+        if ota_path.is_file() {
+            cmd.args(["--ota-data", ota_path.to_str().ok_or("non-UTF8 ota path")?]);
+        }
+        run(&mut cmd, "uv run plot_demo.py")?;
     }
     Ok(())
 }

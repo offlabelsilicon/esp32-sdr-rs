@@ -308,3 +308,154 @@ fn css_deep_tx_stream_roundtrips_at_40msps_decimated_to_16msps() {
     }
     assert_eq!(decoded, 1);
 }
+
+#[test]
+fn css_deep_sf5_sf6_sf7_fec_decode_in_sub_noise_awgn() {
+    let cases = [
+        (CssDeepSf::Sf5, -1.5_f64, b"SF5-BRIDGE" as &[u8]),
+        (CssDeepSf::Sf6, -4.5_f64, b"SF6-BRIDGE" as &[u8]),
+        (CssDeepSf::Sf7, -7.5_f64, b"SF7-BRIDGE" as &[u8]),
+    ];
+    let modem = CssDeepModem::<DEFAULT_CSS_DEEP_RING_CHIPS, DEFAULT_CSS_DEEP_VITERBI_BITS>;
+    for (idx, &(sf, snr_db, payload)) in cases.iter().enumerate() {
+        let profile = CssDeepProfile::new(sf, 0x5670 + idx as u16, 28);
+        let hdr = LinkHeader {
+            net_id: profile.net_id,
+            flags: FrameFlags(0),
+            current_mcs: Mcs::CssSf8,
+            peer_mcs_hint: Mcs::CssSf8,
+            src_addr: 0x0011,
+            dst_addr: 0x0022,
+            seq: 30 + idx as u16,
+            rx_snr_db: 0,
+            payload_len: payload.len() as u8,
+            csa: None,
+            epoch: None,
+        };
+        let mut wire = [0u8; MAX_WIRE_LEN];
+        let wlen = encode_frame(&hdr, payload, None, &mut wire).unwrap();
+        let mut syms = [0u16; MAX_CSS_DEEP_SYMS];
+        let n_syms = encode_css_deep_symbols(profile, &wire[..wlen], &mut syms);
+        assert_eq!(n_syms, profile.payload_syms());
+
+        let mut ok = 0usize;
+        for trial in 0..5u64 {
+            let iq = synthesize_deep_rx(
+                sf,
+                &syms[..n_syms],
+                sf.chips() + 37 + (trial as usize) * 19,
+                1_800.0 - (trial as f64) * 900.0,
+                snr_db,
+                500 + (idx as u64) * 100 + trial,
+            );
+            let mut state = std::boxed::Box::new(CssDeepState::<
+                DEFAULT_CSS_DEEP_RING_CHIPS,
+                DEFAULT_CSS_DEEP_VITERBI_BITS,
+            >::new());
+            let mut got = false;
+            for chunk in iq.chunks(256) {
+                modem.push_iq10(profile, chunk, &mut state, |frame, _| {
+                    assert_eq!(frame.payload_bytes(), payload);
+                    assert_eq!(frame.hdr.seq, 30 + idx as u16);
+                    got = true;
+                });
+            }
+            if got {
+                ok += 1;
+            }
+        }
+        assert!(
+            ok >= 4,
+            "expected >=4/5 {sf:?}+FEC decodes at {snr_db} dB SNR, got {ok}/5"
+        );
+    }
+}
+
+#[cfg(feature = "crypto-ccm")]
+#[test]
+fn css_deep_sf10_exact_s3_config_with_cfo_and_decimator() {
+    use crate::css::CssRxPacing;
+    use crate::css_deep::CssChipDecimator;
+    use crate::frame::LinkKey;
+
+    let key = LinkKey::new([
+        0x42, 0x13, 0x37, 0xA5, 0x5A, 0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB,
+        0xCD,
+    ]);
+    let profile = CssDeepProfile {
+        sf: CssDeepSf::Sf10,
+        net_id: 0xBEEF,
+        block_wire_bytes: 26,
+        key: Some(key),
+        pacing: CssRxPacing {
+            preamble_stride_sf7: 2,
+            preamble_stride_sf8: 2,
+            sfd_stride_syms: 1,
+            header_pace_syms: 1,
+        },
+    };
+    let hdr = LinkHeader {
+        net_id: 0xBEEF,
+        flags: FrameFlags(FrameFlags::ENC),
+        current_mcs: Mcs::CssSf8,
+        peer_mcs_hint: Mcs::CssSf8,
+        src_addr: 0x0012,
+        dst_addr: 0x0001,
+        seq: 42,
+        rx_snr_db: 16,
+        payload_len: 0,
+        csa: None,
+        epoch: Some(1),
+    };
+    let mut wire = [0u8; MAX_WIRE_LEN];
+    let wlen = encode_frame(&hdr, &[], Some(&key), &mut wire).unwrap();
+    assert_eq!(wlen, 26);
+    let mut syms = [0u16; MAX_CSS_DEEP_SYMS];
+    let n_syms = encode_css_deep_symbols(profile, &wire[..wlen], &mut syms);
+    assert_eq!(n_syms, 45);
+
+    let mut tx = CssDeepTxStream::new(CssDeepSf::Sf10, &syms[..n_syms], 64);
+    let mut dac = Vec::new();
+    let mut buf = [0u32; 4096];
+    loop {
+        let c = tx.next_chunk(&mut buf);
+        dac.extend_from_slice(&buf[..c.written]);
+        if c.done {
+            break;
+        }
+    }
+    // Resample 40 MS/s -> 16 MS/s with -5.8 kHz CFO (matching live S3 bench)
+    let n_rx = (dac.len() * 2) / 5;
+    let mut rx = vec![Sample::ZERO.to_esp_iq10(); 1500 * 16];
+    let cfo_hz = -5_800.0_f64;
+    let fs = 16_000_000.0_f64;
+    for k in 0..n_rx {
+        let s = Sample::from_esp_dac_iq10(dac[(k * 5) / 2]);
+        let ph = core::f64::consts::TAU * cfo_hz * (k as f64) / fs;
+        let (sn, cs) = ph.sin_cos();
+        let re = (f64::from(s.re) * cs - f64::from(s.im) * sn) as i16;
+        let im = (f64::from(s.re) * sn + f64::from(s.im) * cs) as i16;
+        rx.push(Sample::new(re, im).to_esp_iq10());
+    }
+    rx.extend(core::iter::repeat_n(Sample::ZERO.to_esp_iq10(), 2048 * 16));
+
+    let modem: CssDeepModem<47_104, 240> = CssDeepModem;
+    let mut state = std::boxed::Box::new(CssDeepState::<47_104, 240>::new());
+    let mut decim = CssChipDecimator::new();
+    let mut batch = [0u32; 512];
+    let mut batch_len = 0usize;
+    let mut decoded = 0usize;
+    for raw in rx.chunks(1024) {
+        let n = decim.decimate_to_packed(raw, &mut batch[batch_len..]);
+        batch_len += n;
+        while batch_len >= 256 {
+            decoded += modem.push_packed_chips(profile, &batch[..256], &mut state, |f, _| {
+                assert_eq!(f.hdr.seq, 42);
+            });
+            let rem = batch_len - 256;
+            batch.copy_within(256..batch_len, 0);
+            batch_len = rem;
+        }
+    }
+    assert_eq!(decoded, 1, "diag={:?}", state.diag);
+}

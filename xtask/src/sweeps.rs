@@ -13,8 +13,8 @@ use sdr_core::{
 use sdr_link::{
     CssDeepModem, CssDeepProfile, CssDeepSf, CssDeepState, DEFAULT_MSK_BURST_WORDS,
     DEFAULT_MSK_VITERBI_BITS, FrameFlags, LinkHeader, MAX_CSS_DEEP_SYMS, MAX_MSK_AIR_BYTES,
-    MAX_WIRE_LEN, Mcs, MskModem, MskProfile, MskScratch, OfdmModem, OfdmProfile, OfdmScratch,
-    ROOT_ADDR, build_msk_air_bytes, encode_css_deep_symbols, encode_frame,
+    MAX_WIRE_LEN, Mcs, MskModem, MskProfile, MskScratch, OfdmMod, OfdmModem, OfdmProfile,
+    OfdmScratch, ROOT_ADDR, build_msk_air_bytes, encode_css_deep_symbols, encode_frame,
 };
 
 struct Rng64(u64);
@@ -474,7 +474,8 @@ fn find_msk_threshold_db(
     Ok(snr_hi)
 }
 
-fn find_ofdm_threshold_db(mcs: Mcs, snr_lo: f64, snr_hi: f64) -> Result<f64, String> {
+fn find_ofdm_threshold_db(ofdm_mod: OfdmMod, snr_lo: f64, snr_hi: f64) -> Result<f64, String> {
+    let mcs = ofdm_mod.to_mcs();
     let payload = b"SDR-LINK-OFDM-ENVELOPE-SWEEP-64B-PAYLOAD-0123456789ABCDEF012345!";
     let hdr = LinkHeader {
         net_id: 0x1337,
@@ -492,15 +493,15 @@ fn find_ofdm_threshold_db(mcs: Mcs, snr_lo: f64, snr_hi: f64) -> Result<f64, Str
     let mut wire = [0u8; MAX_WIRE_LEN];
     let wlen = encode_frame(&hdr, payload, None, &mut wire)
         .map_err(|e| format!("OFDM envelope encode failed: {e:?}"))?;
-    let prof = OfdmProfile::new(mcs, 0x1337);
+    let prof = OfdmProfile::with_mod(ofdm_mod, 0x1337);
     let modem: OfdmModem<1_056> = OfdmModem;
     let mut stream = modem.begin_tx(prof, &wire[..wlen], 120);
-    let tx_40m = drain_tx(&mut stream, 16_384);
+    let tx_40m = drain_tx(&mut stream, 24_576);
     let (clean_re, clean_im, p_sig) = resample_40m_to_16m_clean(&tx_40m);
 
     let mut scratch: Box<OfdmScratch<1_056>> = Box::new(OfdmScratch::new());
     let mut rx = vec![0u32; clean_re.len()];
-    let mut rng = Rng64::new(0x0FD0_0000 ^ u64::from(mcs.as_u8()));
+    let mut rng = Rng64::new(0x0FD0_0000 ^ u64::from(ofdm_mod as u8));
     let trials = 20usize;
     let steps = ((snr_hi - snr_lo) * 2.0).round() as usize;
     let occ_bw_mhz = 6.5_f64;
@@ -540,8 +541,16 @@ fn interp_css_threshold_db(snr_grid: &[f64], pdr: &[f64], target: f64) -> f64 {
     *snr_grid.last().unwrap_or(&-10.0)
 }
 
-/// Measures the exact 90%-PDR AWGN SNR threshold across all 9 `sdr-link` PHY tiers
-/// (`CSS SF10/SF9/SF8`, `MSK-1M FEC / 2M / 4M`, `OFDM QPSK / 16-QAM / 64-QAM`).
+fn find_css_threshold_db(sf: CssDeepSf, snr_lo: f64, snr_hi: f64) -> Result<f64, String> {
+    let grid: Vec<f64> = (0..=((snr_hi - snr_lo) * 2.0).round() as usize)
+        .map(|i| snr_lo + 0.5 * (i as f64))
+        .collect();
+    let pdr = sweep_one_css_sf(sf, &grid, 20)?;
+    Ok(interp_css_threshold_db(&grid, &pdr, 0.85))
+}
+
+/// Measures the exact 85–90%-PDR AWGN SNR threshold across all 13 `sdr-link` PHY tiers
+/// (`CSS SF10..=SF5`, `MSK-1M FEC / 2M / 4M`, `OFDM BPSK / QPSK / 16-QAM / 64-QAM`).
 pub fn run_mcs_envelope_sweep(css: &CssSweepOut) -> Result<Vec<McsPoint>, String> {
     Ok(vec![
         McsPoint {
@@ -563,6 +572,24 @@ pub fn run_mcs_envelope_sweep(css: &CssSweepOut) -> Result<Vec<McsPoint>, String
             bitrate_kbps: 15.63,
         },
         McsPoint {
+            name: "CSS SF7",
+            family: "css",
+            snr_db: find_css_threshold_db(CssDeepSf::Sf7, -12.0, -4.0)?,
+            bitrate_kbps: 27.34,
+        },
+        McsPoint {
+            name: "CSS SF6",
+            family: "css",
+            snr_db: find_css_threshold_db(CssDeepSf::Sf6, -9.0, -1.0)?,
+            bitrate_kbps: 46.88,
+        },
+        McsPoint {
+            name: "CSS SF5",
+            family: "css",
+            snr_db: find_css_threshold_db(CssDeepSf::Sf5, -6.0, 2.0)?,
+            bitrate_kbps: 78.13,
+        },
+        McsPoint {
             name: "MSK-1M FEC",
             family: "msk",
             snr_db: find_msk_threshold_db(Mcs::Msk1mFec, 4.0, 0.0, 22.0)?,
@@ -581,21 +608,27 @@ pub fn run_mcs_envelope_sweep(css: &CssSweepOut) -> Result<Vec<McsPoint>, String
             bitrate_kbps: 4_000.0,
         },
         McsPoint {
+            name: "OFDM-BPSK",
+            family: "ofdm",
+            snr_db: find_ofdm_threshold_db(OfdmMod::BpskR1_2, 0.0, 12.0)?,
+            bitrate_kbps: 2_400.0,
+        },
+        McsPoint {
             name: "OFDM-QPSK",
             family: "ofdm",
-            snr_db: find_ofdm_threshold_db(Mcs::OfdmQpsk, 2.0, 16.0)?,
+            snr_db: find_ofdm_threshold_db(OfdmMod::QpskR1_2, 2.0, 16.0)?,
             bitrate_kbps: 4_800.0,
         },
         McsPoint {
             name: "OFDM-16QAM",
             family: "ofdm",
-            snr_db: find_ofdm_threshold_db(Mcs::Ofdm16Qam, 8.0, 22.0)?,
+            snr_db: find_ofdm_threshold_db(OfdmMod::Qam16R1_2, 8.0, 22.0)?,
             bitrate_kbps: 9_600.0,
         },
         McsPoint {
             name: "OFDM-64QAM",
             family: "ofdm",
-            snr_db: find_ofdm_threshold_db(Mcs::Ofdm64Qam, 14.0, 28.0)?,
+            snr_db: find_ofdm_threshold_db(OfdmMod::Qam64R2_3, 14.0, 28.0)?,
             bitrate_kbps: 14_400.0,
         },
     ])

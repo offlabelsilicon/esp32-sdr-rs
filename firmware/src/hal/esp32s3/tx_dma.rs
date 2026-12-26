@@ -25,16 +25,12 @@ const fn tx_freq_in_pll_range(freq_khz: u32) -> bool {
 
 #[inline]
 fn copy_words(dst: &mut [u32], src: &[u32]) {
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        *d = s;
-    }
+    dst.copy_from_slice(src);
 }
 
 #[inline]
 fn zero_words(dst: &mut [u32]) {
-    for d in dst {
-        *d = 0;
-    }
+    dst.fill(0);
 }
 
 fn copy_circular_in(bank: &mut [u32], start: usize, src: &[u32]) {

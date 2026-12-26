@@ -12,7 +12,7 @@ use esp_hal::time::{Duration, Instant};
 use esp32_sdr_fw::boot::{BootConfig, INSECURE_EXAMPLE_AES128_KEY, init_app, warn_example_key};
 use esp32_sdr_fw::hal::SocRadio;
 use esp32_sdr_fw::hal::pie::Esp32S3Pie;
-use sdr_core::{BurstAdapter, BurstAdapterState, BurstRxModem, RxMeta, StreamingRxModem, TxModem};
+use sdr_core::{BurstAdapterState, BurstRxModem, RxMeta, StreamingRxModem, TxModem};
 use sdr_link::{
     ChannelPolicy, CssModem, CssProfile, CssRxPacing, CssSf, CssState, FrameFlags, LinkConfig,
     LinkController, LinkFrame, LinkHeader, MAX_CSS_SYMS, MAX_MSK_AIR_BYTES, MAX_WIRE_LEN, Mcs,
@@ -22,8 +22,8 @@ use sdr_link::{
 use static_cell::ConstStaticCell;
 
 const CSS_RING_CHIPS: usize = 16_384;
-const MSK_BURST_WORDS: usize = 10_240;
-const MSK_VITERBI_BITS: usize = 1_040;
+const MSK_BURST_WORDS: usize = 11_520;
+const MSK_VITERBI_BITS: usize = 512;
 const OFDM_VITERBI_BITS: usize = 1_056;
 const CSS_RX_CHUNK_WORDS: usize = 2_048;
 const MSK_RX_CHUNK_WORDS: usize = 256;
@@ -168,17 +168,25 @@ fn rx_wait_frame(
         let mut profile = MskProfile::new(mcs, NET_ID);
         profile.key = Some(INSECURE_EXAMPLE_AES128_KEY);
         let modem: BoardMskModem = MskModem;
-        let adapter: BurstAdapter<BoardMskModem, MSK_BURST_WORDS> = BurstAdapter::new(modem);
-        adapter.reset(rx.msk);
+        let gate = modem.gate_config(profile);
+        rx.msk.extractor.reset_burst();
         radio.stream_gapless(MSK_RX_CHUNK_WORDS, |raw, ovr| {
             if ovr {
                 overruns = overruns.wrapping_add(1);
             }
             chunks = chunks.wrapping_add(1);
-            adapter.push_iq10(profile, raw, rx.msk, |frame, meta| {
-                if got.is_none() && accept(frame) {
-                    got = Some((*frame, meta));
-                }
+            rx.msk.extractor.push_chunk(raw, gate, |burst| {
+                modem.demod_burst_iq10_with(
+                    Esp32S3Pie,
+                    profile,
+                    burst,
+                    &mut rx.msk.scratch,
+                    |frame, meta| {
+                        if got.is_none() && accept(frame) {
+                            got = Some((*frame, meta));
+                        }
+                    },
+                );
             });
             got.is_none() && (!chunks.is_multiple_of(8) || start.elapsed() < limit)
         });
@@ -237,7 +245,7 @@ fn main() -> ! {
 
     loop {
         let cur_mcs = ctrl.current_mcs();
-        let rx_amp = if cur_mcs.is_ofdm() { 184 } else { 192 };
+        let rx_amp = if cur_mcs.is_ofdm() { 320 } else { 192 };
         let wait_ms = if in_sack_burst { 18 } else { 200 };
 
         let (rx_opt, ovr) = rx_wait_frame(&mut ctx.radio, cur_mcs, &mut rx, wait_ms, |f| {

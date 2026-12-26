@@ -176,6 +176,30 @@ fn main() -> ! {
                                     last_cir[14],
                                     last_cir[15]
                                 );
+                                #[cfg(feature = "ota-dump")]
+                                {
+                                    let mut pk = 0usize;
+                                    let mut pk_m = 0u64;
+                                    for (i, c) in scratch.cir.iter().enumerate() {
+                                        let m = c.mag_sq();
+                                        if m > pk_m {
+                                            pk_m = m;
+                                            pk = i;
+                                        }
+                                    }
+                                    let _ = write!(
+                                        ctx.uart,
+                                        "[ota-cir24] psr_q4={pulse0_psr_q4} taps="
+                                    );
+                                    for rel in -2isize..22 {
+                                        let idx = (pk as isize + rel).rem_euclid(256) as usize;
+                                        if rel > -2 {
+                                            let _ = write!(ctx.uart, ",");
+                                        }
+                                        let _ = write!(ctx.uart, "{}", scratch.cir[idx].mag_sq());
+                                    }
+                                    let _ = writeln!(ctx.uart);
+                                }
                                 win_ok = 0;
                                 win_tries = 0;
                                 win_tof_sum = 0;

@@ -31,3 +31,21 @@ pub fn bss_dma_bounds() -> (usize, usize) {
     let dma_base = esp32s3::BANK0;
     (bss_end, dma_base)
 }
+
+/// Emergency lock-free UART0 FIFO writer for the panic handler (writes directly to
+/// `UART0_FIFO` after waiting for TX FIFO space so panics on either core are visible).
+pub fn uart_emergency_write_str(s: &str) {
+    #[cfg(feature = "esp32")]
+    const UART0_BASE: usize = 0x3FF4_0000;
+    #[cfg(feature = "esp32s3")]
+    const UART0_BASE: usize = 0x6000_0000;
+    const UART0_FIFO: *mut u32 = UART0_BASE as *mut u32;
+    const UART0_STATUS: *const u32 = (UART0_BASE + 0x1C) as *const u32;
+    for &b in s.as_bytes() {
+        // SAFETY: `UART0` was initialized in `init_app`; bits 23:16 hold TX FIFO byte count.
+        unsafe {
+            while ((core::ptr::read_volatile(UART0_STATUS) >> 16) & 0xFF) >= 120 {}
+            core::ptr::write_volatile(UART0_FIFO, u32::from(b));
+        }
+    }
+}

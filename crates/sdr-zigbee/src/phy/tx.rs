@@ -17,8 +17,9 @@ pub struct ZigbeeTxStream {
     frame: [u8; 6 + MAX_PSDU],
     total_syms: usize,
     amp: i32,
-    even_lut: [[u32; TX_SAMPLES_PER_CHIP]; 4],
-    odd_lut: [[u32; TX_SAMPLES_PER_CHIP]; 4],
+    // Padded to 32 words (power-of-two stride) so chip LUT indexing is a shift, not `mull`.
+    even_lut: [[u32; 32]; 4],
+    odd_lut: [[u32; 32]; 4],
     chip_idx: usize,
     sub_idx: usize,
     cur_i_sign: i32,
@@ -43,8 +44,8 @@ impl ZigbeeTxStream {
             0
         };
         let amp_i32 = i32::from(amp.clamp(1, 240));
-        let mut even_lut = [[0u32; TX_SAMPLES_PER_CHIP]; 4];
-        let mut odd_lut = [[0u32; TX_SAMPLES_PER_CHIP]; 4];
+        let mut even_lut = [[0u32; 32]; 4];
+        let mut odd_lut = [[0u32; 32]; 4];
         for (idx, (si, sq)) in [(-1i32, -1i32), (1, -1), (-1, 1), (1, 1)]
             .iter()
             .enumerate()
@@ -93,18 +94,25 @@ impl ZigbeeTxStream {
     }
 
     /// Streams whole interior chips directly from the precomputed 20-word DAC LUTs,
-    /// keeping the current symbol's 32-bit `CHIP_BITS` mask in a register to minimize
-    /// struct loads/stores during DMA refills.
-    #[inline]
+    /// keeping the current symbol's 32-bit `CHIP_BITS` mask in a register and copying
+    /// each 20-word chip inline without per-chip `memcpy` calls so multi-bank `40 MS/s`
+    /// DMA refills (`15,360` words / `384 us`) stay comfortably inside budget up to `127 B` PSDUs.
+    #[inline(never)]
     fn emit_full_chips(&mut self, out: &mut [u32], limit_chips: usize) -> usize {
-        let mut written = 0usize;
         let mut cidx = self.chip_idx;
+        let n_chips = limit_chips
+            .saturating_sub(cidx)
+            .min(out.len() / TX_SAMPLES_PER_CHIP);
+        if n_chips == 0 {
+            return 0;
+        }
+
         let mut i_pos = usize::from(self.cur_i_sign > 0);
         let mut q_pos = usize::from(self.cur_q_sign > 0);
         let mut sym_cached = usize::MAX;
         let mut sym_bits = 0u32;
 
-        while cidx < limit_chips && out.len() - written >= TX_SAMPLES_PER_CHIP {
+        for dst in out[..n_chips * TX_SAMPLES_PER_CHIP].chunks_exact_mut(TX_SAMPLES_PER_CHIP) {
             let sym_idx = cidx >> 5;
             if sym_idx != sym_cached {
                 let byte = self.frame[sym_idx >> 1];
@@ -117,22 +125,32 @@ impl ZigbeeTxStream {
                 sym_cached = sym_idx;
             }
             let bit = ((sym_bits >> (cidx & 31)) & 1) as usize;
-            let lut = if (cidx & 1) == 0 {
+            let lut: &[u32; 32] = if (cidx & 1) == 0 {
                 i_pos = bit;
                 &self.even_lut[i_pos | (q_pos << 1)]
             } else {
                 q_pos = bit;
                 &self.odd_lut[i_pos | (q_pos << 1)]
             };
-            out[written..written + TX_SAMPLES_PER_CHIP].copy_from_slice(lut);
-            written += TX_SAMPLES_PER_CHIP;
+            // Copy even then odd indices inline so LLVM keeps loop state in registers
+            // instead of lowering an 80-byte copy to a per-chip ROM `memcpy` call.
+            let mut k = 0usize;
+            while k < TX_SAMPLES_PER_CHIP {
+                dst[k] = lut[k];
+                k += 2;
+            }
+            let mut k = 1usize;
+            while k < TX_SAMPLES_PER_CHIP {
+                dst[k] = lut[k];
+                k += 2;
+            }
             cidx += 1;
         }
 
         self.chip_idx = cidx;
         self.cur_i_sign = if i_pos != 0 { 1 } else { -1 };
         self.cur_q_sign = if q_pos != 0 { 1 } else { -1 };
-        written
+        n_chips * TX_SAMPLES_PER_CHIP
     }
 }
 

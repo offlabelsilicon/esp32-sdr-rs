@@ -35,6 +35,7 @@ enum DeepRxPhase {
     },
     MeasureCfo {
         shift: usize,
+        step: u8,
     },
     BufferPayload {
         shift: usize,
@@ -117,6 +118,13 @@ impl<const RING_CHIPS: usize, const MAX_VITERBI_BITS: usize>
         self.up_streak = 0;
     }
 
+    /// Returns the most recent dechirped complex FFT buffer (`[0..sf.chips()]`) for
+    /// spectrum inspection or SNR diagnostics.
+    #[must_use]
+    pub fn last_fft_buf(&self) -> &[Complex32] {
+        &self.fft_buf
+    }
+
     #[inline(never)]
     fn decimate_into_ring(&mut self, words: &[u32]) -> usize {
         let mut chip_wr = self.chip_wr;
@@ -141,9 +149,14 @@ impl<const RING_CHIPS: usize, const MAX_VITERBI_BITS: usize>
         sf: CssDeepSf,
         dechirp_down: bool,
     ) -> (usize, u64, u64) {
-        for (k, slot) in self.chip_tmp.iter_mut().enumerate().take(m) {
-            let (s_re, s_im) = self.chips[Self::ring_idx(start.wrapping_add(k))];
+        let mut ridx = Self::ring_idx(start);
+        for slot in self.chip_tmp.iter_mut().take(m) {
+            let (s_re, s_im) = self.chips[ridx];
             *slot = Sample::new(i16::from(s_re) << 3, i16::from(s_im) << 3);
+            ridx += 1;
+            if ridx == RING_CHIPS {
+                ridx = 0;
+            }
         }
         let ref_slice: &[Sample] = if use_cfo_ref {
             &self.cfo_ref[..m]
@@ -302,6 +315,7 @@ impl<const RING_CHIPS: usize, const MAX_VITERBI_BITS: usize>
         }
 
         let avg_snr_q4 = (snr_acc_q4 / (n_syms as i32)) as i16;
+
         let cfo_khz = ((self.cfo_q8 * 1_000) / ((m as i32) << 8)) as i16;
         Some((
             frame,
@@ -424,7 +438,7 @@ impl<const RING_CHIPS: usize, const MAX_VITERBI_BITS: usize>
         }
         let sum = signed_mod((up_pk as i32) + (best_dn_pk as i32), mi);
         let cfo_coarse = (sum + if sum >= 0 { 1 } else { -1 }) / 2;
-        if cfo_coarse.abs() > 28 {
+        if cfo_coarse.abs() > (mi / 4).min(28) {
             self.reset_sync();
             return;
         }
@@ -434,67 +448,94 @@ impl<const RING_CHIPS: usize, const MAX_VITERBI_BITS: usize>
             .wrapping_add(SFD_SYMS * m)
             .wrapping_add(offset as usize);
         self.diag.1 = self.diag.1.wrapping_add(1);
-        self.rx_phase = DeepRxPhase::MeasureCfo { shift };
+        self.rx_phase = DeepRxPhase::MeasureCfo { shift, step: 0 };
     }
 
-    /// Refines symbol boundary and averages 3 normalized preamble FFT magnitude spectra
-    /// to estimate integer + sub-bin CFO via a noise-floor-canceling parabolic estimator.
-    fn step_measure_cfo<A: DspAccel>(&mut self, accel: A, sf: CssDeepSf, mut shift: usize) {
+    /// Accumulates one mean-normalized preamble FFT magnitude spectrum into `self.acc_mag`
+    /// using a single reciprocal multiply-shift instead of `M` 64-bit divisions.
+    fn acc_normalized_fft_mag(&mut self, m: usize) {
+        let mut sum_m = 0u64;
+        for c in self.fft_buf.iter().take(m) {
+            let ax = c.re.unsigned_abs();
+            let ay = c.im.unsigned_abs();
+            let (hi, lo) = if ax >= ay { (ax, ay) } else { (ay, ax) };
+            sum_m += u64::from(hi + ((lo * 3) >> 3));
+        }
+        let avg_m = (sum_m >> m.trailing_zeros()).max(1);
+        let inv_q20 = ((256u64 << 20) / avg_m).clamp(1, u64::from(u32::MAX)) as u32;
+        for (c, acc) in self.fft_buf.iter().zip(self.acc_mag.iter_mut()).take(m) {
+            let ax = c.re.unsigned_abs();
+            let ay = c.im.unsigned_abs();
+            let (hi, lo) = if ax >= ay { (ax, ay) } else { (ay, ax) };
+            let mag = hi + ((lo * 3) >> 3);
+            let norm = ((u64::from(mag) * u64::from(inv_q20)) >> 20).min(65_535) as u32;
+            *acc = acc.saturating_add(norm);
+        }
+    }
+
+    /// Incrementally refines symbol boundary and averages 3 normalized preamble FFT magnitude
+    /// spectra (1 FFT per step to bound per-batch Core 1 latency) to estimate integer + sub-bin
+    /// CFO via a noise-floor-canceling parabolic estimator.
+    fn step_measure_cfo<A: DspAccel>(
+        &mut self,
+        accel: A,
+        sf: CssDeepSf,
+        mut shift: usize,
+        step: u8,
+    ) {
         let m = sf.chips();
         let mi = m as i32;
-        let (_, u_pwr, u_avg) =
-            self.dechirp_fft(accel, sf, shift.wrapping_sub((SFD_SYMS + 1) * m), true, 0);
-        if u_pwr < u_avg.saturating_mul(8) {
-            shift = shift.wrapping_sub(m);
-            let _ = self.dechirp_fft(accel, sf, shift.wrapping_sub((SFD_SYMS + 1) * m), true, 0);
+        match step {
+            0 => {
+                self.acc_mag[..m].fill(0);
+                let check_mul: u64 = if m <= 64 { 7 } else { 8 };
+                let (_, u_pwr, u_avg) =
+                    self.dechirp_fft(accel, sf, shift.wrapping_sub((SFD_SYMS + 1) * m), true, 0);
+                if u_pwr < u_avg.saturating_mul(check_mul) {
+                    shift = shift.wrapping_sub(m);
+                    self.rx_phase = DeepRxPhase::MeasureCfo { shift, step: 1 };
+                } else {
+                    self.acc_normalized_fft_mag(m);
+                    self.rx_phase = DeepRxPhase::MeasureCfo { shift, step: 2 };
+                }
+            }
+            1 => {
+                let _ =
+                    self.dechirp_fft(accel, sf, shift.wrapping_sub((SFD_SYMS + 1) * m), true, 0);
+                self.acc_normalized_fft_mag(m);
+                self.rx_phase = DeepRxPhase::MeasureCfo { shift, step: 2 };
+            }
+            2 => {
+                let _ =
+                    self.dechirp_fft(accel, sf, shift.wrapping_sub((SFD_SYMS + 2) * m), true, 0);
+                self.acc_normalized_fft_mag(m);
+                self.rx_phase = DeepRxPhase::MeasureCfo { shift, step: 3 };
+            }
+            _ => {
+                let _ =
+                    self.dechirp_fft(accel, sf, shift.wrapping_sub((SFD_SYMS + 3) * m), true, 0);
+                self.acc_normalized_fft_mag(m);
+                let mut pk = 0usize;
+                let mut best_m = 0u32;
+                for (k, &v) in self.acc_mag[..m].iter().enumerate() {
+                    if v > best_m {
+                        best_m = v;
+                        pk = k;
+                    }
+                }
+                let a = i64::from(self.acc_mag[(pk + m - 1) & (m - 1)]);
+                let b = i64::from(self.acc_mag[pk]);
+                let c = i64::from(self.acc_mag[(pk + 1) & (m - 1)]);
+                let den = 2 * (2 * b - a - c);
+                let frac = if den <= 0 {
+                    0
+                } else {
+                    (((c - a) * 256) / den).clamp(-128, 128) as i32
+                };
+                self.cfo_q8 = (signed_mod(pk as i32, mi) << 8) + frac;
+                self.rx_phase = DeepRxPhase::BufferPayload { shift };
+            }
         }
-        self.acc_mag[..m].fill(0);
-        for p in 0..3usize {
-            if p > 0 {
-                let _ = self.dechirp_fft(
-                    accel,
-                    sf,
-                    shift.wrapping_sub((SFD_SYMS + 1 + p) * m),
-                    true,
-                    0,
-                );
-            }
-            let mut sum_m = 0u64;
-            for c in self.fft_buf.iter().take(m) {
-                let ax = c.re.unsigned_abs();
-                let ay = c.im.unsigned_abs();
-                let (hi, lo) = if ax >= ay { (ax, ay) } else { (ay, ax) };
-                sum_m += u64::from(hi + ((lo * 3) >> 3));
-            }
-            let avg_m = (sum_m / (m as u64)).max(1);
-            for (c, acc) in self.fft_buf.iter().zip(self.acc_mag.iter_mut()).take(m) {
-                let ax = c.re.unsigned_abs();
-                let ay = c.im.unsigned_abs();
-                let (hi, lo) = if ax >= ay { (ax, ay) } else { (ay, ax) };
-                let mag = u64::from(hi + ((lo * 3) >> 3));
-                let norm = ((mag * 256) / avg_m).min(65_535) as u32;
-                *acc = acc.saturating_add(norm);
-            }
-        }
-        let mut pk = 0usize;
-        let mut best_m = 0u32;
-        for (k, &v) in self.acc_mag[..m].iter().enumerate() {
-            if v > best_m {
-                best_m = v;
-                pk = k;
-            }
-        }
-        let a = i64::from(self.acc_mag[(pk + m - 1) & (m - 1)]);
-        let b = i64::from(self.acc_mag[pk]);
-        let c = i64::from(self.acc_mag[(pk + 1) & (m - 1)]);
-        let den = 2 * (2 * b - a - c);
-        let frac = if den <= 0 {
-            0
-        } else {
-            (((c - a) * 256) / den).clamp(-128, 128) as i32
-        };
-        self.cfo_q8 = (signed_mod(pk as i32, mi) << 8) + frac;
-        self.rx_phase = DeepRxPhase::BufferPayload { shift };
     }
 }
 
@@ -541,14 +582,20 @@ impl<const RING_CHIPS: usize, const MAX_VITERBI_BITS: usize>
             return 0;
         }
         let mut chip_wr = state.chip_wr;
+        let mut ridx = CssDeepState::<RING_CHIPS, MAX_VITERBI_BITS>::ring_idx(chip_wr);
         for &w in packed {
             let [i0, q0, i1, q1] = w.to_le_bytes();
-            state.chips[CssDeepState::<RING_CHIPS, MAX_VITERBI_BITS>::ring_idx(chip_wr)] =
-                (i0 as i8, q0 as i8);
-            chip_wr = chip_wr.wrapping_add(1);
-            state.chips[CssDeepState::<RING_CHIPS, MAX_VITERBI_BITS>::ring_idx(chip_wr)] =
-                (i1 as i8, q1 as i8);
-            chip_wr = chip_wr.wrapping_add(1);
+            state.chips[ridx] = (i0 as i8, q0 as i8);
+            ridx += 1;
+            if ridx == RING_CHIPS {
+                ridx = 0;
+            }
+            state.chips[ridx] = (i1 as i8, q1 as i8);
+            ridx += 1;
+            if ridx == RING_CHIPS {
+                ridx = 0;
+            }
+            chip_wr = chip_wr.wrapping_add(2);
         }
         state.chip_wr = chip_wr;
         Self::advance_chips(accel, profile, packed.len() * 2, state, on_frame)
@@ -566,7 +613,8 @@ impl<const RING_CHIPS: usize, const MAX_VITERBI_BITS: usize>
         }
         let m = profile.sf.chips();
         let peak_thresh: u64 = match profile.sf {
-            CssDeepSf::Sf8 => 13,
+            CssDeepSf::Sf5 | CssDeepSf::Sf6 => 12,
+            CssDeepSf::Sf7 | CssDeepSf::Sf8 => 13,
             CssDeepSf::Sf9 | CssDeepSf::Sf10 => 14,
         };
         let sfd_thresh = peak_thresh.saturating_sub(1);
@@ -579,7 +627,13 @@ impl<const RING_CHIPS: usize, const MAX_VITERBI_BITS: usize>
         let pre_stride = m * profile.pacing.preamble_stride_sf8.max(1);
         let sfd_stride = m * profile.pacing.sfd_stride_syms.max(1);
         let hdr_pace = m * profile.pacing.header_pace_syms.max(1);
-        let need_payload_chips = (profile.payload_syms() + 1) * m;
+        let pay_chips = profile.payload_syms() * m;
+        let can_try_shifted = RING_CHIPS >= (profile.payload_syms() + 2) * m;
+        let need_payload_chips = if can_try_shifted {
+            pay_chips + m
+        } else {
+            pay_chips
+        };
 
         while rem_chips > 0 {
             if let DeepRxPhase::BufferPayload { shift } = state.rx_phase {
@@ -587,11 +641,18 @@ impl<const RING_CHIPS: usize, const MAX_VITERBI_BITS: usize>
                 if avail >= (need_payload_chips as isize) {
                     state.diag.2 = state.diag.2.wrapping_add(1);
                     state.diag.3 = state.cfo_q8;
-                    if let Some((frame, meta)) = state
-                        .try_decode_block(accel, profile, shift)
-                        .or_else(|| state.try_decode_block(accel, profile, shift.wrapping_add(m)))
-                        .or_else(|| state.try_decode_block(accel, profile, shift.wrapping_sub(m)))
-                    {
+                    let res = state.try_decode_block(accel, profile, shift).or_else(|| {
+                        if can_try_shifted {
+                            state
+                                .try_decode_block(accel, profile, shift.wrapping_add(m))
+                                .or_else(|| {
+                                    state.try_decode_block(accel, profile, shift.wrapping_sub(m))
+                                })
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((frame, meta)) = res {
                         on_frame(&frame, meta);
                         decoded += 1;
                     }
@@ -625,8 +686,8 @@ impl<const RING_CHIPS: usize, const MAX_VITERBI_BITS: usize>
                 DeepRxPhase::TrackSfd { .. } => {
                     state.step_track_sfd(accel, profile.sf, sfd_thresh);
                 }
-                DeepRxPhase::MeasureCfo { shift } => {
-                    state.step_measure_cfo(accel, profile.sf, shift);
+                DeepRxPhase::MeasureCfo { shift, step } => {
+                    state.step_measure_cfo(accel, profile.sf, shift, step);
                 }
                 DeepRxPhase::BufferPayload { .. } => {}
             }

@@ -98,6 +98,7 @@ def add_badge(
     y: float = 0.95,
     ha: str = "left",
     va: str = "top",
+    fontsize: float = 7.8,
 ) -> None:
     """Add a clean monospace telemetry callout box."""
     ax.text(
@@ -107,7 +108,7 @@ def add_badge(
         transform=ax.transAxes,
         ha=ha,
         va=va,
-        fontsize=7.8,
+        fontsize=fontsize,
         fontfamily="monospace",
         color=INK,
         bbox={
@@ -121,32 +122,56 @@ def add_badge(
     )
 
 
-def plot_waveforms_4panel(data: dict[str, Any], out_path: Path) -> None:
-    """Render Figure 1: 2x2 real-crate signal processing gallery."""
+def plot_waveforms_4panel(
+    data: dict[str, Any], out_path: Path, ota_data: dict[str, Any] | None = None
+) -> None:
+    """Render Figure 1: 2x2 signal gallery (live 2x ESP32-S3 OTA if provided, else host demo)."""
+    is_ota = ota_data is not None
+    src = ota_data if ota_data is not None else data
     fig, axes = plt.subplots(2, 2, figsize=(11.4, 7.8))
-    fig.suptitle(
-        "esp32-sdr-rs: End-to-End Pure-Rust DSP Signal Gallery (Zero-Hardware Demo)",
-        x=0.04,
-        y=0.985,
-        ha="left",
-        fontsize=13.0,
-        fontweight="bold",
-        color=INK,
-    )
-    fig.text(
-        0.04,
-        0.952,
-        "Generated directly from #![no_std] fixed-point crate output "
-        "(cargo xtask demo) over noisy synthetic complex I/Q channels",
-        ha="left",
-        fontsize=8.8,
-        color=MUTED,
-    )
+    if is_ota:
+        fig.suptitle(
+            "esp32-sdr-rs: Live Over-the-Air Signal Gallery (2x ESP32-S3-N8R2 Silicon)",
+            x=0.04,
+            y=0.985,
+            ha="left",
+            fontsize=13.0,
+            fontweight="bold",
+            color=INK,
+        )
+        fig.text(
+            0.04,
+            0.952,
+            "Captured live over the air at 2,475 MHz on paired ESP32-S3 boards running "
+            "post-refactor #![no_std] firmware with PIE SIMD & HW AES-128-CCM",
+            ha="left",
+            fontsize=8.8,
+            color=MUTED,
+        )
+    else:
+        fig.suptitle(
+            "esp32-sdr-rs: End-to-End Pure-Rust DSP Signal Gallery (Zero-Hardware Demo)",
+            x=0.04,
+            y=0.985,
+            ha="left",
+            fontsize=13.0,
+            fontweight="bold",
+            color=INK,
+        )
+        fig.text(
+            0.04,
+            0.952,
+            "Generated directly from #![no_std] fixed-point crate output "
+            "(cargo xtask demo) over noisy synthetic complex I/Q channels",
+            ha="left",
+            fontsize=8.8,
+            color=MUTED,
+        )
 
     # --- Panel a: OFDM 64-QAM Equalized Constellation ---
     ax = axes[0, 0]
     style_axes(ax)
-    ofdm = data["ofdm"]
+    ofdm = src["ofdm"]
     oi = np.asarray(ofdm["i"], dtype=float)
     oq = np.asarray(ofdm["q"], dtype=float)
     levels = np.array([-7, -5, -3, -1, 1, 3, 5, 7], dtype=float)
@@ -179,19 +204,22 @@ def plot_waveforms_4panel(data: dict[str, Any], out_path: Path) -> None:
     ax.set_xlabel("In-Phase (I, normalized PAM-8 units)")
     ax.set_ylabel("Quadrature (Q, normalized PAM-8 units)")
     add_panel_title(ax, "a", "OFDM 64-QAM Equalized Constellation (sdr-link MCS 7)")
-    add_badge(
-        ax,
-        f"MER = {ofdm['mer_db']:.1f} dB  |  CFO = {ofdm['cfo_khz']:+d} kHz\n"
-        f"{len(oi)} syms  |  AES-128-CCM 3/3 OK",
-        x=0.50,
-        y=0.975,
-        ha="center",
-    )
+    if is_ota:
+        ofdm_badge = (
+            f"Live OTA MER = {ofdm['mer_db']:.1f} dB  |  CFO = {ofdm['cfo_khz']:+d} kHz\n"
+            f"{len(oi)} syms  |  HW AES-CCM {ofdm['frames_ok']}/{ofdm['frames_total']} ACK"
+        )
+    else:
+        ofdm_badge = (
+            f"MER = {ofdm['mer_db']:.1f} dB  |  CFO = {ofdm['cfo_khz']:+d} kHz\n"
+            f"{len(oi)} syms  |  AES-128-CCM 3/3 OK"
+        )
+    add_badge(ax, ofdm_badge, x=0.50, y=0.975, ha="center")
 
     # --- Panel b: CSS SF10 Sub-Noise Dechirp Spectrum ---
     ax = axes[0, 1]
     style_axes(ax)
-    css = data["css"]
+    css = src["css"]
     bins_db = np.asarray(css["bins_db"], dtype=float)
     x_bins = np.arange(len(bins_db))
     peak_bin = int(css["peak_bin"])
@@ -208,33 +236,54 @@ def plot_waveforms_4panel(data: dict[str, Any], out_path: Path) -> None:
         edgecolors="#FFFFFF",
         linewidths=0.7,
     )
+    if peak_bin < 512:
+        txt_x = min(peak_bin + 95, 620)
+        txt_y = peak_val - 7.5 if peak_bin < 10 else peak_val - 2.6
+        badge_x, badge_ha = 0.97, "right"
+    else:
+        txt_x = max(peak_bin - 300, 40)
+        txt_y = peak_val - 8.5
+        badge_x, badge_ha = 0.03, "left"
     ax.annotate(
         f"Symbol bin {peak_bin}\n+{peak_val:.1f} dB above median",
         xy=(peak_bin, peak_val),
-        xytext=(peak_bin + 145, peak_val - 2.2),
+        xytext=(txt_x, txt_y),
         fontsize=8.1,
         fontweight="bold",
         color=CORAL,
         arrowprops={"arrowstyle": "->", "color": CORAL, "lw": 1.0, "shrinkA": 2, "shrinkB": 5},
         zorder=6,
     )
-    ax.set_xlim(0, 1024)
-    ax.set_ylim(-14.0, max(24.0, peak_val + 4.0))
+    ax.set_xlim(-18 if peak_bin < 10 else 0, 1024)
+    ax.set_ylim(-14.0, max(24.0, peak_val + 4.5))
     ax.set_xlabel("1,024-Point Dechirped FFT Bin (SF10, M = 1,024)")
     ax.set_ylabel("Power Relative to Median Floor (dB)")
-    add_panel_title(ax, "b", "CSS SF10 Sub-Noise Dechirp Spectrum (-15.0 dB SNR)")
-    add_badge(
-        ax,
-        f"Input SNR = {css['snr_db']:.1f} dB (AWGN)\n30.1 dB spreading + K=7 Viterbi OK",
-        x=0.97,
-        y=0.97,
-        ha="right",
-    )
+    if is_ota:
+        add_panel_title(
+            ax, "b", f"CSS SF10 Live Sub-Noise Dechirp ({css['snr_db']:.1f} dB OTA SNR)"
+        )
+        add_badge(
+            ax,
+            f"Live OTA SNR = {css['snr_db']:.1f} dB (amp={css['amp']}, g={css['gain_pct']}%)\n"
+            f"Sweep floor {css['min_sweep_snr_db']:.1f} dB | K=7 Viterbi + CCM OK",
+            x=badge_x,
+            y=0.97,
+            ha=badge_ha,
+        )
+    else:
+        add_panel_title(ax, "b", "CSS SF10 Sub-Noise Dechirp Spectrum (-15.0 dB SNR)")
+        add_badge(
+            ax,
+            f"Input SNR = {css['snr_db']:.1f} dB (AWGN)\n30.1 dB spreading + K=7 Viterbi OK",
+            x=0.97,
+            y=0.97,
+            ha="right",
+        )
 
     # --- Panel c: Zero-Hop 4-Protocol Simultaneous FDM ---
     ax = axes[1, 0]
     style_axes(ax)
-    fdm = data["fdm"]
+    fdm = src["fdm"]
     freq = np.asarray(fdm["freq_mhz"], dtype=float)
     fdm_psd = np.asarray(fdm["fdm_psd_db"], dtype=float)
     zb_psd = np.asarray(fdm["zigbee_psd_db"], dtype=float)
@@ -279,9 +328,13 @@ def plot_waveforms_4panel(data: dict[str, Any], out_path: Path) -> None:
             color=col,
         )
 
-    ax.set_xlim(2465.5, 2484.5)
+    if is_ota:
+        ax.set_xlim(2466.8, 2483.2)
+        ax.set_xlabel("RF Frequency (MHz, Fixed LO = 2,475.0 MHz @ 16 MS/s Live RX)")
+    else:
+        ax.set_xlim(2465.5, 2484.5)
+        ax.set_xlabel("RF Frequency (MHz, Fixed LO = 2,475.0 MHz @ 40 MS/s)")
     ax.set_ylim(floor_y, 12.5)
-    ax.set_xlabel("RF Frequency (MHz, Fixed LO = 2,475.0 MHz @ 40 MS/s)")
     ax.set_ylabel("Normalized PSD (dB)")
     ax.legend(
         loc="lower right", frameon=True, facecolor="#FFFFFF", edgecolor=BADGE_EDGE, fontsize=7.6
@@ -291,28 +344,18 @@ def plot_waveforms_4panel(data: dict[str, Any], out_path: Path) -> None:
     # --- Panel d: Zadoff-Chu ZC-256 Radar CIR ---
     ax = axes[1, 1]
     style_axes(ax)
-    radar = data["radar"]
+    radar = src["radar"]
     delay_ns = np.asarray(radar["delay_ns"], dtype=float)
     cir_db = np.asarray(radar["cir_db"], dtype=float)
-    floor_cir = -42.0
+    floor_cir = -46.0 if is_ota else -42.0
     cir_clip = np.maximum(cir_db, floor_cir)
 
     ax.vlines(delay_ns, floor_cir, cir_clip, color=NAVY, linewidth=1.4, zorder=3)
     ax.plot(delay_ns, cir_clip, color=NAVY, linewidth=0.85, alpha=0.5, zorder=2)
     ax.scatter(delay_ns, cir_clip, s=16, color=NAVY, zorder=4)
 
-    # Highlight LOS and two multipath taps.
     los_idx = int(np.argmin(np.abs(delay_ns - 0.0)))
-    mp1_idx = int(np.argmin(np.abs(delay_ns - 50.0)))
-    mp2_idx = int(np.argmin(np.abs(delay_ns - 137.5)))
     ax.scatter([delay_ns[los_idx]], [cir_clip[los_idx]], s=46, color=CORAL, zorder=6)
-    ax.scatter(
-        [delay_ns[mp1_idx], delay_ns[mp2_idx]],
-        [cir_clip[mp1_idx], cir_clip[mp2_idx]],
-        s=38,
-        color=TEAL,
-        zorder=6,
-    )
     ax.annotate(
         "Direct LOS\n(0 ns)",
         xy=(delay_ns[los_idx], cir_clip[los_idx]),
@@ -322,37 +365,76 @@ def plot_waveforms_4panel(data: dict[str, Any], out_path: Path) -> None:
         color=CORAL,
         arrowprops={"arrowstyle": "->", "color": CORAL, "lw": 0.9},
     )
-    ax.annotate(
-        f"Echo 1 (+50 ns / 15 m)\n{cir_db[mp1_idx]:.1f} dB",
-        xy=(delay_ns[mp1_idx], cir_clip[mp1_idx]),
-        xytext=(66.0, cir_clip[mp1_idx] + 3.5),
-        fontsize=7.6,
-        fontweight="bold",
-        color=TEAL,
-        arrowprops={"arrowstyle": "->", "color": TEAL, "lw": 0.9},
-    )
-    ax.annotate(
-        f"Echo 2 (+137.5 ns / 41 m)\n{cir_db[mp2_idx]:.1f} dB",
-        xy=(delay_ns[mp2_idx], cir_clip[mp2_idx]),
-        xytext=(146.0, cir_clip[mp2_idx] + 4.5),
-        fontsize=7.6,
-        fontweight="bold",
-        color=TEAL,
-        arrowprops={"arrowstyle": "->", "color": TEAL, "lw": 0.9},
-    )
+    if is_ota:
+        # Highlight real measured indoor multipath reflections at +50 ns and +100 ns.
+        mp1_idx = int(np.argmin(np.abs(delay_ns - 50.0)))
+        mp2_idx = int(np.argmin(np.abs(delay_ns - 100.0)))
+        ax.scatter(
+            [delay_ns[mp1_idx], delay_ns[mp2_idx]],
+            [cir_clip[mp1_idx], cir_clip[mp2_idx]],
+            s=38,
+            color=TEAL,
+            zorder=6,
+        )
+        ax.annotate(
+            f"Room multipath (+50 ns)\n{cir_db[mp1_idx]:.1f} dB",
+            xy=(delay_ns[mp1_idx], cir_clip[mp1_idx]),
+            xytext=(68.0, cir_clip[mp1_idx] + 5.5),
+            fontsize=7.6,
+            fontweight="bold",
+            color=TEAL,
+            arrowprops={"arrowstyle": "->", "color": TEAL, "lw": 0.9},
+        )
+        ax.annotate(
+            f"Late echo (+100 ns)\n{cir_db[mp2_idx]:.1f} dB",
+            xy=(delay_ns[mp2_idx], cir_clip[mp2_idx]),
+            xytext=(124.0, cir_clip[mp2_idx] + 5.0),
+            fontsize=7.6,
+            fontweight="bold",
+            color=TEAL,
+            arrowprops={"arrowstyle": "->", "color": TEAL, "lw": 0.9},
+        )
+        ax.set_xlim(-32.0, 270.0)
+        rad_badge = (
+            f"Live PSR = {radar['psr_db']:.1f} dB  |  Med PRF = {radar['prf_hz']:,} Hz\n"
+            f"Steady std = {radar['tof_std_ns']:.1f} ns (10/12w) | 80 MS/s ZC-256"
+        )
+    else:
+        mp1_idx = int(np.argmin(np.abs(delay_ns - 50.0)))
+        mp2_idx = int(np.argmin(np.abs(delay_ns - 137.5)))
+        ax.scatter(
+            [delay_ns[mp1_idx], delay_ns[mp2_idx]],
+            [cir_clip[mp1_idx], cir_clip[mp2_idx]],
+            s=38,
+            color=TEAL,
+            zorder=6,
+        )
+        ax.annotate(
+            f"Echo 1 (+50 ns / 15 m)\n{cir_db[mp1_idx]:.1f} dB",
+            xy=(delay_ns[mp1_idx], cir_clip[mp1_idx]),
+            xytext=(66.0, cir_clip[mp1_idx] + 3.5),
+            fontsize=7.6,
+            fontweight="bold",
+            color=TEAL,
+            arrowprops={"arrowstyle": "->", "color": TEAL, "lw": 0.9},
+        )
+        ax.annotate(
+            f"Echo 2 (+137.5 ns / 41 m)\n{cir_db[mp2_idx]:.1f} dB",
+            xy=(delay_ns[mp2_idx], cir_clip[mp2_idx]),
+            xytext=(146.0, cir_clip[mp2_idx] + 4.5),
+            fontsize=7.6,
+            fontweight="bold",
+            color=TEAL,
+            arrowprops={"arrowstyle": "->", "color": TEAL, "lw": 0.9},
+        )
+        ax.set_xlim(-28.0, 255.0)
+        rad_badge = f"PSR = {radar['psr_db']:.1f} dB  |  N = 256 (u = 29)\n80 MS/s wideband CAZAC"
 
-    ax.set_xlim(-28.0, 255.0)
     ax.set_ylim(floor_cir, 5.5)
     ax.set_xlabel("Relative Propagation Delay (ns, 12.5 ns / 3.75 m per 80 MS/s tap)")
     ax.set_ylabel("Matched-Filter CIR Magnitude (dB)")
     add_panel_title(ax, "d", "Zadoff-Chu ZC-256 Radar Channel Impulse Response")
-    add_badge(
-        ax,
-        f"PSR = {radar['psr_db']:.1f} dB  |  N = 256 (u = 29)\n80 MS/s wideband CAZAC",
-        x=0.97,
-        y=0.97,
-        ha="right",
-    )
+    add_badge(ax, rad_badge, x=0.97, y=0.97, ha="right")
 
     fig.tight_layout(rect=(0.01, 0.01, 0.99, 0.935), h_pad=2.1, w_pad=2.2)
     fig.savefig(out_path, dpi=300)
@@ -362,14 +444,14 @@ def plot_waveforms_4panel(data: dict[str, Any], out_path: Path) -> None:
 def plot_dsp_speedup(out_path: Path) -> None:
     """Render Figure 2: ESP32-S3 240 MHz Scalar vs. 128-bit PIE SIMD microbenchmarks."""
     kernels = [
-        "64-pt Complex FFT\n(fft64, -68.7 dB err)",
-        "256-pt Complex FFT\n(fft256, -66.2 dB err)",
-        "512-pt Complex FFT\n(fft512, -65.2 dB err)",
+        "64-pt Complex FFT\n(fft64, err <= 6 LSB)",
+        "256-pt Complex FFT\n(fft256, err <= 32 LSB)",
+        "512-pt Complex FFT\n(fft512, err <= 72 LSB)",
         "Fused CSS Dechirp512\n+ FFT + Peak Search",
         "K=7, R=1/2 Soft Viterbi\n(32 B, PIE i8 bit-exact)",
     ]
-    scalar_us = np.array([61.4, 319.5, 764.7, 1036.0, 1692.0])
-    pie_us = np.array([16.7, 69.5, 157.7, 183.0, 188.0])
+    scalar_us = np.array([63.7, 332.1, 792.1, 1059.0, 1687.0])
+    pie_us = np.array([17.6, 68.3, 169.7, 183.0, 180.0])
     speedups = scalar_us / pie_us
 
     fig, ax = plt.subplots(figsize=(9.6, 4.9))
@@ -467,8 +549,7 @@ def plot_dsp_speedup(out_path: Path) -> None:
     fig.text(
         0.04,
         0.922,
-        "Measured via 240 MHz CCOUNT in release LTO builds "
-        "(pre-refactor silicon baseline; see docs/BENCHMARKS.md)",
+        "Measured via 240 MHz CCOUNT in post-refactor release LTO scan_rtsa on ESP32-S3-N8R2",
         ha="left",
         fontsize=8.4,
         color=MUTED,
@@ -476,8 +557,8 @@ def plot_dsp_speedup(out_path: Path) -> None:
     fig.text(
         0.04,
         0.02,
-        "HW AES-128: 2.45 us/block (~68 us / 192 B CCM, 0 SW AES syms)  |  "
-        "PIE HARQ Chase Combine (2,048 LLRs): 3.0 us",
+        "HW AES-128: 2.42 us/block (0 SW AES syms)  |  "
+        "PIE HARQ Chase Combine (2,048 LLRs): 3.1 us  |  80 MS/s RTSA: 14,493 sw/s",
         ha="left",
         fontsize=7.7,
         fontfamily="monospace",
@@ -490,10 +571,10 @@ def plot_dsp_speedup(out_path: Path) -> None:
 
 
 def plot_rf_envelope(data: dict[str, Any], out_path: Path) -> None:
-    """Render Figure 3: Real 9-tier MCS operating envelope & measured OTA RTT ladder."""
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.4, 5.0))
+    """Render Figure 3: Real 13-tier MCS operating envelope & measured OTA RTT ladder."""
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.4, 5.1))
     fig.suptitle(
-        "sdr-link Operating Envelope & Interoperable Protocol Latency",
+        "sdr-link 13-Tier Operating Envelope & Interoperable Protocol Latency",
         x=0.04,
         y=0.975,
         ha="left",
@@ -504,8 +585,8 @@ def plot_rf_envelope(data: dict[str, Any], out_path: Path) -> None:
     fig.text(
         0.04,
         0.922,
-        "Panel a: real 85-90% PDR AWGN thresholds measured on #![no_std] sdr-link modems  |  "
-        "Panel b: measured 2x ESP32-S3-N8R2 OTA RTTs (pre-refactor baseline)",
+        "Panel a: real 85-90% PDR AWGN thresholds across all 13 #![no_std] sdr-link tiers  |  "
+        "Panel b: measured 2x ESP32-S3-N8R2 live OTA RTTs",
         ha="left",
         fontsize=8.3,
         color=MUTED,
@@ -561,17 +642,21 @@ def plot_rf_envelope(data: dict[str, Any], out_path: Path) -> None:
             label=leg,
         )
 
-    # Non-overlapping curated label offsets (in points) for all 9 measured tiers.
+    # Non-overlapping curated label offsets (in points) for all 13 measured tiers.
     offsets: dict[str, tuple[int, int, str]] = {
-        "CSS SF10": (-8, 22, "center"),
-        "CSS SF9": (22, -10, "left"),
-        "CSS SF8": (-8, 20, "right"),
-        "MSK-1M FEC": (14, -14, "left"),
-        "MSK-2M": (14, -18, "left"),
-        "MSK-4M": (16, -12, "left"),
-        "OFDM-QPSK": (-10, 14, "right"),
+        "CSS SF10": (-4, 22, "center"),
+        "CSS SF9": (18, -14, "left"),
+        "CSS SF8": (-10, 18, "right"),
+        "CSS SF7": (20, -10, "left"),
+        "CSS SF6": (-12, 18, "right"),
+        "CSS SF5": (18, -14, "left"),
+        "MSK-1M FEC": (16, -15, "left"),
+        "MSK-2M": (16, -18, "left"),
+        "MSK-4M": (18, -12, "left"),
+        "OFDM-BPSK": (-8, 22, "right"),
+        "OFDM-QPSK": (-10, 18, "right"),
         "OFDM-16QAM": (-10, 14, "right"),
-        "OFDM-64QAM": (-10, 12, "right"),
+        "OFDM-64QAM": (-10, 14, "right"),
     }
     for p in mcs_pts:
         name = str(p["name"])
@@ -589,10 +674,10 @@ def plot_rf_envelope(data: dict[str, Any], out_path: Path) -> None:
             textcoords="offset points",
             ha=ha,
             va="center",
-            fontsize=7.2,
+            fontsize=6.7,
             fontweight="bold",
             color=col,
-            arrowprops={"arrowstyle": "->", "color": col, "lw": 0.75, "shrinkB": 5},
+            arrowprops={"arrowstyle": "->", "color": col, "lw": 0.72, "shrinkB": 5},
             zorder=6,
         )
 
@@ -607,32 +692,36 @@ def plot_rf_envelope(data: dict[str, Any], out_path: Path) -> None:
         frameon=True,
         facecolor="#FFFFFF",
         edgecolor=BADGE_EDGE,
-        fontsize=7.1,
+        fontsize=6.3,
+        handletextpad=0.35,
+        labelspacing=0.32,
+        borderpad=0.35,
     )
-    add_panel_title(ax1, "a", "Measured 9-Tier MCS Operating Envelope (43 dB Span)")
+    add_panel_title(ax1, "a", "Closed 13-Tier MCS Pareto Frontier (37 dB Span)")
     add_badge(
         ax1,
-        "Live ESP32-S3 OTA AES-CCM Goodput:\n"
-        "MSK-4M: 454 kbps | OFDM-64QAM: 412 kbps\n"
-        "OFDM-16QAM: 328 kbps | CSS SF10: -8 dB OTA",
+        "Live 2x ESP32-S3 OTA (post-ref med):\n"
+        "MSK-4M 366k (pk 463k) | 64Q 314k (22.3dB)\n"
+        "16Q 300k (pk 319k) | CSS SF10 -10.8 dB",
         x=0.98,
-        y=0.04,
+        y=0.035,
         ha="right",
         va="bottom",
+        fontsize=6.2,
     )
 
     # --- Panel b: Bidirectional Round-Trip Time (RTT) Ladder ---
     style_axes(ax2)
     protos = [
-        "CC2510 TURBO-10M\n(10 Mbps, 1024w)",
-        "CC2510 TURBO-10M\n(10 Mbps, 1,629 RTT/s)",
-        "CC2510 TURBO-4M\n(4 Mbps, 98.6% PDR)",
-        "CC2510 TURBO-2M\n(2 Mbps, 98.8% PDR)",
-        "Nordic ESB 1M\n(Auto-ACK, 996/s)",
-        "IEEE 802.15.4 Zigbee\n(250 kbps Imm-ACK)",
+        "CC2510 TURBO-10M\n(10 Mbps, 1024w*)",
+        "CC2510 TURBO-10M\n(10 Mbps, post-ref)",
+        "CC2510 TURBO-4M\n(4 Mbps, 98.6% PDR*)",
+        "CC2510 TURBO-2M\n(2 Mbps, 98.8% PDR*)",
+        "Nordic ESB 1M\n(1,038/s, post-ref)",
+        "IEEE 802.15.4 Zigbee\n(250 kbps Imm-ACK*)",
     ]
-    min_rtt_us = np.array([315.0, 335.0, 570.0, 816.0, 818.0, 4010.0])
-    avg_rtt_us = np.array([315.0, 398.0, 718.0, 943.0, 937.0, 5070.0])
+    min_rtt_us = np.array([315.0, 341.0, 570.0, 816.0, 849.0, 4010.0])
+    avg_rtt_us = np.array([315.0, 423.0, 718.0, 943.0, 931.0, 5070.0])
     y = np.arange(len(protos))
 
     ax2.hlines(y, min_rtt_us, avg_rtt_us, color=NAVY, linewidth=2.6, alpha=0.75, zorder=3)
@@ -968,7 +1057,7 @@ def plot_rf_tuning_map(out_path: Path) -> None:
             ax1.text(
                 f_hi + 12.0,
                 y_pos,
-                "70 MHz single-shot RTSA (15,000 sweeps/s)",
+                "70 MHz single-shot RTSA (14,493 sweeps/s)",
                 ha="left",
                 va="center",
                 fontsize=7.9,
@@ -1217,25 +1306,25 @@ def plot_sram_dma_map(out_path: Path) -> None:
     # DRAM static base = 0x3FC8_8000 -> total budget below BANK0 = 160 KiB = 163,840 B).
     bank0_budget_kib = 160.0
     elf_headroom_b = [
-        ("ofdm_turbo_tx", 1_454),
-        ("ofdm_turbo_rx", 2_354),
-        ("css_deep_rx", 3_518),
-        ("multich_rx", 6_466),
-        ("link_node", 6_558),
-        ("link_peer", 6_638),
-        ("multich_tx", 8_858),
-        ("bridge", 15_006),
-        ("cc2510_rx", 20_802),
-        ("ble_sniffer", 78_202),
-        ("esb_ptx", 111_038),
-        ("esb_prx", 111_138),
-        ("cc2510_ping / pong", 118_166),
-        ("scan_rtsa", 120_862),
-        ("radar_resp", 126_794),
-        ("radar_init", 135_234),
-        ("cc2510_tx", 139_282),
-        ("zigbee_peer", 141_050),
-        ("css_deep_tx", 142_654),
+        ("ofdm_turbo_tx", 462),
+        ("ofdm_turbo_rx", 898),
+        ("link_node", 1_982),
+        ("link_peer", 2_062),
+        ("css_deep_rx", 2_574),
+        ("multich_rx", 3_330),
+        ("multich_tx", 7_778),
+        ("bridge", 13_678),
+        ("cc2510_rx", 19_714),
+        ("ble_sniffer", 77_122),
+        ("esb_ptx", 109_958),
+        ("esb_prx", 110_058),
+        ("cc2510_ping / pong", 117_086),
+        ("scan_rtsa", 119_774),
+        ("radar_resp", 125_706),
+        ("radar_init", 134_162),
+        ("cc2510_tx", 138_202),
+        ("zigbee_peer", 139_970),
+        ("css_deep_tx", 141_574),
     ]
     names = [e[0] for e in elf_headroom_b]
     free_kib = np.array([e[1] / 1024.0 for e in elf_headroom_b])
@@ -1300,10 +1389,21 @@ def main() -> int:
     """Parse CLI args and render all six scientific figures."""
     parser = argparse.ArgumentParser(description="Render esp32-sdr-rs scientific RF figures.")
     parser.add_argument("--data", type=Path, required=True, help="Path to demo_data.json")
+    parser.add_argument(
+        "--ota-data",
+        type=Path,
+        default=None,
+        help="Optional live 2x ESP32-S3 OTA JSON for Figure 1 (waveforms_4panel.png)",
+    )
     parser.add_argument("--out-dir", type=Path, required=True, help="Output directory for PNGs")
     args = parser.parse_args()
 
     data: dict[str, Any] = json.loads(args.data.read_text(encoding="utf-8"))
+    ota_data: dict[str, Any] | None = (
+        json.loads(args.ota_data.read_text(encoding="utf-8"))
+        if args.ota_data is not None
+        else None
+    )
     args.out_dir.mkdir(parents=True, exist_ok=True)
     configure_style()
 
@@ -1313,7 +1413,7 @@ def main() -> int:
     p4 = args.out_dir / "fec_css_waterfalls.png"
     p5 = args.out_dir / "rf_tuning_map.png"
     p6 = args.out_dir / "sram_dma_map.png"
-    plot_waveforms_4panel(data, p1)
+    plot_waveforms_4panel(data, p1, ota_data=ota_data)
     plot_dsp_speedup(p2)
     plot_rf_envelope(data, p3)
     plot_fec_css_waterfalls(data, p4)

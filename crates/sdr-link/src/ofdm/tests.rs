@@ -277,3 +277,42 @@ fn ofdm_chase_combining_harq_recovers_sub_threshold_retransmissions() {
         "Chase-Combining HARQ failed to recover any sub-threshold 64-QAM retransmission"
     );
 }
+
+#[test]
+fn ofdm_bpsk_r12_self_describes_via_sig_code_3() {
+    let payload = b"OFDM-BPSK-R12-2.4MBPS-LOW-SNR-BRIDGE-FRAME-48B!!";
+    let hdr = LinkHeader {
+        net_id: 0x1337,
+        flags: FrameFlags(0),
+        current_mcs: Mcs::OfdmQpsk,
+        peer_mcs_hint: Mcs::OfdmQpsk,
+        src_addr: 0x0012,
+        dst_addr: ROOT_ADDR,
+        seq: 77,
+        rx_snr_db: 4,
+        payload_len: payload.len() as u8,
+        csa: None,
+        epoch: None,
+    };
+    let mut wire = [0u8; MAX_WIRE_LEN];
+    let wlen = encode_frame(&hdr, payload, None, &mut wire).expect("enc");
+    let tx_prof = OfdmProfile::with_mod(super::OfdmMod::BpskR1_2, 0x1337);
+    let rx_prof = OfdmProfile::new(Mcs::Ofdm64Qam, 0x1337);
+    let modem: OfdmModem = OfdmModem;
+
+    let mut stream = modem.begin_tx(tx_prof, &wire[..wlen], 192);
+    let mut dac = vec![0u32; 24_576];
+    let ch = stream.next_chunk(&mut dac);
+    assert!(ch.done);
+
+    let rx_iq = channel_40m_to_16m_iq10(&dac[..ch.written], 18, 6, 0xB954_0001);
+    let mut scratch = Box::new(OfdmScratch::new());
+    let mut got = false;
+    let n = modem.demod_burst_iq10(rx_prof, &rx_iq, &mut scratch, |f, _| {
+        assert_eq!(f.payload_bytes(), payload);
+        assert_eq!(f.hdr.seq, 77);
+        got = true;
+    });
+    assert_eq!(n, 1);
+    assert!(got);
+}

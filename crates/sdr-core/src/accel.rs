@@ -305,7 +305,7 @@ pub trait DspAccel: Copy {
         self.ofdm_equalize_48(fft_sym, w, shift, cpe, slope_per_k, &mut eq_data);
 
         let llr_sh: u32 = match mod_code {
-            0 => 6,
+            0 | 3 => 6,
             1 => 5,
             _ => 4,
         };
@@ -347,7 +347,7 @@ pub trait DspAccel: Copy {
                     }
                 }
             }
-            _ => {
+            2 => {
                 for sc in 0..48 {
                     let e = eq_data[sc];
                     let csi = csi_q8[sc];
@@ -375,6 +375,11 @@ pub trait DspAccel: Copy {
                         push(l1, csi);
                         push(l2, csi);
                     }
+                }
+            }
+            _ => {
+                for sc in 0..48 {
+                    push(eq_data[sc].re, csi_q8[sc]);
                 }
             }
         }

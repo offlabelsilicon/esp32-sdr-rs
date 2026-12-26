@@ -27,7 +27,7 @@ use static_cell::ConstStaticCell;
 
 const NET_ID: u16 = 0x1337;
 const NODE_ADDR: u16 = 0x0012;
-const OFDM_TX_AMP: i16 = 196;
+const OFDM_TX_AMP: i16 = 340;
 const MSK_TX_AMP: i16 = 192;
 const MAX_DAC_WORDS: usize = 10_240;
 const SACK_BURST_WORDS: usize = 3_584;

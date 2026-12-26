@@ -242,7 +242,7 @@ pub(crate) fn ofdm_eq_and_demap_symbol_iram(
                 }
             }
         }
-        _ => {
+        2 => {
             for sc in 0..48 {
                 let csi = csi_q8[sc];
                 let re = i32::from(out_slice[sc << 1]);
@@ -271,6 +271,13 @@ pub(crate) fn ofdm_eq_and_demap_symbol_iram(
                     push(((l1 * csi) >> 12).clamp(-127, 127) as i8);
                     push(((l2 * csi) >> 12).clamp(-127, 127) as i8);
                 }
+            }
+        }
+        _ => {
+            for sc in 0..48 {
+                let csi = csi_q8[sc];
+                let re = i32::from(out_slice[sc << 1]);
+                push(((re * csi) >> 14).clamp(-127, 127) as i8);
             }
         }
     }

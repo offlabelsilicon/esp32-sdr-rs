@@ -9,7 +9,7 @@ use crate::frame::{
 
 use super::math::{atan2_u32, mod_inv, pick_interleave_stride, sig_crc6, sincos_q15};
 use super::pilots_ltf::{DATA_CARRIERS, PILOT_BINS, PILOT_SIGNS, ltf_sign};
-use super::qam::{QPSK_A, demap_pam4, demap_pam8, scale_csi_llr_fast};
+use super::qam::{Q12, QPSK_A, demap_pam4, demap_pam8, scale_csi_llr_fast};
 use super::sync::rx8_sample;
 use super::{NUM_LTF, OFDM_DATA_CARRIERS, OFDM_N, OFDM_SYM, OfdmMod, OfdmProfile, OfdmScratch};
 
@@ -310,6 +310,18 @@ fn demap_sym0_with_mer(
         }
     };
     match ofdm_mod {
+        OfdmMod::BpskR1_2 => {
+            for sc_idx in 0..OFDM_DATA_CARRIERS {
+                let e = eq_data[sc_idx];
+                let csi = csi_q8[sc_idx];
+                push_llr(scale_csi_llr_fast(e.re, csi, llr_sh));
+                let ire = if e.re >= 0 { Q12 } else { -Q12 };
+                let dr = e.re - ire;
+                let di = e.im;
+                err_sq_acc += u64::from((dr * dr + di * di) as u32);
+                sig_sq_acc += u64::from((ire * ire) as u32);
+            }
+        }
         OfdmMod::QpskR1_2 => {
             for sc_idx in 0..OFDM_DATA_CARRIERS {
                 let e = eq_data[sc_idx];

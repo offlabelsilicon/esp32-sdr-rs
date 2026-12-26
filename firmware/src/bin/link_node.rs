@@ -15,8 +15,8 @@ use esp32_sdr_fw::boot::{BootConfig, INSECURE_EXAMPLE_AES128_KEY, init_app, warn
 use esp32_sdr_fw::hal::SocRadio;
 use esp32_sdr_fw::hal::pie::Esp32S3Pie;
 use sdr_core::{
-    BurstAdapter, BurstAdapterState, BurstRxModem, Complex32, ISM_SCAN_HOPS_KHZ, Radio, RxMeta,
-    Spectrum83, StreamingRxModem, TxModem,
+    BurstAdapterState, BurstRxModem, Complex32, ISM_SCAN_HOPS_KHZ, Radio, RxMeta, Spectrum83,
+    StreamingRxModem, TxModem,
 };
 use sdr_link::{
     AdaptiveChannelManager, ChannelPolicy, CssModem, CssProfile, CssRxPacing, CssSf, CssState,
@@ -28,8 +28,10 @@ use static_cell::ConstStaticCell;
 
 // Single-core S3 SRAM sizing keeping `.bss` clear below `BANK0` (`0x3FCB_0000`).
 const CSS_RING_CHIPS: usize = 16_384;
-const MSK_BURST_WORDS: usize = 10_240;
-const MSK_VITERBI_BITS: usize = 1_040;
+// 11,520 words (720 us @ 16 MS/s) accommodates encrypted MSK-1M-FEC frames with 8-byte CCM MIC
+// plus pre/post burst-gate guards (~11,008 words).
+const MSK_BURST_WORDS: usize = 11_520;
+const MSK_VITERBI_BITS: usize = 512;
 const OFDM_VITERBI_BITS: usize = 1_056;
 const CSS_RX_CHUNK_WORDS: usize = 2_048;
 const MSK_RX_CHUNK_WORDS: usize = 256;
@@ -175,17 +177,25 @@ fn rx_wait_frame(
         let mut profile = MskProfile::new(mcs, NET_ID);
         profile.key = Some(INSECURE_EXAMPLE_AES128_KEY);
         let modem: BoardMskModem = MskModem;
-        let adapter: BurstAdapter<BoardMskModem, MSK_BURST_WORDS> = BurstAdapter::new(modem);
-        adapter.reset(rx.msk);
+        let gate = modem.gate_config(profile);
+        rx.msk.extractor.reset_burst();
         radio.stream_gapless(MSK_RX_CHUNK_WORDS, |raw, ovr| {
             if ovr {
                 overruns = overruns.wrapping_add(1);
             }
             chunks = chunks.wrapping_add(1);
-            adapter.push_iq10(profile, raw, rx.msk, |frame, meta| {
-                if got.is_none() && accept(frame) {
-                    got = Some((*frame, meta));
-                }
+            rx.msk.extractor.push_chunk(raw, gate, |burst| {
+                modem.demod_burst_iq10_with(
+                    Esp32S3Pie,
+                    profile,
+                    burst,
+                    &mut rx.msk.scratch,
+                    |frame, meta| {
+                        if got.is_none() && accept(frame) {
+                            got = Some((*frame, meta));
+                        }
+                    },
+                );
             });
             got.is_none() && (!chunks.is_multiple_of(8) || start.elapsed() < limit)
         });
@@ -388,14 +398,14 @@ fn run_live_csa_hop_demo(
 #[esp_hal::main]
 fn main() -> ! {
     const STAGES: [(Mcs, i16, u8, u32, bool); 8] = [
-        (Mcs::Ofdm64Qam, 168, 50, 30, true),
-        (Mcs::Ofdm16Qam, 176, 50, 30, true),
-        (Mcs::OfdmQpsk, 184, 50, 30, false),
+        (Mcs::Ofdm64Qam, 320, 50, 30, true),
+        (Mcs::Ofdm16Qam, 320, 50, 30, true),
+        (Mcs::OfdmQpsk, 300, 50, 30, false),
         (Mcs::Msk4m, 192, 50, 30, false),
         (Mcs::Msk2m, 192, 50, 30, false),
-        (Mcs::Msk1mFec, 96, 35, 20, false),
-        (Mcs::CssSf7, 36, 20, 10, false),
-        (Mcs::CssSf8, 20, 10, 8, false),
+        (Mcs::Msk1mFec, 144, 45, 20, false),
+        (Mcs::CssSf7, 64, 25, 10, false),
+        (Mcs::CssSf8, 32, 15, 8, false),
     ];
 
     let mut ctx = init_app(BootConfig::telemetry("link-node", 2_475_000, Some(50)));

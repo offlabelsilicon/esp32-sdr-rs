@@ -1,9 +1,9 @@
-//! Deep sub-noise Chirp Spread Spectrum (`CSS SF8/SF9/SF10`) + `K = 7` `R1/2`
+//! Deep sub-noise Chirp Spread Spectrum (`CSS SF5..=SF10`) + `K = 7` `R1/2`
 //! soft-decision Max-Log-MAP Viterbi FEC modem (`#![no_std]`, zero-heap, zero-float).
 //!
-//! Extends [`crate::css`] for very low SNR links (`-12 dB` on `SF8`, `-15 dB` on `SF9`,
-//! `-16.5 dB` on `SF10`):
-//! - **Spreading factors `SF8/SF9/SF10`** (`M = 256/512/1024`, `24.1/27.1/30.1 dB` gain)
+//! Covers the entire sub-noise to near-zero-dB SNR bridge (`-16.5 dB` on `SF10` up to
+//! `-2 dB` on `SF5`, `4.9 -> 78.1 kbps` net coded PHY bitrate):
+//! - **Spreading factors `SF5..=SF10`** (`M = 32..=1024`, `15.1..=30.1 dB` gain)
 //! - **Implicit fixed-length FEC block** protected end-to-end by `K = 7` `R1/2`
 //!   convolutional coding (avoiding uncoded length-header failures at sub-noise SNR)
 //! - **Non-coherent Max-Log-MAP soft bit LLR demapper** normalized by per-symbol
@@ -38,8 +38,8 @@ pub const MAX_DEEP_BLOCK_WIRE_BYTES: usize = 64;
 /// Maximum coded bits for a `64 B` wire block (`((64 + 1) * 8 + 6) * 2 = 1,052`).
 pub(crate) const MAX_DEEP_CODED_BITS: usize = ((MAX_DEEP_BLOCK_WIRE_BYTES + 1) * 8 + 6) * 2;
 
-/// Maximum CSS payload symbols (`ceil(1052 / 8) = 132`).
-pub const MAX_CSS_DEEP_SYMS: usize = 136;
+/// Maximum CSS payload symbols (`ceil(1052 / 5) = 211`, rounded up to `212`).
+pub const MAX_CSS_DEEP_SYMS: usize = 212;
 
 /// Number of SFD down-chirps (`3` guarantees at least one unsplit down-chirp window
 /// regardless of fractional symbol alignment even at sub-noise SNR).
@@ -48,42 +48,57 @@ pub(crate) const SFD_SYMS: usize = 3;
 /// Spreading factor for [`CssDeepModem`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CssDeepSf {
-    /// `M = 256` chips/symbol (`256 us`/sym @ 1 MHz BW, 8 bits/sym, `24.1 dB` proc gain).
+    /// `M = 32` chips/symbol (`32 us`/sym @ 1 MHz BW, 5 bits/sym, `15.1 dB` proc gain, `78.1 kbps` net).
+    Sf5,
+    /// `M = 64` chips/symbol (`64 us`/sym @ 1 MHz BW, 6 bits/sym, `18.1 dB` proc gain, `46.9 kbps` net).
+    Sf6,
+    /// `M = 128` chips/symbol (`128 us`/sym @ 1 MHz BW, 7 bits/sym, `21.1 dB` proc gain, `27.3 kbps` net).
+    Sf7,
+    /// `M = 256` chips/symbol (`256 us`/sym @ 1 MHz BW, 8 bits/sym, `24.1 dB` proc gain, `15.6 kbps` net).
     Sf8,
-    /// `M = 512` chips/symbol (`512 us`/sym @ 1 MHz BW, 9 bits/sym, `27.1 dB` proc gain).
+    /// `M = 512` chips/symbol (`512 us`/sym @ 1 MHz BW, 9 bits/sym, `27.1 dB` proc gain, `8.8 kbps` net).
     Sf9,
-    /// `M = 1024` chips/symbol (`1024 us`/sym @ 1 MHz BW, 10 bits/sym, `30.1 dB` proc gain).
+    /// `M = 1024` chips/symbol (`1024 us`/sym @ 1 MHz BW, 10 bits/sym, `30.1 dB` proc gain, `4.9 kbps` net).
     Sf10,
 }
 
 impl CssDeepSf {
-    /// Number of chips (and FFT bins) per CSS symbol (`256`, `512`, or `1024`).
+    /// Number of chips (and FFT bins) per CSS symbol (`32`, `64`, `128`, `256`, `512`, or `1024`).
     #[must_use]
     #[inline]
     pub const fn chips(self) -> usize {
         match self {
+            Self::Sf5 => 32,
+            Self::Sf6 => 64,
+            Self::Sf7 => 128,
             Self::Sf8 => 256,
             Self::Sf9 => 512,
             Self::Sf10 => 1_024,
         }
     }
 
-    /// Number of coded bits carried per CSS symbol (`8`, `9`, or `10`).
+    /// Number of coded bits carried per CSS symbol (`5`, `6`, `7`, `8`, `9`, or `10`).
     #[must_use]
     #[inline]
     pub const fn bits_per_sym(self) -> usize {
         match self {
+            Self::Sf5 => 5,
+            Self::Sf6 => 6,
+            Self::Sf7 => 7,
             Self::Sf8 => 8,
             Self::Sf9 => 9,
             Self::Sf10 => 10,
         }
     }
 
-    /// Processing gain `10 * log10(M)` in `Q4` (`1/16 dB`) units (`24.1` / `27.1` / `30.1 dB`).
+    /// Processing gain `10 * log10(M)` in `Q4` (`1/16 dB`) units (`15.1` .. `30.1 dB`).
     #[must_use]
     #[inline]
     pub const fn proc_gain_q4(self) -> i16 {
         match self {
+            Self::Sf5 => 241,
+            Self::Sf6 => 289,
+            Self::Sf7 => 337,
             Self::Sf8 => 385,
             Self::Sf9 => 433,
             Self::Sf10 => 482,
@@ -92,6 +107,21 @@ impl CssDeepSf {
 
     pub(crate) const fn tx_params(self) -> CssTxParams {
         match self {
+            Self::Sf5 => CssTxParams {
+                chips: 32,
+                sfd_syms: SFD_SYMS,
+                df_q2: 21_474_836, // round(2^34 / 800)
+            },
+            Self::Sf6 => CssTxParams {
+                chips: 64,
+                sfd_syms: SFD_SYMS,
+                df_q2: 10_737_418, // round(2^34 / 1,600)
+            },
+            Self::Sf7 => CssTxParams {
+                chips: 128,
+                sfd_syms: SFD_SYMS,
+                df_q2: 5_368_709, // round(2^34 / 3,200)
+            },
             Self::Sf8 => CssTxParams {
                 chips: 256,
                 sfd_syms: SFD_SYMS,

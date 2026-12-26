@@ -31,10 +31,13 @@ const NODE_ADDR: u16 = 0x0012;
 const OFDM_TX_AMP: i16 = 196;
 const MSK_TX_AMP: i16 = 192;
 
+#[cfg(not(feature = "ota-dump"))]
 const RX_RING_WORDS: usize = 17_920; // 70 KiB zero-copy ring (stays clear below BANK0)
+#[cfg(feature = "ota-dump")]
+const RX_RING_WORDS: usize = 15_360; // 60 KiB when ota-dump reserves 5.6 KiB constellation buffer
 const RX_MAX_BURST_WORDS: usize = 9_600;
 const MSK_MAX_WORDS: usize = 7_680;
-const RX_MIN_BURST_WORDS: usize = 2_816;
+const RX_MIN_BURST_WORDS: usize = 1_792;
 const VIT_BITS: usize = 2_048;
 
 static RX_RING: BurstRing<RX_RING_WORDS, 16> = BurstRing::new();
@@ -55,6 +58,60 @@ static CLS_US_SUM: AtomicU32 = AtomicU32::new(0);
 static MER_SUM: AtomicI32 = AtomicI32::new(0);
 static C1_OFDM_DEC: AtomicU32 = AtomicU32::new(0);
 static C1_MSK_DEC: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(feature = "ota-dump")]
+mod ota_dump {
+    use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+    use sdr_core::Complex32;
+
+    pub const MAX_PTS: usize = 1_440;
+    pub static PTS: [AtomicU32; MAX_PTS] = [const { AtomicU32::new(0) }; MAX_PTS];
+    pub static STATE: AtomicU32 = AtomicU32::new(0);
+    pub static COUNT: AtomicU32 = AtomicU32::new(0);
+    pub static LAST_MER_Q4: AtomicI32 = AtomicI32::new(0);
+    pub static LAST_CFO_KHZ: AtomicI32 = AtomicI32::new(0);
+
+    pub fn record_sym(sym: &[Complex32; 48]) {
+        if STATE.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        let mut n = COUNT.load(Ordering::Relaxed) as usize;
+        if n >= MAX_PTS {
+            return;
+        }
+        for &c in sym {
+            if n >= MAX_PTS {
+                break;
+            }
+            let re = c.re.clamp(-32_767, 32_767) as i16 as u16;
+            let im = c.im.clamp(-32_767, 32_767) as i16 as u16;
+            PTS[n].store(u32::from(re) | (u32::from(im) << 16), Ordering::Relaxed);
+            n += 1;
+        }
+        COUNT.store(n as u32, Ordering::Relaxed);
+    }
+
+    pub fn on_frame_ok(mer_q4: i16, cfo_khz: i16, is_qam64: bool) {
+        if STATE.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        if !is_qam64 {
+            COUNT.store(0, Ordering::Relaxed);
+            return;
+        }
+        LAST_MER_Q4.store(i32::from(mer_q4), Ordering::Relaxed);
+        LAST_CFO_KHZ.store(i32::from(cfo_khz), Ordering::Relaxed);
+        if COUNT.load(Ordering::Relaxed) as usize >= MAX_PTS {
+            STATE.store(1, Ordering::Release);
+        }
+    }
+
+    pub fn discard_partial(prev_count: u32) {
+        if STATE.load(Ordering::Relaxed) == 0 {
+            COUNT.store(prev_count, Ordering::Relaxed);
+        }
+    }
+}
 
 /// Pure-IRAM constant-envelope (`MSK-4M`, PAPR ~1.15x) vs multi-carrier (`OFDM`, PAPR > 2.0x)
 /// classifier (`~12 us` with zero SPI Flash calls on the Core 1 decode path).
@@ -195,6 +252,12 @@ fn main() -> ! {
                         DEC_US_SUM.fetch_add(dec_us, Ordering::Relaxed);
                         let snr_db = (meta.snr_db_q4 >> 4).clamp(-32, 60) as i8;
                         MER_SUM.fetch_add(i32::from(snr_db), Ordering::Relaxed);
+                        #[cfg(feature = "ota-dump")]
+                        ota_dump::on_frame_ok(
+                            meta.snr_db_q4,
+                            meta.cfo_khz,
+                            frame.hdr.current_mcs == Mcs::Ofdm64Qam,
+                        );
                         last_snr_db = snr_db;
                         last_mcs = frame.hdr.current_mcs;
                         last_src = frame.hdr.src_addr;
@@ -218,6 +281,32 @@ fn main() -> ! {
                     if is_ofdm {
                         let t_o = Instant::now();
                         let prev_h = ofdm_scratch.harq_combines();
+                        #[cfg(feature = "ota-dump")]
+                        let want_obs = ota_dump::STATE.load(Ordering::Relaxed) == 0;
+                        #[cfg(feature = "ota-dump")]
+                        if want_obs {
+                            let prev_cnt = ota_dump::COUNT.load(Ordering::Relaxed);
+                            let _ = ofdm_modem.demod_burst_iq10_observe_with(
+                                Esp32S3Pie,
+                                ofdm_prof,
+                                words,
+                                ofdm_scratch,
+                                &mut handle,
+                                ota_dump::record_sym,
+                            );
+                            if !got_frame {
+                                ota_dump::discard_partial(prev_cnt);
+                            }
+                        } else {
+                            let _ = ofdm_modem.demod_burst_iq10_with(
+                                Esp32S3Pie,
+                                ofdm_prof,
+                                words,
+                                ofdm_scratch,
+                                &mut handle,
+                            );
+                        }
+                        #[cfg(not(feature = "ota-dump"))]
                         let _ = ofdm_modem.demod_burst_iq10_with(
                             Esp32S3Pie,
                             ofdm_prof,
@@ -273,8 +362,8 @@ fn main() -> ! {
     > = RingGateState::new();
     let rx_gate = BurstGateConfig {
         stride: 4,
-        min_peak: 48_000,
-        contrast_num: 4,
+        min_peak: 16_384,
+        contrast_num: 3,
         contrast_den: 1,
         hang_blocks: 2,
     };
@@ -344,6 +433,28 @@ fn main() -> ! {
         }
 
         if last_stat.elapsed() >= Duration::from_secs(2) {
+            #[cfg(feature = "ota-dump")]
+            if ota_dump::STATE.load(Ordering::Acquire) == 1 {
+                let n = ota_dump::COUNT.load(Ordering::Relaxed) as usize;
+                let mer_q4 = ota_dump::LAST_MER_Q4.load(Ordering::Relaxed);
+                let cfo = ota_dump::LAST_CFO_KHZ.load(Ordering::Relaxed);
+                // STATE == 1 guarantees Core 1 finished writing PTS.
+                let _ = write!(
+                    ctx.uart,
+                    "[ota-ofdm64] mer_q4={mer_q4} cfo_khz={cfo} n={n} pts="
+                );
+                for i in 0..n {
+                    if i > 0 {
+                        let _ = write!(ctx.uart, ";");
+                    }
+                    let packed = ota_dump::PTS[i].load(Ordering::Relaxed);
+                    let re = (packed & 0xFFFF) as u16 as i16;
+                    let im = (packed >> 16) as u16 as i16;
+                    let _ = write!(ctx.uart, "{re},{im}");
+                }
+                let _ = writeln!(ctx.uart);
+                ota_dump::STATE.store(2, Ordering::Release);
+            }
             let dt_us = last_stat.elapsed().as_micros().max(1);
             let ok = RX_OK.swap(0, Ordering::Relaxed);
             let bytes = RX_BYTES.swap(0, Ordering::Relaxed);

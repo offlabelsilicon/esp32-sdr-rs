@@ -34,6 +34,9 @@ tx = []
 # Optional native USB-Serial-JTAG transport for the `bridge` binary (~3-6 Mbps).
 bridge-usb-jtag = []
 
+# Optional one-shot UART waveform telemetry dump for capturing live OTA signal plots.
+ota-dump = []
+
 # --- Classic ESP32 (ESP32-D0WD) examples (RX-only) ---
 
 [[bin]]
