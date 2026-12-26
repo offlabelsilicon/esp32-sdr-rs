@@ -1400,9 +1400,7 @@ def main() -> int:
 
     data: dict[str, Any] = json.loads(args.data.read_text(encoding="utf-8"))
     ota_data: dict[str, Any] | None = (
-        json.loads(args.ota_data.read_text(encoding="utf-8"))
-        if args.ota_data is not None
-        else None
+        json.loads(args.ota_data.read_text(encoding="utf-8")) if args.ota_data is not None else None
     )
     args.out_dir.mkdir(parents=True, exist_ok=True)
     configure_style()
