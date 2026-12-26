@@ -54,7 +54,7 @@ Measured via `scan_rtsa` boot self-test (`ScalarAccel` vs. `PieAccel` 128-bit PI
 | **TI CC2510 RTT** (`cc2510_ping` / `pong`) | `TURBO-10M` (`40 MS/s` native RX & TX) | **`2,457–2,571 RTT/s`** (`94.4–95.8%` PDR), **`290–291 us` min / `328–329 us` avg RTT**, `128 us` min turnaround (`+94%` vs `ea9a2e0`, `+54%` vs pre-refactor `80M`) | `2` (ping); `0–3` steady (pong) |
 | **TI CC2510 RTT** *(baseline)* | `TURBO-4M` (`4 Mbps`) | `1,228 RTT/s` (`98.6%` PDR), `570 us` min / `718 us` avg RTT | `0` |
 | **TI CC2510 RTT** *(baseline)* | `TURBO-2M` (`2 Mbps`) | `816 us` min / `943 us` avg RTT (`98.8%` PDR) | `0` |
-| **Nordic ESB** (`esb_prx` / `ptx`) | `1 Mbps` 2-GFSK + Auto-ACK | **`1,039–1,105 ack/s`** (**`99.8–99.9%`** ACK), `836–852 us` min / `884–936 us` avg RTT, `342 us` min turnaround | `0` steady (`2` boot) |
+| **Nordic ESB** (`esb_prx` / `ptx`) | `1 Mbps` 2-GFSK + Auto-ACK | **`1,039–1,105 ack/s`** (**`99.3–99.9%`** ACK), `836–852 us` min / `884–936 us` avg RTT, `342 us` min turnaround | `0` steady (`2` boot) |
 | **IEEE 802.15.4** (`zigbee_peer` + `bridge`) | `250 kbps` O-QPSK DSSS + Imm-ACK | **`36/36` (`100.0%`)** across full `22–127 B` MTU (`2.56 ms` @ `22 B` .. **`5.90 ms` min / `5.95 ms` avg @ `127 B`**, `25 dB` SNR) | `0` |
 | **BLE** (`ble_sniffer`) | `LE 1M` / `LE 2M` (ch 37/38/39) | Paired TX/RX CRC-24 valid `ADV_NONCONN` beacons (`8/8` in 5 s, `9–24 dB` SNR, `0 kHz` CFO) | `0` |
 | **Host Bridge** (`bridge` + `sdr_bridge.py`) | `921.6k` UART0 COBS+CRC16 (`bridge-usb-jtag` compile-only) | **`17.6–18.2 ms`** 83-bin ISM scan; Ports 0–2 config/RPC; **`36/36`** Port 2 Zigbee Imm-ACK | `0` |
@@ -81,21 +81,21 @@ Measured via `scan_rtsa` boot self-test (`ScalarAccel` vs. `PieAccel` 128-bit PI
 | `ofdm_turbo_rx` / `tx` | `OFDM-16QAM` (dual-core SACK) | `160 B` | **`296–337 kbps`** (**`99.5–100.0%` ACK**) | `0` |
 | `css_deep_rx` / `tx` | `CSS SF10` (`M=1,024`, `K=7`, incremental decode) | Encrypted | **`230–263` OK** (`~8–12 fps`), **`qdrop = 0`**, live decode to **`-17.2 dB`** at `amp=1`, `gain=100%` (`idx 82`); host 85%-PDR frontier `-16.2 dB` (`SF10`) .. `-2.0 dB` (`SF5`) | `0` |
 
-### Single-Core 8-Tier Adaptive Transceiver (`link_node` / `link_peer`, 6-Round Paired A/B vs. `ea9a2e0`)
+### Single-Core 8-Tier Adaptive Transceiver (`link_node` / `link_peer`, 13–14 Rounds vs. `ea9a2e0`)
 
 | Stage / Metric | Baseline (`ea9a2e0`) | Current Build | Notes |
 | :--- | :--- | :--- | :--- |
-| **SACK `OFDM-64Q`** | `35 kbps` mean | **`83 kbps`** mean (`62–115 kbps`, `40/40`) | `2.37x` goodput (`39–40/40` across sweeps) |
-| **SACK `OFDM-16Q`** | `44 kbps` mean | **`94 kbps`** mean (`86–105 kbps`, `40/40`) | `2.14x` goodput |
+| **SACK `OFDM-64Q`** | `35 kbps` mean | **`86.4 kbps`** mean (`64–116 kbps`, `552/560`) | `2.47x` goodput |
+| **SACK `OFDM-16Q`** | `44 kbps` mean | **`88.8 kbps`** mean (`58–125 kbps`, `517/520`) | `2.02x` goodput |
 | **CSA & ISM scan** | `11 ms` scan | **`11 ms`** 83-bin scan; CSA `8–10/10` & `4–5/5` | Encrypted 3-frame CSA hops |
-| **`CSS-SF7`** | `32.0%` (`10–50%`) | **`80.0%`** (`8/10` × 6 rounds) | `+48 pp` (`2 MS/s` half-chip timing + Jacobsen CFO) |
-| **`MSK-1M-FEC` / `2M` / `4M`** | `99%` / `91.7%` / `80.9%` | **`99.2%`** / **`93.3%`** / **`80.5%`** | `MSK-2M` `90–100%`; `MSK-4M` `70–90%` |
-| **`OFDM-64Q` / `16Q` / `QPSK`** *(open dip)* | `76.6%` / `87.1%` / `80.9%` | `68.3%` / `81.6%` / `77.8%` | Single-core stop-and-wait stages (`-3.1` to `-8.3 pp`, `+180–200 us` min RTT) |
-| **`CSS-SF8`** *(open dip)* | `32.5%` | `27.1%` (`12.5–50.0%`, full `0–62.5%`) | Single-core `ovr = 2–9` under whole-lap `CCOUNT` |
+| **`CSS-SF7`** | `32.0%` (`10–50%`) | **`80.0%`** (`104/130`, `8/10` × 13 rounds) | `+48 pp` (`2 MS/s` half-chip timing + Jacobsen CFO) |
+| **`MSK-1M-FEC` / `2M` / `4M`** | `99%` / `88–92%` / `81%` | **`100.0%`** / **`97.7%`** / **`82.1%`** | `MSK-2M` `2,401 us` min RTT (`ovr = 1`) |
+| **`OFDM-64Q` / `16Q` / `QPSK`** | `74.2–76.6%` / `77.6–87.1%` / `80.8–88.6%` | **`74.3%`** (`312/420`) / **`83.8%`** (`327/390`) / **`87.2%`** (`340/390`) | Restored after removing `BurstExtractor` `last_stride` reset and raising recovery gate to `8x` (`+9 dB`); `5.08 / 5.84 / 6.80 ms` min RTT |
+| **`CSS-SF8`** *(open variance)* | `32.5%` | `26.9%` (`28/104`, range `0–62.5%`) | Single-core `ovr = 2–9` under whole-lap `CCOUNT` |
 
 ### Zero-Hop 4-Protocol Simultaneous FDM (`multich_rx` / `multich_tx`)
 Fixed LO `2,475 MHz` (`0` hops, `16 MS/s` RX): `CC2510 @ -5 MHz`, `Zigbee ch 25 @ 0 MHz`, `sdr-link CCM @ +1 MHz`, `BLE ch 39 @ +5 MHz`.
-- **Live (`600` rounds / `10 s` & `HEAD` `360`-round sweep):** **`96.9–100%`** across all 4 protocols (`600`-round run: `CC2510 597/600 = 99.5%`, `BLE 596/600 = 99.3%`, `Link-CCM 591/600 = 98.5%`, `Zigbee 591/600 = 98.5%`; `HEAD` `360`-round sweep: `CC2510 360/360 = 100%`, `BLE 360/360 = 100%`, `Zigbee 356/360 = 98.9%`, `Link-CCM 349/360 = 96.9%`, `qdrop = 0`), **`ovr = 0`** steady-state.
+- **Live (`480–600` rounds across sweeps):** **`96.9–100%`** across all 4 protocols (final `480`-round sweep: `CC2510 477/480 = 99.4%`, `BLE 476/480 = 99.2%`, `Link-CCM 471/480 = 98.1%`, `Zigbee 466/480 = 97.1%`, steady `qdrop = 1`, **`ovr = 0`**; earlier sweeps up to `100%` CC2510/BLE).
 
 ### Active Radar & Two-Way Ranging (`radar_init` / `radar_resp`)
 `80 MS/s` Zadoff-Chu `ZC-256`, `355 us` fixed turnaround, single-cycle `nop.n` sled + picosecond (`10 ps` display) ToF math:
@@ -132,15 +132,15 @@ All 22 release LTO ELFs (`cargo xtask build all --tx`) verified via `xtensa-*-el
 | `radar_resp` | `esp32s3` | `0x3FC9_1516` | `0x3FCB_0000` | `125,674 B` | `0` |
 | `cc2510_ping` / `cc2510_pong` | `esp32s3` | `0x3FC9_1A1E` | `0x3FCB_0000` | `124,386 B` | `0` |
 | `scan_rtsa` | `esp32s3` | `0x3FC9_3F72` | `0x3FCB_0000` | `114,830 B` | `0` |
-| `esb_prx` | `esp32s3` | `0x3FC9_521A` | `0x3FCB_0000` | `110,054 B` | `0` |
-| `esb_ptx` | `esp32s3` | `0x3FC9_527E` | `0x3FCB_0000` | `109,954 B` | `0` |
-| `ble_sniffer` | `esp32s3` | `0x3FC9_D34E` | `0x3FCB_0000` | `76,978 B` | `0` |
+| `esb_prx` | `esp32s3` | `0x3FC9_5216` | `0x3FCB_0000` | `110,058 B` | `0` |
+| `esb_ptx` | `esp32s3` | `0x3FC9_527A` | `0x3FCB_0000` | `109,958 B` | `0` |
+| `ble_sniffer` | `esp32s3` | `0x3FC9_D346` | `0x3FCB_0000` | `76,986 B` | `0` |
 | `css_deep_rx` | `esp32s3` | `0x3FCA_3ED2` | `0x3FCB_0000` | `49,454 B` | `0` |
 | `multich_tx` | `esp32s3` | `0x3FCA_5232` | `0x3FCB_0000` | `44,494 B` | `0` |
-| `cc2510_rx` | `esp32s3` | `0x3FCA_B732` | `0x3FCB_0000` | `18,638 B` | `0` |
-| `link_peer` | `esp32s3` | `0x3FCA_C6EA` | `0x3FCB_0000` | `14,614 B` | `0` |
-| `link_node` | `esp32s3` | `0x3FCA_C74A` | `0x3FCB_0000` | `14,518 B` | `0` |
-| `bridge` | `esp32s3` | `0x3FCA_CF12` | `0x3FCB_0000` | `12,526 B` | `0` |
+| `cc2510_rx` | `esp32s3` | `0x3FCA_B72E` | `0x3FCB_0000` | `18,642 B` | `0` |
+| `link_peer` | `esp32s3` | `0x3FCA_C6E2` | `0x3FCB_0000` | `14,622 B` | `0` |
+| `link_node` | `esp32s3` | `0x3FCA_C742` | `0x3FCB_0000` | `14,526 B` | `0` |
+| `bridge` | `esp32s3` | `0x3FCA_CF02` | `0x3FCB_0000` | `12,542 B` | `0` |
 | `ofdm_turbo_rx` | `esp32s3` | `0x3FCA_F0AE` | `0x3FCB_0000` | `3,922 B` | `0` |
-| `ofdm_turbo_tx` | `esp32s3` | `0x3FCA_F246` | `0x3FCB_0000` | `3,514 B` | `0` |
-| `multich_rx` | `esp32s3` | `0x3FCA_F722` | `0x3FCB_0000` | `2,270 B` | `0` |
+| `ofdm_turbo_tx` | `esp32s3` | `0x3FCA_F242` | `0x3FCB_0000` | `3,518 B` | `0` |
+| `multich_rx` | `esp32s3` | `0x3FCA_F71E` | `0x3FCB_0000` | `2,274 B` | `0` |

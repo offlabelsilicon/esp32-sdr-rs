@@ -139,7 +139,6 @@ pub struct BurstExtractor<const MAX_WORDS: usize> {
     noise_ema: u32,
     dc_i: i32,
     dc_q: i32,
-    last_stride: usize,
     seeded: bool,
     in_burst: bool,
     hang_left: u8,
@@ -162,7 +161,6 @@ impl<const MAX_WORDS: usize> BurstExtractor<MAX_WORDS> {
             noise_ema: 0,
             dc_i: 0,
             dc_q: 0,
-            last_stride: 0,
             seeded: false,
             in_burst: false,
             hang_left: 0,
@@ -250,10 +248,6 @@ impl<const MAX_WORDS: usize> BurstExtractor<MAX_WORDS> {
         on_burst: &mut impl FnMut(u32, &[u32]),
     ) {
         let stride = cfg.stride.max(1);
-        if self.last_stride != stride {
-            self.seeded = false;
-            self.last_stride = stride;
-        }
         let mut si = 0i32;
         let mut sq = 0i32;
         for &w in blk.iter().step_by(64) {
@@ -323,11 +317,12 @@ impl<const MAX_WORDS: usize> BurstExtractor<MAX_WORDS> {
         } else {
             // Track quiet DC offset and noise floor on idle blocks. Use symmetric `>> 4`
             // tracking around the steady-state noise mean, switching to fast `>> 1`
-            // downward recovery only when `noise_ema > 2 * pwr` (e.g., after seeding
-            // mid-burst under a high-duty TX or stepping RX gain down).
+            // downward recovery only when `noise_ema > 8 * pwr` (+9 dB, unreachable on
+            // normal 64-sample idle variance, while recovering immediately if block 0
+            // seeded inside a loud burst under high-duty TX).
             self.dc_i += (bi - self.dc_i) >> 4;
             self.dc_q += (bq - self.dc_q) >> 4;
-            let shift = if pwr.saturating_mul(2) < self.noise_ema {
+            let shift = if pwr.saturating_mul(8) < self.noise_ema {
                 1
             } else {
                 4
@@ -456,6 +451,29 @@ mod tests {
         assert_eq!(
             false_bursts, 0,
             "noisy idle should not false-trigger BurstExtractor (got {false_bursts})"
+        );
+
+        // Also verify stride=4 (64-sample OFDM burst gate) does not bias noise_ema low.
+        let mut ofdm_ext = BurstExtractor::<4_096>::new();
+        let ofdm_gate = BurstGateConfig {
+            stride: 4,
+            min_peak: 2_048,
+            contrast_num: 5,
+            contrast_den: 2,
+            hang_blocks: 2,
+        };
+        let mut ofdm_false = 0usize;
+        for _ in 0..80 {
+            for slot in &mut chunk {
+                *slot = Sample::new(next_i16(), next_i16()).to_esp_iq10();
+            }
+            ofdm_ext.push_chunk(&chunk, ofdm_gate, |_| {
+                ofdm_false += 1;
+            });
+        }
+        assert_eq!(
+            ofdm_false, 0,
+            "stride=4 OFDM burst gate should not false-trigger on noisy idle (got {ofdm_false})"
         );
     }
 }

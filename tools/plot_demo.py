@@ -738,7 +738,7 @@ def plot_rf_envelope(data: dict[str, Any], out_path: Path) -> None:
             "816-943 us*",
         ),
         (
-            "Nordic ESB 1M\n(1,039-1,105/s, 99.8-99.9%)",
+            "Nordic ESB 1M\n(1,039-1,105/s, 99.3-99.9%)",
             (849.0, 925.0),
             (836.0, 933.0),
             "836-933 us (HEAD: 1,044/s)",
@@ -1385,18 +1385,18 @@ def plot_sram_dma_map(out_path: Path) -> None:
     # Tuple: (binary, current_free_bytes, baseline_ea9a2e0_free_bytes)
     bank0_budget_kib = 160.0
     elf_headroom_b = [
-        ("multich_rx", 2_270, 3_330),
-        ("ofdm_turbo_tx", 3_514, 462),
+        ("multich_rx", 2_274, 3_330),
+        ("ofdm_turbo_tx", 3_518, 462),
         ("ofdm_turbo_rx", 3_922, 898),
-        ("bridge", 12_526, 13_678),
-        ("link_node", 14_518, 1_982),
-        ("link_peer", 14_614, 2_062),
-        ("cc2510_rx", 18_638, 19_714),
+        ("bridge", 12_542, 13_678),
+        ("link_node", 14_526, 1_982),
+        ("link_peer", 14_622, 2_062),
+        ("cc2510_rx", 18_642, 19_714),
         ("multich_tx", 44_494, 7_778),
         ("css_deep_rx", 49_454, 2_574),
-        ("ble_sniffer", 76_978, 77_122),
-        ("esb_ptx", 109_954, 109_958),
-        ("esb_prx", 110_054, 110_058),
+        ("ble_sniffer", 76_986, 77_122),
+        ("esb_ptx", 109_958, 109_958),
+        ("esb_prx", 110_058, 110_058),
         ("scan_rtsa", 114_830, 119_774),
         ("cc2510_ping / pong", 124_386, 117_086),
         ("radar_resp", 125_674, 125_706),
@@ -1560,8 +1560,8 @@ def plot_ota_before_after(out_path: Path) -> None:
     style_axes(ax)
     tp_rows = [
         ("CSS SF10\n(fps)", 2.5, 11.4),
-        ("link SACK 64Q\n(kbps)", 38.0, 88.0),
-        ("link SACK 16Q\n(kbps)", 38.5, 88.0),
+        ("link SACK 64Q\n(kbps)", 35.0, 86.4),
+        ("link SACK 16Q\n(kbps)", 44.0, 88.8),
         ("TURBO-10M\n(RTT/s)", 1293.0, 2514.0),
         ("OFDM-64Q Turbo\n(kbps)", 314.0, 370.0),
         ("Nordic ESB\n(ack/s, HEAD)", 1051.0, 1044.0),
@@ -1620,7 +1620,7 @@ def plot_ota_before_after(out_path: Path) -> None:
     # --- Panel b: Packet Delivery / ACK Rate (Before vs. After, incl. paired A/B dips) ---
     ax = axes[0, 1]
     style_axes(ax)
-    # Paired A/B means for link_node tiers (ea9a2e0 vs HEAD, 5-6 rounds each) + full sweeps.
+    # Paired A/B means for link_node tiers (ea9a2e0 vs post-fix HEAD, 13-14 rounds) + full sweeps.
     pdr_rows = [
         ("Zigbee 111-127 B", 0.0, 100.0, False),
         ("FDM BLE ch39", 19.3, 99.3, False),
@@ -1629,10 +1629,10 @@ def plot_ota_before_after(out_path: Path) -> None:
         ("link CSS-SF7 (A/B)", 32.0, 80.0, False),
         ("TURBO-10M PDR", 77.7, 95.1, False),
         ("Nordic ESB ACK", 99.8, 99.9, False),
-        ("link OFDM-16Q (A/B)", 87.1, 81.6, True),
-        ("link OFDM-QPSK (A/B)", 80.9, 77.8, True),
-        ("link OFDM-64Q (A/B)", 76.6, 68.3, True),
-        ("link CSS-SF8 (A/B)", 32.5, 27.1, True),
+        ("link OFDM-QPSK", 80.9, 87.2, False),
+        ("link OFDM-16Q", 82.5, 83.8, False),
+        ("link OFDM-64Q", 75.7, 74.3, True),
+        ("link CSS-SF8", 32.5, 26.9, True),
     ]
     y = np.arange(len(pdr_rows))
     h = 0.37
@@ -1654,7 +1654,7 @@ def plot_ota_before_after(out_path: Path) -> None:
         color=aft_cols,
         edgecolor="#0F172A",
         linewidth=0.4,
-        label="After (amber = A/B dip/var)",
+        label="After (amber = variance)",
         zorder=3,
     )
     for idx, (_lbl, bef, aft, is_dip) in enumerate(pdr_rows):
@@ -1690,7 +1690,7 @@ def plot_ota_before_after(out_path: Path) -> None:
     ax.legend(
         loc="lower right", frameon=True, facecolor="#FFFFFF", edgecolor=BADGE_EDGE, fontsize=6.9
     )
-    add_panel_title(ax, "b", "Packet Delivery Rate (Gains & Open A/B Dips)")
+    add_panel_title(ax, "b", "Packet Delivery Rate (Before vs. After)")
 
     # --- Panel c: Stall, Drop & Latency Reductions (Before = 100% vs. After Residual) ---
     ax = axes[1, 0]
@@ -1953,8 +1953,8 @@ def plot_sdr_link_adaptive(data: dict[str, Any], out_path: Path) -> None:
         ("MSK-4M\n(dual-core SACK)", 385.0, None, "360-410k (pk 463k)", AMBER),
         ("OFDM-64QAM\n(dual-core SACK+HARQ)", 370.0, 314.0, "345-394k (99-100% ACK)", TEAL),
         ("OFDM-16QAM\n(dual-core SACK)", 316.0, None, "296-337k (99.5-100%)", TEAL),
-        ("OFDM-16QAM\n(single-core SACK)", 94.0, 44.0, "86-105k (2.14x)", NAVY),
-        ("OFDM-64QAM\n(single-core SACK)", 83.0, 35.0, "62-115k (2.37x)", NAVY),
+        ("OFDM-16QAM\n(single-core SACK)", 88.8, 44.0, "58-125k (2.02x)", NAVY),
+        ("OFDM-64QAM\n(single-core SACK)", 86.4, 35.0, "64-116k (2.47x)", NAVY),
     ]
     y = np.arange(len(rows))
     h = 0.34

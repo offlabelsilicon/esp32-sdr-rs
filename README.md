@@ -7,7 +7,7 @@ A **modular, bare-metal `#![no_std]` Rust software-defined radio (SDR) framework
 - **22 bare-metal apps & Python host bridge (`firmware/src/bin/`, `tools/`)** — Standalone binaries covering standard 2.4 GHz / DECT protocols, a custom adaptive encrypted link (`sdr-link`), simultaneous 4-protocol FDM, active radar, wideband RTSA, and a COBS+CRC16 host RPC bridge.
 
 > **Transparency & Provenance**
-> Built iteratively with AI assistance on top of published community reverse-engineering of the ESP32/ESP32-S3 radio front-end (see [Credits](#credits--upstream-research)). Every DSP crate is unit-tested on host, and live figures in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) come from physical ESP32-S3 and ESP32 silicon—including open single-core dips and compile-only paths.
+> Built iteratively with AI assistance on top of published community reverse-engineering of the ESP32/ESP32-S3 radio front-end (see [Credits](#credits--upstream-research)). Every DSP crate is unit-tested on host, and live figures in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) come from physical ESP32-S3 and ESP32 silicon—including single-core variance and compile-only paths.
 
 ![Live over-the-air ESP32-S3 signal gallery](docs/plots/waveforms_4panel.png)
 *Live over-the-air `2,475 MHz` captures on `ESP32-S3-N8R2` (tracked in `docs/ota_silicon_data.json`, reproduced by `cargo xtask demo --plot`): 64-QAM OFDM constellation (`22.3 dB` MER), sub-noise CSS SF10 dechirp peak, 4-protocol fixed-LO FDM spectrum, and `80 MS/s` Zadoff-Chu indoor CIR.*
@@ -21,7 +21,7 @@ A **modular, bare-metal `#![no_std]` Rust software-defined radio (SDR) framework
 | **Custom Adaptive Encrypted Link** | [`sdr-link`](crates/sdr-link) | ESP32-S3 (RX/TX) | Adaptive 8-tier negotiated `MCS 0–7` (13 PHY tiers incl. `css-deep` to `-17.2 dB`), AES-128-CCM, SACK, HARQ, CSA *(see below)* |
 | **IEEE 802.15.4 / Zigbee** | [`sdr-zigbee`](crates/sdr-zigbee) | ESP32-S3 (RX/TX) | `250 kbps` O-QPSK DSSS + Imm-ACK; **`100%`** (`36/36`) across full `22–127 B` MTU (`2.56–5.90 ms` min RTT) |
 | **Bluetooth Low Energy** | [`sdr-ble`](crates/sdr-ble) | ESP32-S3 (RX/TX) | `LE 1M / 2M` advertising sniffer & beaconing (`ch 37/38/39`, CRC-24 + AD parsing) |
-| **Nordic ESB (`nRF24`)** | [`sdr-esb`](crates/sdr-esb) | S3 (RX/TX), ESP32 (RX) | `1 Mbps` 2-GFSK + Auto-ACK + HID parser (**`1,039–1,105 ack/s`**, `99.8–99.9%` ACK on S3) |
+| **Nordic ESB (`nRF24`)** | [`sdr-esb`](crates/sdr-esb) | S3 (RX/TX), ESP32 (RX) | `1 Mbps` 2-GFSK + Auto-ACK + HID parser (**`1,039–1,105 ack/s`**, `99.3–99.9%` ACK on S3) |
 | **TI CC2510 / RF4** | [`sdr-cc2510`](crates/sdr-cc2510) | ESP32-S3 (RX/TX) | `250 kbps – 10 Mbps` GFSK/MSK (`99.9%` PDR @ `1M`; **`2,457–2,571 RTT/s`**, **`290 us`** min RTT @ native `40 MS/s` `10M`) |
 | **ETSI DECT** | [`sdr-dect`](crates/sdr-dect) | ESP32 (RX), S3 (LO lock) | `1.88–1.90 GHz` GFSK A-field receiver (**`938` CRC-OK / 15 s**, `0` drops on classic ESP32; strictly RX-only) |
 | **4-Protocol Fixed-LO FDM** | `multich-rx/tx` | ESP32-S3 (RX/TX) | Zero-hop simultaneous decode of CC2510 + `sdr-link` CCM + Zigbee + BLE (**`96.9–100%`** across all 4, `0` steady ovr) |
@@ -46,7 +46,7 @@ Beyond standard radios, `esp32-sdr-rs` ships **`sdr-link`** — a custom PHY + M
 *Left: `sdr-link` 13-tier Pareto frontier (`-16.2 dB` to `+20.5 dB`). Right: bidirectional protocol RTT latency before (`ea9a2e0`) vs. current build.*
 
 ![Live silicon before vs. after comparison across ESP32-S3 and classic ESP32](docs/plots/ota_before_after.png)
-*Live silicon comparison (`ea9a2e0` baseline vs. current build): throughput speedups, delivery rates (including honest single-core A/B dips), stall/latency reductions, and native `40 MS/s` `CC2510 TURBO-10M` progression. Full tables, medians/ranges, and ELF audits live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md); silicon register details live in [docs/HARDWARE_NOTES.md](docs/HARDWARE_NOTES.md).*
+*Live silicon comparison (`ea9a2e0` baseline vs. current build): throughput speedups, delivery rates (including single-core variance), stall/latency reductions, and native `40 MS/s` `CC2510 TURBO-10M` progression. Full tables, medians/ranges, and ELF audits live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md); silicon register details live in [docs/HARDWARE_NOTES.md](docs/HARDWARE_NOTES.md).*
 
 ---
 
