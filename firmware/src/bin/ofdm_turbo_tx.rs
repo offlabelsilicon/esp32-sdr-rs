@@ -66,7 +66,7 @@ fn fill_turbo_payload(pay: &mut [u8], seq: u16, slot: u8) {
 #[allow(clippy::too_many_lines)]
 #[esp_hal::main]
 fn main() -> ! {
-    let mut ctx = init_app(BootConfig::telemetry("ofdm-turbo-tx", 2_475_000, Some(50)));
+    let mut ctx = init_app(BootConfig::telemetry("ofdm-turbo-tx", 2_475_000, Some(37)));
     warn_example_key(&mut ctx.uart);
     let (mut prod, mut cons) = TX_DAC_Q.split();
 

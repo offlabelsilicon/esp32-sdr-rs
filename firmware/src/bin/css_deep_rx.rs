@@ -112,7 +112,7 @@ fn deep_profile() -> CssDeepProfile {
 #[esp_hal::main]
 #[allow(clippy::too_many_lines)]
 fn main() -> ! {
-    let mut ctx = init_app(BootConfig::telemetry("css-deep-rx", 2_475_000, Some(10)));
+    let mut ctx = init_app(BootConfig::telemetry("css-deep-rx", 2_475_000, Some(66)));
     warn_example_key(&mut ctx.uart);
     let (mut prod, mut cons) = CHIP_Q.split();
 
@@ -163,7 +163,7 @@ fn main() -> ! {
         })
         .expect("start Core 1 CSS-Deep DSP");
 
-    let gains = [10u8, 5, 2, 1];
+    let gains = [66u8, 73, 85, 100];
     let mut gain_idx: usize = 0;
     let _ = ctx.radio.set_rx_gain_pct(Some(gains[0]));
     let mut last_gain_step = Instant::now();

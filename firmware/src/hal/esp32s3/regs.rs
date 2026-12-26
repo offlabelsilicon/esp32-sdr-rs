@@ -24,6 +24,8 @@ pub(crate) const RUN: u32 = 1 << 31;
 pub(crate) const TRIGGER: u32 = 1 << 19;
 pub(crate) const DONE: u32 = 1 << 18;
 pub(crate) const CIRCULAR: u32 = (1 << 17) | (1 << 14);
+/// `DUMP_CTRL` bit 15 selects `40.000 MS/s` when bit 16 (`RATE_16M`) is clear.
+pub(crate) const RATE_40M: u32 = 1 << 15;
 pub(crate) const RATE_16M: u32 = 1 << 16;
 #[cfg(feature = "tx")]
 pub(crate) const TX_RATE_80M: u32 = 1 << 15;
@@ -31,6 +33,18 @@ pub(crate) const SOURCE: usize = 0x6003_3D90;
 pub(crate) const RECEIVED: u32 = 0x000C_2040;
 pub(crate) const MEMORY_USE: usize = 0x600C_101C;
 pub(crate) const GAIN: usize = 0x6001_C02C;
+pub(crate) const AGC_CTRL_REG: usize = 0x6001_C01C;
+pub(crate) const AGC_DISABLE_REG: usize = 0x6001_C034;
+pub(crate) const AGC_RX_FORCE_REG: usize = 0x6001_C080;
+pub(crate) const PBUS_STATUS_REG: usize = 0x6000_6110;
+pub(crate) const NOISE_FLOOR_REG: usize = 0x6001_C050;
+pub(crate) const RSSI_REG: usize = 0x6001_C06C;
+pub(crate) const RX_SAT_REG: usize = 0x6001_C08C;
+/// RF/LNA PBUS readback register (`bits 17:9` = `0x180 | rf`).
+pub(crate) const PBUS_RF_GAIN_REG: usize = 0x6000_6118;
+/// Baseband fine-gain PBUS readback register (`bits 26:18` = `bb 0..511`).
+pub(crate) const PBUS_BB_GAIN_REG: usize = 0x6000_611C;
+pub(crate) const IQ_CORR_REG: usize = 0x6000_607C;
 
 pub(crate) const BB_ENABLE_REG: usize = 0x6002_600C;
 pub(crate) const FE_WIDTH_REG: usize = 0x6000_6100;

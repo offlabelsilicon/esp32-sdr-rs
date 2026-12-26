@@ -24,11 +24,11 @@ static ZB_EP: ConstStaticCell<ZigbeeEndpoint> = ConstStaticCell::new(ZigbeeEndpo
 
 #[esp_hal::main]
 fn main() -> ! {
-    let mut ctx = init_app(BootConfig::telemetry("zigbee-peer", 2_475_000, Some(35)));
+    let mut ctx = init_app(BootConfig::telemetry("zigbee-peer", 2_475_000, Some(48)));
 
     let mut cfg = ZigbeeEndpointConfig::default_ch26(PAN_ID, LOCAL_ADDR);
     cfg.channel = 25; // 2475 MHz (clear ISM channel above Wi-Fi ch 11)
-    cfg.rx_gain_pct = Some(35);
+    cfg.rx_gain_pct = Some(48);
     cfg.tx_amp = 144;
     cfg.auto_ack = cfg!(feature = "tx");
 

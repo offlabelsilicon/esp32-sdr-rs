@@ -65,7 +65,7 @@ fn mix_add_dac(dac: &[u32], dphi: u32, acc_i: &mut [i16], acc_q: &mut [i16]) {
 #[esp_hal::main]
 #[allow(clippy::too_many_lines)]
 fn main() -> ! {
-    let mut ctx = init_app(BootConfig::telemetry("multich-tx", 2_475_000, Some(45)));
+    let mut ctx = init_app(BootConfig::telemetry("multich-tx", 2_475_000, Some(40)));
     warn_example_key(&mut ctx.uart);
     ctx.radio.set_tx_wideband(true);
 

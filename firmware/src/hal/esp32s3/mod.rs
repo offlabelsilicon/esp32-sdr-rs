@@ -6,22 +6,27 @@
 //! and `NoModem` (GPL-3.0).
 
 mod regs;
+mod rf_ctrl;
 mod rf_pll;
 mod rx_dma;
 #[cfg(feature = "tx")]
 mod tx_dma;
 
-use esp_hal::delay::Delay;
+#[cfg(feature = "tx")]
+pub use rf_ctrl::TxIqCal;
+pub use rf_ctrl::{RX_GAIN_INDEX_MAX, RfDiag};
+
 use esp_hal::time::{Duration, Instant};
 use esp_phy::PhyInitGuard;
 use sdr_core::{Radio, RadioCaps, Sample, SampleTime, StreamingRadio};
 
 pub use regs::{BANK0, clock_16m, now_ccount};
 #[cfg(feature = "tx")]
-use regs::{BANK1, BANK1_BIT, MEMORY_USE, RUN, TX_CONTROL, poll_done_now_iram, trigger_tx_at};
 use regs::{
-    DUMP_MAX, GAIN, peek, phy_wifi_enable_set, poke, power_on, rom, set_chanfreq,
-    set_rf_freq_offset, stop_tx_tone,
+    BANK1, BANK1_BIT, MEMORY_USE, RUN, TX_CONTROL, poke, poll_done_now_iram, trigger_tx_at,
+};
+use regs::{
+    DUMP_MAX, I2C_BB_FILTER, IQ_CORR_REG, analog_read, peek, phy_wifi_enable_set, power_on,
 };
 
 /// Errors returned by the ESP32-S3 bare-metal radio HAL.
@@ -40,6 +45,12 @@ pub struct SocRadio {
     _phy: PhyInitGuard<'static>,
     pub(crate) freq_khz: u32,
     pub(crate) held_gain: u32,
+    pub(crate) rx_wideband: bool,
+    pub(crate) rx_filter_saved: [[u8; 2]; 2],
+    pub(crate) rx_iq_saved: u32,
+    pub(crate) agc_saved: Option<[u32; 4]>,
+    #[cfg(feature = "tx")]
+    pub(crate) tx_iq_saved: u32,
     pub(crate) tx_filt_saved: Option<(u8, u8)>,
     pub(crate) pll_cache: rf_pll::PllHopCache,
 }
@@ -69,10 +80,21 @@ impl SocRadio {
         // SAFETY: `esp-phy` is initialized and single-threaded at boot.
         unsafe { phy_wifi_enable_set(1) };
 
+        let rx_filter_saved = [
+            [analog_read(I2C_BB_FILTER, 4), analog_read(I2C_BB_FILTER, 5)],
+            [analog_read(I2C_BB_FILTER, 6), analog_read(I2C_BB_FILTER, 7)],
+        ];
+        let iq_saved = peek(IQ_CORR_REG);
         let mut radio = Self {
             _phy: phy,
             freq_khz: 0,
             held_gain: 0,
+            rx_wideband: false,
+            rx_filter_saved,
+            rx_iq_saved: iq_saved,
+            agc_saved: None,
+            #[cfg(feature = "tx")]
+            tx_iq_saved: iq_saved,
             tx_filt_saved: None,
             pll_cache: rf_pll::PllHopCache::new(),
         };
@@ -101,40 +123,19 @@ impl Radio for SocRadio {
     }
 
     fn tune_khz(&mut self, freq_khz: u32) -> Result<(), Self::Error> {
-        if !(1_842_000..=2_790_000).contains(&freq_khz) {
-            return Err(RadioError::OutOfRange);
-        }
-        if self.freq_khz == freq_khz {
-            return Ok(());
-        }
-        let mhz = (freq_khz + 500) / 1000;
-        let rem_khz = (freq_khz as i32) - ((mhz as i32) * 1000);
-        // SAFETY: `esp-phy` is initialized and single-threaded.
-        unsafe {
-            set_chanfreq(2412, 0);
-            set_rf_freq_offset(0, mhz, rem_khz);
-            stop_tx_tone(1);
-        }
-        rom::work_mode();
-        rom::transmitter_off();
-        rom::receiver(true);
-        rom::receive_clock(true);
-        Delay::new().delay_micros(3_000);
-        self.pll_cache.invalidate_active();
-        self.freq_khz = freq_khz;
-        Ok(())
+        self.tune_rom_khz(freq_khz)
     }
 
     fn set_rx_gain_pct(&mut self, pct: Option<u8>) -> Result<(), Self::Error> {
-        self.held_gain = match pct {
-            None => 0,
+        match pct {
+            None => self.release_manual_rx_gain(),
             Some(p) => {
-                // ESP32-S3 gain register is attenuation (0 = max gain, 60 = min gain).
-                let atten = 60u32.saturating_sub((u32::from(p.min(100)) * 60) / 100);
-                (atten << 24) | (0b11 << 22)
+                // Silicon-verified ESP32-S3 gain index: 0 = min gain, 82 = max gain (~1 dB/step),
+                // matching classic ESP32 polarity (`0%` = minimum, `100%` = maximum).
+                let idx = ((u32::from(p.min(100)) * u32::from(RX_GAIN_INDEX_MAX) + 50) / 100) as u8;
+                self.set_rx_gain_index(idx)?;
             }
-        };
-        poke(GAIN, (peek(GAIN) & 0x003F_FFFF) | self.held_gain);
+        }
         Ok(())
     }
 

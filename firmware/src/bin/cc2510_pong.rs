@@ -1,7 +1,7 @@
-//! `ESP32-S3` `80 MS/s` `10.0 Mbps` (`CC2510 TURBO-10M`) RTT PONG responder.
+//! `ESP32-S3` `40 MS/s` `10.0 Mbps` (`CC2510 TURBO-10M`) RTT PONG responder.
 //!
-//! Runs gapless `80.000 MS/s` circular RX with an IRAM strided energy scanner on
-//! channel 75 (`2,475 MHz`) and immediately replies to pings from `cc2510_ping`.
+//! Runs gapless `40.000 MS/s` (`RATE_40M`) circular RX with an IRAM strided energy scanner
+//! on channel 75 (`2,475 MHz`) and immediately replies to pings from `cc2510_ping`.
 
 #![no_std]
 #![no_main]
@@ -21,23 +21,23 @@ use static_cell::ConstStaticCell;
 const PING_ADDR: u8 = 0x50;
 const PONG_ADDR: u8 = 0x52;
 
-// 4-byte TURBO-10M frame = 19 air bytes = 152 bits * 8 samples/bit = 1,216 samples (15.2 us @ 80 MS/s).
-const FRAME_WORDS_80M: usize = 19 * 8 * 8;
-const BURST_BUF_WORDS: usize = 2_048;
-const RX_CHUNK_WORDS_80M: usize = 2_048;
-const MIN_DEMOD_WORDS: usize = FRAME_WORDS_80M - 128;
+// 4-byte TURBO-10M frame = 19 air bytes = 152 bits * 4 samples/bit = 608 samples (15.2 us @ 40 MS/s).
+const FRAME_WORDS_40M: usize = 19 * 8 * 4;
+const BURST_BUF_WORDS: usize = 1_024;
+const RX_CHUNK_WORDS_40M: usize = 512;
+const MIN_DEMOD_WORDS: usize = FRAME_WORDS_40M - 64;
 
 static SEAM: ConstStaticCell<[u32; BURST_BUF_WORDS]> = ConstStaticCell::new([0; BURST_BUF_WORDS]);
 static CC_SCRATCH: ConstStaticCell<Cc2510Scratch> = ConstStaticCell::new(Cc2510Scratch::new());
 
 #[esp_hal::ram]
-fn find_burst_span_80m_iram(raw: &[u32], thr_sq: i32) -> Option<(usize, usize)> {
+fn find_burst_span_40m_iram(raw: &[u32], thr_sq: i32) -> Option<(usize, usize)> {
     let n = raw.len();
     if n < 8 {
         return None;
     }
-    let stride = if n >= 64 { 32 } else { 8 };
-    let min_hits = if n >= 64 { 2 } else { 1 };
+    let stride = if n >= 32 { 16 } else { 4 };
+    let min_hits = if n >= 32 { 2 } else { 1 };
     let mut si = 0i32;
     let mut sq = 0i32;
     let step = (n >> 4).max(1);
@@ -71,7 +71,7 @@ fn find_burst_span_80m_iram(raw: &[u32], thr_sq: i32) -> Option<(usize, usize)> 
         i += stride;
     }
     if hits >= min_hits {
-        Some((first.saturating_sub(128), (last + 160).min(n)))
+        Some((first.saturating_sub(64), (last + 80).min(n)))
     } else {
         None
     }
@@ -85,16 +85,16 @@ fn wait_for_ping(
     ovrs: &mut u32,
 ) -> Option<(u32, Instant, u64, i16)> {
     const THR_SQ: i32 = 3_600;
-    const TARGET_ACC_WORDS: usize = FRAME_WORDS_80M + 384;
+    const TARGET_ACC_WORDS: usize = FRAME_WORDS_40M + 192;
 
     let mut pending: Option<(u32, Instant, u64, i16)> = None;
     let mut acc_len = 0usize;
-    radio.stream_gapless_80m_ccount(RX_CHUNK_WORDS_80M, |_, raw, ovr| {
+    radio.stream_gapless_40m_ccount(RX_CHUNK_WORDS_40M, |_, raw, ovr| {
         if ovr {
             *ovrs = ovrs.wrapping_add(1);
             acc_len = 0;
         }
-        let span = find_burst_span_80m_iram(raw, THR_SQ);
+        let span = find_burst_span_40m_iram(raw, THR_SQ);
         let rx_done = Instant::now();
         let mut try_demod = |win: &[u32]| -> Option<(u32, Instant, u64, i16)> {
             let mut found = None;
@@ -117,12 +117,12 @@ fn wait_for_ping(
 
         if acc_len > 0 {
             let take = span
-                .map_or(raw.len().min(256), |(_, hi)| hi)
+                .map_or(raw.len().min(128), |(_, hi)| hi)
                 .min(raw.len())
                 .min(BURST_BUF_WORDS - acc_len);
             seam[acc_len..acc_len + take].copy_from_slice(&raw[..take]);
             acc_len += take;
-            let burst_ended = span.is_none_or(|(_, hi)| hi + 64 < raw.len());
+            let burst_ended = span.is_none_or(|(_, hi)| hi + 32 < raw.len());
             if burst_ended || acc_len >= TARGET_ACC_WORDS {
                 if acc_len >= MIN_DEMOD_WORDS {
                     pending = try_demod(&seam[..acc_len]);
@@ -131,7 +131,7 @@ fn wait_for_ping(
             }
         } else if let Some((lo, hi)) = span {
             let hi_cap = hi.min(lo + BURST_BUF_WORDS);
-            let reaches_end = hi_cap + 64 >= raw.len();
+            let reaches_end = hi_cap + 32 >= raw.len();
             if !reaches_end && hi_cap - lo >= MIN_DEMOD_WORDS {
                 pending = try_demod(&raw[lo..hi_cap]);
             } else if reaches_end {
@@ -147,7 +147,7 @@ fn wait_for_ping(
 
 #[esp_hal::main]
 fn main() -> ! {
-    let mut ctx = init_app(BootConfig::telemetry("cc2510-pong", 2_475_000, Some(50)));
+    let mut ctx = init_app(BootConfig::telemetry("cc2510-pong", 2_475_000, Some(37)));
     ctx.radio.set_rx_wideband_40m(true, 0);
     ctx.radio.set_tx_wideband(true);
     let seam = SEAM.take();
@@ -156,7 +156,7 @@ fn main() -> ! {
 
     let _ = writeln!(
         ctx.uart,
-        "[cc2510-pong] 80 MS/s 10.0 Mbps TURBO-10M RTT responder active (ch 75 / 2475 MHz)"
+        "[cc2510-pong] 40 MS/s 10.0 Mbps TURBO-10M RTT responder active (ch 75 / 2475 MHz)"
     );
 
     let mut replies: u32 = 0;
@@ -180,7 +180,7 @@ fn main() -> ! {
             let t_tx = Instant::now();
             if ctx
                 .radio
-                .transmit_dac_80m_in_place(None, |bank| {
+                .transmit_dac_in_place(None, |bank| {
                     modulate_40msps_dac_iq10_with(
                         Esp32S3Pie,
                         Cc2510Profile::Turbo10m,

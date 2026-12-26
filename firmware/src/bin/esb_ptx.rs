@@ -66,7 +66,7 @@ fn wait_for_esb_ack(
 
 #[esp_hal::main]
 fn main() -> ! {
-    let mut ctx = init_app(BootConfig::telemetry("esb-ptx", 2_424_000, Some(50)));
+    let mut ctx = init_app(BootConfig::telemetry("esb-ptx", 2_424_000, Some(37)));
     ctx.radio.set_tx_wideband(true);
     let extractor = EXTRACTOR.take();
     let scratch = SCRATCH.take();

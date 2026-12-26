@@ -119,27 +119,35 @@ mod ota_dump {
 /// on-center `2 MHz`-wide `Zigbee` (`0 MHz`, first null at `4 MHz` passes `> 85%` of
 /// O-QPSK power) from off-center 3-protocol FDM bursts (`-5 / +1 / +5 MHz`).
 fn is_baseband_zigbee(raw: &[u32]) -> bool {
-    // 16-point DC estimate across the 1,024-word chunk so static LO leakage never trips the gate.
+    let win = &raw[..raw.len().min(1_024)];
+    if win.len() < 256 {
+        return false;
+    }
+    // Slice-length-invariant DC estimate so chunks > 1,024 words never inflate `mi`/`mq`
+    // and self-trigger false Zigbee classification.
     let mut dci = 0i32;
     let mut dcq = 0i32;
+    let mut dc_cnt = 0i32;
     let mut dc_idx = 0usize;
-    while dc_idx < raw.len() {
-        let smp = Sample::from_esp_iq10(raw[dc_idx]);
+    while dc_idx < win.len() {
+        let smp = Sample::from_esp_iq10(win[dc_idx]);
         dci += i32::from(smp.re);
         dcq += i32::from(smp.im);
+        dc_cnt += 1;
         dc_idx += 64;
     }
-    let mi = dci >> 4;
-    let mq = dcq >> 4;
+    let mi = dci / dc_cnt.max(1);
+    let mq = dcq / dc_cnt.max(1);
 
     let mut bb_pwr = 0u32;
     let mut tot_pwr = 0u32;
+    let mut blk_cnt = 0u32;
     let mut blk_idx = 0usize;
-    while blk_idx + 3 < raw.len() {
+    while blk_idx + 3 < win.len() {
         let mut sr = 0i32;
         let mut si = 0i32;
         for tap in 0..4usize {
-            let smp = Sample::from_esp_iq10(raw[blk_idx + tap]);
+            let smp = Sample::from_esp_iq10(win[blk_idx + tap]);
             let re = i32::from(smp.re) - mi;
             let im = i32::from(smp.im) - mq;
             sr += re;
@@ -149,15 +157,19 @@ fn is_baseband_zigbee(raw: &[u32]) -> bool {
         let br = sr >> 2;
         let bi = si >> 2;
         bb_pwr = bb_pwr.saturating_add(((br * br + bi * bi) as u32) << 2);
+        blk_cnt += 1;
         blk_idx += 32;
     }
-    bb_pwr > 80_000 && bb_pwr.saturating_mul(10) > tot_pwr.saturating_mul(6)
+    // On-center Zigbee O-QPSK concentrates >85% of AC power in the 4-tap baseband
+    // boxcar, whereas the 3-carrier FDM burst (-5/+1/+5 MHz) sits below ~55%.
+    bb_pwr > blk_cnt.saturating_mul(2_500)
+        && bb_pwr.saturating_mul(100) > tot_pwr.saturating_mul(78)
 }
 
 #[esp_hal::main]
 #[allow(clippy::too_many_lines)]
 fn main() -> ! {
-    let mut ctx = init_app(BootConfig::telemetry("multich-rx", 2_475_000, Some(45)));
+    let mut ctx = init_app(BootConfig::telemetry("multich-rx", 2_475_000, Some(40)));
     warn_example_key(&mut ctx.uart);
     let (mut prod, mut cons) = WB_Q.split();
 

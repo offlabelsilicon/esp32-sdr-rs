@@ -199,7 +199,7 @@ fn rx_wait_frame(
 #[allow(clippy::too_many_lines)]
 #[esp_hal::main]
 fn main() -> ! {
-    let mut ctx = init_app(BootConfig::telemetry("link-peer", 2_475_000, Some(50)));
+    let mut ctx = init_app(BootConfig::telemetry("link-peer", 2_475_000, Some(37)));
     warn_example_key(&mut ctx.uart);
     ctx.radio.set_tx_wideband(true);
 

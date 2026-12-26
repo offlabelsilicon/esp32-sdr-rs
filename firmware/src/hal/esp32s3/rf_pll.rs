@@ -5,15 +5,32 @@ use esp_hal::delay::Delay;
 use sdr_core::{LoMode, LoPlan, plan_esp32s3_lo};
 
 use super::regs::{
-    BB_ENABLE_REG, CKGEN_5_6_BIT, FE_WIDTH_REG, GAIN, I2C_BB_FILTER, I2C_CKGEN, I2C_RFPLL, I2C_SDM,
-    RFPLL_OWNER_REG, analog_read, analog_write, analog_write_bits, peek, poke, rom,
-    set_rf_freq_offset,
+    BB_ENABLE_REG, CKGEN_5_6_BIT, FE_WIDTH_REG, I2C_BB_FILTER, I2C_CKGEN, I2C_RFPLL, I2C_SDM,
+    RFPLL_OWNER_REG, analog_read, analog_write, analog_write_bits, peek, poke, rom, set_chanfreq,
+    set_rf_freq_offset, stop_tx_tone,
 };
 #[cfg(feature = "tx")]
-use super::regs::{BOTH_OFF, FRONT, MODE, g_phyFuns};
+use super::regs::{BOTH_OFF, FRONT, GAIN, MODE, g_phyFuns};
 use super::{RadioError, SocRadio};
 
 const PLL_CACHE_SLOTS: usize = 16;
+/// Settling time required after changing the `CKGEN` 5/6 divider bit (`0x65:0[4]`).
+const CKGEN_SETTLE_US: u32 = 3_000;
+
+#[inline]
+fn ckgen_is_five_sixths() -> bool {
+    (analog_read(I2C_CKGEN, 0) & CKGEN_5_6_BIT) != 0
+}
+
+fn restore_direct_tune_state(previous_ckgen: bool, previous_manual: u8, previous_owner: u32) {
+    let ckgen = if previous_ckgen { CKGEN_5_6_BIT } else { 0 };
+    analog_write_bits(I2C_CKGEN, 0, CKGEN_5_6_BIT, ckgen);
+    analog_write_bits(I2C_RFPLL, 11, 0x40, previous_manual);
+    poke(
+        RFPLL_OWNER_REG,
+        (peek(RFPLL_OWNER_REG) & !(1 << 25)) | previous_owner,
+    );
+}
 
 #[derive(Clone, Copy)]
 struct PllCacheEntry {
@@ -88,6 +105,30 @@ impl PllHopCache {
 }
 
 impl SocRadio {
+    /// Marks the cached PLL/frequency state invalid after a failed or partially
+    /// applied tune so the next tune cannot early-return on stale state.
+    fn invalidate_tune_state(&mut self) {
+        self.freq_khz = 0;
+        self.pll_cache.invalidate_active();
+    }
+
+    /// Ensures the `CKGEN` 5/6 divider matches `five_sixths`, waiting for the
+    /// analog clock to settle and checking readback when changed.
+    fn ensure_ckgen(&mut self, five_sixths: bool) -> Result<bool, RadioError> {
+        let want = if five_sixths { CKGEN_5_6_BIT } else { 0 };
+        if (analog_read(I2C_CKGEN, 0) & CKGEN_5_6_BIT) == want {
+            self.pll_cache.active_five_sixths = Some(five_sixths);
+            return Ok(false);
+        }
+        analog_write_bits(I2C_CKGEN, 0, CKGEN_5_6_BIT, want);
+        Delay::new().delay_micros(CKGEN_SETTLE_US);
+        if (analog_read(I2C_CKGEN, 0) & CKGEN_5_6_BIT) != want {
+            return Err(RadioError::CaptureTimeout);
+        }
+        self.pll_cache.active_five_sixths = Some(five_sixths);
+        Ok(true)
+    }
+
     /// Switches the `ESP32-S3` analog RX baseband filter bank between `20 MHz`
     /// (`enable = false`, regs `4/5`) and wide-open `40 MHz` (`enable = true`,
     /// regs `6/7`, `filter_code = 0` = widest exposed passband, `±35 MHz` usable
@@ -97,6 +138,7 @@ impl SocRadio {
     /// are programmed before pulsing the baseband enable edge so the silicon latches
     /// the `40 MHz` analog RC bank cleanly.
     pub fn set_rx_wideband_40m(&mut self, enable: bool, filter_code: u8) {
+        self.rx_wideband = enable;
         let fe_bits = if enable { 0x0012_0000 } else { 0 };
         let bb_bits = if enable { 0x4 } else { 0 };
         poke(FE_WIDTH_REG, (peek(FE_WIDTH_REG) & !0x003F_0000) | fe_bits);
@@ -117,7 +159,7 @@ impl SocRadio {
         rom::transmitter_off();
         rom::receiver(true);
         rom::receive_clock(true);
-        poke(GAIN, (peek(GAIN) & 0x003F_FFFF) | self.held_gain);
+        self.refresh_rx_gain();
     }
 
     /// Opens (`enable = true`) or restores (`enable = false`) the `ESP32-S3` TX analog
@@ -208,16 +250,16 @@ impl SocRadio {
                 && self.pll_cache.active_cap == Some(entry.mid_cap)
                 && self.pll_cache.active_five_sixths == Some(five_sixths)
             {
+                if let Err(err) = self.ensure_ckgen(five_sixths) {
+                    self.invalidate_tune_state();
+                    return Err(err);
+                }
+                self.refresh_rx_gain();
                 return Ok(plan);
             }
-            if self.pll_cache.active_five_sixths != Some(five_sixths) {
-                let ckgen_val = if five_sixths { CKGEN_5_6_BIT } else { 0 };
-                analog_write_bits(I2C_CKGEN, 0, CKGEN_5_6_BIT, ckgen_val);
-                self.pll_cache.active_five_sixths = Some(five_sixths);
-            }
+            poke(RFPLL_OWNER_REG, peek(RFPLL_OWNER_REG) | (1 << 25));
             if self.pll_cache.active_cap != Some(entry.mid_cap) {
                 let cap = u32::from(entry.mid_cap);
-                poke(RFPLL_OWNER_REG, peek(RFPLL_OWNER_REG) | (1 << 25));
                 analog_write(I2C_RFPLL, 1, cap as u8);
                 analog_write_bits(I2C_RFPLL, 2, 0x10, ((cap >> 8) << 4) as u8);
                 analog_write_bits(I2C_RFPLL, 11, 0x40, 0x40);
@@ -229,10 +271,14 @@ impl SocRadio {
             analog_write(I2C_SDM, 4, (word >> 8) as u8);
             analog_write(I2C_SDM, 5, word as u8);
             analog_write(I2C_SDM, 0, 0x17);
+            if let Err(err) = self.ensure_ckgen(five_sixths) {
+                self.invalidate_tune_state();
+                return Err(err);
+            }
             if settle_us > 0 {
                 Delay::new().delay_micros(settle_us);
             }
-            poke(GAIN, (peek(GAIN) & 0x003F_FFFF) | self.held_gain);
+            self.refresh_rx_gain();
             self.freq_khz = plan.lo_hz / 1_000;
             return Ok(plan);
         }
@@ -253,6 +299,9 @@ impl SocRadio {
         let plan = plan_esp32s3_lo(lo_hz, mode).ok_or(RadioError::OutOfRange)?;
         let word = plan.sdm_word;
         let delay = Delay::new();
+        let previous_ckgen = ckgen_is_five_sixths();
+        let previous_manual = analog_read(I2C_RFPLL, 11) & 0x40;
+        let previous_owner = peek(RFPLL_OWNER_REG) & (1 << 25);
 
         // Always calibrate the VCO in normal conversion mode, then switch CKGEN afterward.
         analog_write_bits(I2C_CKGEN, 0, CKGEN_5_6_BIT, 0);
@@ -279,6 +328,8 @@ impl SocRadio {
             }
         }
         if !cal_done {
+            restore_direct_tune_state(previous_ckgen, previous_manual, previous_owner);
+            self.invalidate_tune_state();
             return Err(RadioError::CaptureTimeout);
         }
         delay.delay_micros(5);
@@ -323,7 +374,8 @@ impl SocRadio {
         if best_len == 0 {
             analog_write(I2C_RFPLL, 1, cap_lo);
             analog_write_bits(I2C_RFPLL, 2, 0x10, cap_hi);
-            analog_write_bits(I2C_RFPLL, 11, 0x40, 0);
+            restore_direct_tune_state(previous_ckgen, previous_manual, previous_owner);
+            self.invalidate_tune_state();
             return Err(RadioError::CaptureTimeout);
         }
 
@@ -332,17 +384,17 @@ impl SocRadio {
         analog_write_bits(I2C_RFPLL, 2, 0x10, ((mid_cap >> 8) << 4) as u8);
         analog_write_bits(I2C_RFPLL, 11, 0x40, 0x40);
 
-        let ckgen_val = if plan.mode == LoMode::FiveSixths {
-            CKGEN_5_6_BIT
-        } else {
-            0
+        let changed = match self.ensure_ckgen(plan.mode == LoMode::FiveSixths) {
+            Ok(changed) => changed,
+            Err(err) => {
+                self.invalidate_tune_state();
+                return Err(err);
+            }
         };
-        analog_write_bits(I2C_CKGEN, 0, CKGEN_5_6_BIT, ckgen_val);
-        delay.delay_micros(1_000);
-        if (analog_read(I2C_CKGEN, 0) & CKGEN_5_6_BIT) != ckgen_val {
-            return Err(RadioError::CaptureTimeout);
+        if !changed {
+            delay.delay_micros(1_000);
         }
-        poke(GAIN, (peek(GAIN) & 0x003F_FFFF) | self.held_gain);
+        self.refresh_rx_gain();
         self.freq_khz = plan.lo_hz / 1_000;
         Ok((plan, mid_cap as u16))
     }
@@ -365,23 +417,98 @@ impl SocRadio {
         Ok(plan)
     }
 
+    /// Trait [`sdr_core::Radio::tune_khz`] implementation: selects the `5/6` LO
+    /// divider automatically below `2,210 MHz`, clears the divider while ROM tuning,
+    /// re-applies a latched `40 MHz` RX filter bank, and refreshes the held gain.
+    pub(crate) fn tune_rom_khz(&mut self, freq_khz: u32) -> Result<(), RadioError> {
+        let target_hz = freq_khz.saturating_mul(1_000);
+        let plan = plan_esp32s3_lo(target_hz, LoMode::Auto).ok_or(RadioError::OutOfRange)?;
+        let five_sixths = plan.mode == LoMode::FiveSixths;
+        if self.freq_khz == freq_khz && ckgen_is_five_sixths() == five_sixths {
+            return Ok(());
+        }
+        let active_filter = if self.rx_wideband {
+            Some(self.active_rx_filter_codes())
+        } else {
+            None
+        };
+        if ckgen_is_five_sixths() {
+            analog_write_bits(I2C_CKGEN, 0, CKGEN_5_6_BIT, 0);
+        }
+        let pll_khz = if five_sixths {
+            ((u64::from(freq_khz) * 6 + 2) / 5) as u32
+        } else {
+            freq_khz
+        };
+        let mhz = pll_khz / 1_000;
+        let rem_khz = (pll_khz % 1_000) as i32;
+        // SAFETY: `esp-phy` is initialized and single-threaded.
+        unsafe {
+            set_chanfreq(2412, 0);
+            set_rf_freq_offset(0, mhz, rem_khz);
+            stop_tx_tone(1);
+        }
+        rom::work_mode();
+        rom::transmitter_off();
+        rom::receiver(true);
+        rom::receive_clock(true);
+        Delay::new().delay_micros(3_000);
+        if let Some((i_code, q_code)) = active_filter {
+            self.set_rx_wideband_40m(true, i_code);
+            if i_code != q_code {
+                self.set_rx_filter_codes(i_code, q_code);
+            }
+        }
+        if let Err(err) = self.ensure_ckgen(five_sixths) {
+            self.invalidate_tune_state();
+            return Err(err);
+        }
+        self.refresh_rx_gain();
+        self.pll_cache.invalidate_active();
+        self.freq_khz = freq_khz;
+        Ok(())
+    }
+
     /// Fast fractional-N PLL retune (`set_rf_freq_offset` ROM completes lock in `~603 us`/hop)
     /// for 83-bin ISM spectrum scanning and channel hopping once RX baseband is active.
     ///
+    /// Automatically handles the `5/6` LO divider below `2,210 MHz` and clears stale
+    /// `5/6` divider state before normal-mode retunes.
+    ///
     /// # Errors
-    /// Returns [`RadioError::OutOfRange`] outside `1842..=2790 MHz`.
+    /// Returns [`RadioError::OutOfRange`] outside `1842..=2790 MHz` or
+    /// [`RadioError::CaptureTimeout`] if the `5/6` divider readback fails.
     pub fn fast_tune_khz(&mut self, freq_khz: u32) -> Result<(), RadioError> {
-        if !(1_842_000..=2_790_000).contains(&freq_khz) {
-            return Err(RadioError::OutOfRange);
+        let target_hz = freq_khz.saturating_mul(1_000);
+        let plan = plan_esp32s3_lo(target_hz, LoMode::Auto).ok_or(RadioError::OutOfRange)?;
+        let five_sixths = plan.mode == LoMode::FiveSixths;
+        let was_five_sixths = ckgen_is_five_sixths();
+        if was_five_sixths {
+            analog_write_bits(I2C_CKGEN, 0, CKGEN_5_6_BIT, 0);
         }
-        let mhz = (freq_khz + 500) / 1000;
-        let rem_khz = (freq_khz as i32) - ((mhz as i32) * 1000);
+        let pll_khz = if five_sixths {
+            ((u64::from(freq_khz) * 6 + 2) / 5) as u32
+        } else {
+            freq_khz
+        };
+        let mhz = pll_khz / 1_000;
+        let rem_khz = (pll_khz % 1_000) as i32;
         // SAFETY: `esp-phy` is initialized and single-threaded; RX path is already active.
         unsafe {
+            if five_sixths {
+                set_chanfreq(2412, 0);
+            }
             set_rf_freq_offset(0, mhz, rem_khz);
         }
+        if let Err(err) = self.ensure_ckgen(five_sixths) {
+            self.invalidate_tune_state();
+            return Err(err);
+        }
+        if was_five_sixths && !five_sixths {
+            Delay::new().delay_micros(CKGEN_SETTLE_US);
+        }
         self.pll_cache.invalidate_active();
-        poke(GAIN, (peek(GAIN) & 0x003F_FFFF) | self.held_gain);
+        self.refresh_rx_gain();
         self.freq_khz = freq_khz;
         Ok(())
     }
@@ -390,6 +517,12 @@ impl SocRadio {
     #[cfg(feature = "tx")]
     pub fn hold_transmitter(&self, on: bool) {
         const TAKE_OVER: usize = 188 / 4;
+        // Clear the tone-generator mux bit (`0x60006040[18]`) so DAC SRAM samples
+        // reach the mixer cleanly without CW/tone-generator bleed.
+        const TX_TONE_CTRL: usize = 0x6000_6040;
+        if on {
+            poke(TX_TONE_CTRL, peek(TX_TONE_CTRL) & !(1 << 18));
+        }
         poke(MODE, peek(MODE) & !0x3000);
         poke(FRONT, (peek(FRONT) & !(1 << 1)) | (u32::from(on) << 1));
         let front = peek(FRONT);

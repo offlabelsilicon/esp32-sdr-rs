@@ -35,7 +35,7 @@ static TX_DAC: ConstStaticCell<[u32; RADAR_PING_DAC_80M]> =
 #[allow(clippy::too_many_lines)]
 #[esp_hal::main]
 fn main() -> ! {
-    let mut ctx = init_app(BootConfig::telemetry("radar-init", 2_475_000, Some(35)));
+    let mut ctx = init_app(BootConfig::telemetry("radar-init", 2_475_000, Some(48)));
     ctx.radio.set_rx_wideband_40m(true, 0);
     ctx.radio.set_tx_wideband(true);
 

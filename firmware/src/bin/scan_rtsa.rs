@@ -222,7 +222,7 @@ fn run_dsp_microbench(uart: &mut Uart<'_, esp_hal::Blocking>) {
 
 #[esp_hal::main]
 fn main() -> ! {
-    let mut ctx = init_app(BootConfig::telemetry("scan-rtsa", 2_406_000, Some(50)));
+    let mut ctx = init_app(BootConfig::telemetry("scan-rtsa", 2_406_000, Some(37)));
     run_dsp_microbench(&mut ctx.uart);
 
     // Self-test 5/6 LO divider (EU DECT Ch0 = 1897.344 MHz) & direct SDM lock on 2441 MHz.

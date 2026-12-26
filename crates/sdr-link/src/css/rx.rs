@@ -615,7 +615,7 @@ impl<const RING_CHIPS: usize> CssModem<RING_CHIPS> {
                 RxPhase::MeasureCfo { .. } | RxPhase::MeasureTiming { .. } => hdr_pace,
                 RxPhase::DecodePayload if state.expected_syms == 0 => hdr_pace,
                 // Pace at `M / 2` chips/symbol so `DecodePayload` drains any SFD/CFO
-                // lookback at 2x real-time while staying below 128 us/chunk on PIE.
+                // lookback at 2x real-time across both `FULL_RATE` and constrained pacing.
                 RxPhase::DecodePayload => m >> 1,
             };
 

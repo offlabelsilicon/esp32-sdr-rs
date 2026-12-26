@@ -17,7 +17,7 @@ use sdr_cc2510::{
 
 #[esp_hal::main]
 fn main() -> ! {
-    let mut ctx = init_app(BootConfig::telemetry("cc2510-tx", 2_475_000, Some(50)));
+    let mut ctx = init_app(BootConfig::telemetry("cc2510-tx", 2_475_000, Some(37)));
     ctx.radio.set_tx_wideband(true);
     let mut air = [0u8; MAX_AIR_BYTES];
 

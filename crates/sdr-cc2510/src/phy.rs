@@ -35,15 +35,16 @@ pub enum Cc2510Profile {
     Turbo2m,
     /// 4,000 kbps MSK / TURBO-4M (`±1.0 MHz` dev, `16 MS/s` raw, 4 sps).
     Turbo4m,
-    /// 10,000 kbps wideband MSK / TURBO-10M (`±2.5 MHz` dev, `80 MS/s -> 40 MS/s`, 4 sps).
+    /// 10,000 kbps wideband MSK / TURBO-10M (`±2.5 MHz` dev, native `40 MS/s` RX & TX, 4 sps).
     Turbo10m,
     /// 20,000 kbps wideband MSK / TURBO-20M (`±5.0 MHz` dev, `80 MS/s` raw, 4 sps).
     Turbo20m,
 }
 
 impl Cc2510Profile {
-    /// Returns `(rx_decim, rx_sps, tx_sps, tx_dphi)` for the profile's native DAC rate
-    /// (`40 MS/s` for `Gfsk250k..=Turbo4m`; `80 MS/s` for `Turbo10m` and `Turbo20m`).
+    /// Returns `(rx_decim, rx_sps, tx_sps, tx_dphi)` for the profile's native DAC/ADC rate
+    /// (`40 MS/s` TX for `Gfsk250k..=Turbo10m`, `80 MS/s` TX for `Turbo20m`; `16 MS/s` RX for
+    /// `Gfsk250k..=Turbo4m`, `40 MS/s` RX for `Turbo10m`, `80 MS/s` RX for `Turbo20m`).
     pub(crate) const fn params(self) -> (usize, usize, usize, u32) {
         match self {
             // 2^32 * 126_953 / 40_000_000 = 13_631_477
@@ -56,20 +57,34 @@ impl Cc2510Profile {
             Self::Turbo2m => (2, 4, 20, 53_687_091),
             // 2^32 * 1_000_000 / 40_000_000 = 107_374_182
             Self::Turbo4m => (1, 4, 10, 107_374_182),
-            // 2^32 * 2_500_000 / 80_000_000 = 134_217_728 (exact quarter-turn at 8 sps)
-            Self::Turbo10m => (2, 4, 8, 0x0800_0000),
-            // 2^32 * 5_000_000 / 80_000_000 = 268_435_456 (exact quarter-turn at 4 sps)
-            Self::Turbo20m => (1, 4, 4, 0x1000_0000),
+            // 2^32 * 2.5M / 40M = 2^32 * 5M / 80M = 268_435_456 (exact quarter-turn at 4 sps)
+            Self::Turbo10m | Self::Turbo20m => (1, 4, 4, 0x1000_0000),
         }
+    }
+
+    /// Returns `true` when this profile uses the `40.000 MS/s` wideband ADC clock.
+    #[must_use]
+    pub const fn is_40msps(self) -> bool {
+        matches!(self, Self::Turbo10m)
     }
 
     /// Returns `true` when this profile uses the `80.000 MS/s` wideband ADC/DAC clock.
     #[must_use]
     pub const fn is_80msps(self) -> bool {
-        matches!(self, Self::Turbo10m | Self::Turbo20m)
+        matches!(self, Self::Turbo20m)
     }
 
-    /// Native TX DAC sample rate in Hz (`80_000_000` for `Turbo10m`/`Turbo20m`, `40_000_000` otherwise).
+    /// Native RX ADC sample rate in Hz (`16_000_000`, `40_000_000`, or `80_000_000`).
+    #[must_use]
+    pub const fn rx_sample_rate_hz(self) -> u32 {
+        match self {
+            Self::Turbo20m => 80_000_000,
+            Self::Turbo10m => 40_000_000,
+            _ => 16_000_000,
+        }
+    }
+
+    /// Native TX DAC sample rate in Hz (`80_000_000` for `Turbo20m`, `40_000_000` otherwise).
     #[must_use]
     pub const fn tx_sample_rate_hz(self) -> u32 {
         if self.is_80msps() {
@@ -396,7 +411,7 @@ fn demod_fm_slice_with<A: DspAccel>(
         return 0;
     }
     let thr = accel.fm_threshold_q12(&scratch.fm[..fm_n]);
-    let base_khz = if profile.is_80msps() { 80_000 } else { 16_000 };
+    let base_khz = (profile.rx_sample_rate_hz() / 1_000) as usize;
     let fs_khz = (base_khz / decim) as i32;
     let cfo_khz = ((i32::from(thr) * (fs_khz / 2)) / 4096) as i16;
     let sync32 = (u32::from(sync16) << 16) | u32::from(sync16);
@@ -599,18 +614,22 @@ mod tests {
             assert_eq!(pkt.payload_bytes(), payload);
         }
 
-        // Verify 80 MS/s wideband profiles (1:1 TX->RX sample rate via DAC->RX iq10 remap)
-        // and confirm TxModem::begin_tx reports 80_000_000 Hz.
+        // Verify 40 MS/s (Turbo10m) and 80 MS/s (Turbo20m) wideband profiles (1:1 TX->RX
+        // sample rate via DAC->RX iq10 remap) and confirm native TxModem sample rates.
         let mut dac = std::vec![0u32; 4_096];
         let mut iq10 = std::vec![0u32; 4_096];
-        for profile in [Cc2510Profile::Turbo10m, Cc2510Profile::Turbo20m] {
+        for (profile, expected_rate) in [
+            (Cc2510Profile::Turbo10m, 40_000_000u32),
+            (Cc2510Profile::Turbo20m, 80_000_000u32),
+        ] {
             let prof = Cc2510ModemProfile {
                 phy: profile,
                 sync16: DEFAULT_SYNC16,
                 gate: BurstGateConfig::LOW_LATENCY_ISM,
             };
             let stream = Cc2510Modem.begin_tx(prof, &air[..n_air], 192);
-            assert_eq!(stream.sample_rate_hz(), 80_000_000);
+            assert_eq!(stream.sample_rate_hz(), expected_rate);
+            assert_eq!(profile.rx_sample_rate_hz(), expected_rate);
 
             let n_tx = modulate_40msps_dac_iq10(profile, &air[..n_air], 192, &mut dac);
             iq10.fill(Sample::ZERO.to_esp_iq10());

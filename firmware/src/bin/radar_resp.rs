@@ -62,7 +62,7 @@ fn find_hit_80m_iram(raw: &[u32], dc_i: i32, dc_q: i32, thresh_iq2: u32) -> Opti
 #[allow(clippy::too_many_lines)]
 #[esp_hal::main]
 fn main() -> ! {
-    let mut ctx = init_app(BootConfig::telemetry("radar-resp", 2_475_000, Some(35)));
+    let mut ctx = init_app(BootConfig::telemetry("radar-resp", 2_475_000, Some(48)));
     ctx.radio.set_rx_wideband_40m(true, 0);
     ctx.radio.set_tx_wideband(true);
 

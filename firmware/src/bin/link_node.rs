@@ -413,17 +413,17 @@ fn run_live_csa_hop_demo(
 #[esp_hal::main]
 fn main() -> ! {
     const STAGES: [(Mcs, i16, u8, u32, bool); 8] = [
-        (Mcs::Ofdm64Qam, 320, 50, 30, true),
-        (Mcs::Ofdm16Qam, 320, 50, 30, true),
-        (Mcs::OfdmQpsk, 300, 50, 30, false),
-        (Mcs::Msk4m, 192, 50, 30, false),
-        (Mcs::Msk2m, 192, 50, 30, false),
-        (Mcs::Msk1mFec, 144, 45, 20, false),
-        (Mcs::CssSf7, 64, 25, 10, false),
-        (Mcs::CssSf8, 32, 15, 8, false),
+        (Mcs::Ofdm64Qam, 320, 37, 30, true),
+        (Mcs::Ofdm16Qam, 320, 37, 30, true),
+        (Mcs::OfdmQpsk, 300, 37, 30, false),
+        (Mcs::Msk4m, 192, 37, 30, false),
+        (Mcs::Msk2m, 192, 37, 30, false),
+        (Mcs::Msk1mFec, 144, 40, 20, false),
+        (Mcs::CssSf7, 64, 55, 10, false),
+        (Mcs::CssSf8, 32, 62, 8, false),
     ];
 
-    let mut ctx = init_app(BootConfig::telemetry("link-node", 2_475_000, Some(50)));
+    let mut ctx = init_app(BootConfig::telemetry("link-node", 2_475_000, Some(37)));
     warn_example_key(&mut ctx.uart);
     // Wideband TX filter prevents outer-subcarrier roll-off on 12 MHz OFDM-64QAM and MSK-4M.
     ctx.radio.set_tx_wideband(true);

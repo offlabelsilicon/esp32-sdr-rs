@@ -321,10 +321,18 @@ impl<const MAX_WORDS: usize> BurstExtractor<MAX_WORDS> {
             }
             self.append_block(blk);
         } else {
-            // Track quiet DC offset and noise floor only on confirmed-idle blocks.
+            // Track quiet DC offset and noise floor on idle blocks. Use symmetric `>> 4`
+            // tracking around the steady-state noise mean, switching to fast `>> 1`
+            // downward recovery only when `noise_ema > 2 * pwr` (e.g., after seeding
+            // mid-burst under a high-duty TX or stepping RX gain down).
             self.dc_i += (bi - self.dc_i) >> 4;
             self.dc_q += (bq - self.dc_q) >> 4;
-            let delta = (i64::from(pwr) - i64::from(self.noise_ema)) >> 4;
+            let shift = if pwr.saturating_mul(2) < self.noise_ema {
+                1
+            } else {
+                4
+            };
+            let delta = (i64::from(pwr) - i64::from(self.noise_ema)) >> shift;
             self.noise_ema = (i64::from(self.noise_ema) + delta).max(64) as u32;
             self.preroll.copy_from_slice(blk);
             self.has_preroll = true;
@@ -391,5 +399,63 @@ mod tests {
         }
         assert_eq!(odd_count, 1);
         assert_eq!(odd_len, 7 * 256);
+    }
+
+    #[test]
+    fn burst_extractor_recovers_when_seeded_mid_high_duty_tx() {
+        let mut ext = BurstExtractor::<4_096>::new();
+        let quiet = Sample::new(2, -1).to_esp_iq10();
+        let loud = Sample::new(180, -140).to_esp_iq10();
+
+        // Simulate 60% duty-cycle continuous bursts starting mid-burst on block 0.
+        let mut emitted = 0usize;
+        for _ in 0..8 {
+            let burst_chunk = [loud; 1_536];
+            let gap_chunk = [quiet; 1_024];
+            ext.push_chunk(&burst_chunk, BurstGateConfig::LOW_LATENCY_ISM, |b| {
+                if b.len() >= 1_024 {
+                    emitted += 1;
+                }
+            });
+            ext.push_chunk(&gap_chunk, BurstGateConfig::LOW_LATENCY_ISM, |b| {
+                if b.len() >= 1_024 {
+                    emitted += 1;
+                }
+            });
+        }
+        assert!(
+            emitted >= 6,
+            "expected >= 6 bursts after mid-TX startup, got {emitted}"
+        );
+    }
+
+    #[test]
+    fn burst_extractor_no_false_triggers_on_noisy_idle() {
+        let mut ext = BurstExtractor::<4_096>::new();
+        let mut state: u32 = 0x1357_9BDF;
+        let mut next_i16 = || -> i16 {
+            // Deterministic pseudo-Gaussian idle noise (~sigma = 24 LSB, well above min_peak).
+            let mut acc = 0i32;
+            for _ in 0..4 {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                acc += ((state >> 24) as i32) - 128;
+            }
+            (acc >> 3) as i16
+        };
+
+        let mut false_bursts = 0usize;
+        let mut chunk = [0u32; 1_024];
+        for _ in 0..40 {
+            for slot in &mut chunk {
+                *slot = Sample::new(next_i16(), next_i16()).to_esp_iq10();
+            }
+            ext.push_chunk(&chunk, BurstGateConfig::LOW_LATENCY_ISM, |_| {
+                false_bursts += 1;
+            });
+        }
+        assert_eq!(
+            false_bursts, 0,
+            "noisy idle should not false-trigger BurstExtractor (got {false_bursts})"
+        );
     }
 }
