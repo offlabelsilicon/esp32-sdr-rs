@@ -129,6 +129,7 @@ cargo xtask build scan-rtsa                     # RX-only build
 cargo xtask flash scan-rtsa /dev/ttyUSB0
 cargo xtask build link-modem --tx               # dual-core encrypted NIC (UART @ 4 Mbaud)
 cargo xtask build link-modem --tx --usb-otg     # optional native USB-OTG CDC-ACM transport
+cargo xtask build link-modem --tx --usb-ncm     # driverless USB-OTG CDC-NCM Ethernet NIC (no daemon)
 cargo xtask flash link-modem /dev/ttyUSB0 --tx
 cargo xtask clippy                              # lint host + all firmware feature matrices
 ```
@@ -168,7 +169,7 @@ cargo run --release -p sdr-tun -- \
 | `esb-ptx` | `esp32s3` | `--tx` | Nordic ESB primary transmitter with RTT Auto-ACK measurement |
 | `cc2510-tx` | `esp32s3` | `--tx` | Continuous TI CC2510 packet burst transmitter |
 | `cc2510-ping` / `cc2510-pong` | `esp32s3` | `--tx` | Ultra-low-latency `2M / 4M / 10M` ping-pong RTT benchmark pair |
-| `link-modem` | `esp32s3` | `--tx` | Dual-core adaptive encrypted packet-radio NIC for `sdr-tun` (`4 Mbaud` UART0, `--usb-jtag`, or `--usb-otg`) |
+| `link-modem` | `esp32s3` | `--tx` | Dual-core adaptive encrypted packet-radio NIC (`4 Mbaud` UART0, `--usb-jtag`, `--usb-otg`, or driverless `--usb-ncm`) |
 | `link-node` / `link-peer` | `esp32s3` | `--tx` | Adaptive `sdr-link` `MCS 0–7` encrypted transceiver pair with CSA hopping |
 | `ofdm-turbo-rx` / `ofdm-turbo-tx` | `esp32s3` | `--tx` | High-throughput dual-core SACK engine (`MSK-4M` & `OFDM-16/64QAM` + AES-CCM) |
 | `css-deep-tx` | `esp32s3` | `--tx` | Stepped-amplitude CSS (`SF5–SF10`, default `SF10`) transmitter for sensitivity testing |

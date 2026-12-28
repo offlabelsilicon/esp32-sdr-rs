@@ -64,6 +64,7 @@ cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-featur
 cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,ota-dump --bins -- -D warnings
 cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-jtag --bin bridge -- -D warnings
 cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-otg --bin link_modem -- -D warnings
+cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-ncm --bin link_modem -- -D warnings
 ```
 
 ### Release ELF memory & HW-AES audit (ESP32-S3)

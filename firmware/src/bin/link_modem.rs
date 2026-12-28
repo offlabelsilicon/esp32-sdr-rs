@@ -1,9 +1,10 @@
 //! Dedicated dual-core adaptive packet-radio NIC firmware (`ESP32-S3`).
 //!
 //! Evolves the bare-metal SDK into a native full-duplex wireless network interface
-//! controlled by a host TUN daemon (`sdr-tun`) over a credit-based COBS + CRC-16 stream
-//! (`UART0` @ `921,600` baud by default, or native `USB-Serial-JTAG` with
-//! `--features bridge-usb-jtag`):
+//! controlled either by the host TUN daemon (`sdr-tun`) over COBS + CRC-16 (`UART0` @
+//! `4,000,000` baud default, `--features bridge-usb-jtag`, or `--features bridge-usb-otg`),
+//! or directly as a driverless OS Ethernet NIC via native USB-OTG **CDC-NCM 1.0**
+//! (`--features bridge-usb-ncm`, zero host daemon):
 //! - **Core 0 (PRO CPU):** Real-time `16 MS/s` RF DMA (`BurstRing`) + CCA energy sense +
 //!   non-blocking host serial/USB I/O + `40 MS/s` PIE-modulated TX + fast LO retuning.
 //! - **Core 1 (APP CPU):** [`LinkSession`] (symmetric CSMA, SACK burst coalescing,
@@ -18,29 +19,54 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use esp_hal::system::{CpuControl, Stack};
 use esp_hal::time::{Duration, Instant};
-#[cfg(all(feature = "bridge-usb-jtag", feature = "bridge-usb-otg"))]
-compile_error!("Enable at most one of `bridge-usb-jtag` or `bridge-usb-otg`");
+#[cfg(any(
+    all(feature = "bridge-usb-jtag", feature = "bridge-usb-otg"),
+    all(feature = "bridge-usb-jtag", feature = "bridge-usb-ncm"),
+    all(feature = "bridge-usb-otg", feature = "bridge-usb-ncm"),
+))]
+compile_error!("Enable at most one of `bridge-usb-jtag`, `bridge-usb-otg`, or `bridge-usb-ncm`");
 
-#[cfg(not(any(feature = "bridge-usb-jtag", feature = "bridge-usb-otg")))]
+#[cfg(not(any(
+    feature = "bridge-usb-jtag",
+    feature = "bridge-usb-otg",
+    feature = "bridge-usb-ncm"
+)))]
 use esp_hal::uart::Uart;
 #[cfg(feature = "bridge-usb-jtag")]
 use esp_hal::usb::usb_serial_jtag::{Config as UsbConfig, UsbSerialJtag};
+#[cfg(feature = "bridge-usb-ncm")]
+use esp32_sdr_fw::boot::INSECURE_EXAMPLE_AES128_KEY;
 use esp32_sdr_fw::boot::{BootConfig, init_app};
-#[cfg(not(any(feature = "bridge-usb-jtag", feature = "bridge-usb-otg")))]
+#[cfg(not(any(
+    feature = "bridge-usb-jtag",
+    feature = "bridge-usb-otg",
+    feature = "bridge-usb-ncm"
+)))]
 use esp32_sdr_fw::hal::esp32s3::uart_rx::{
     install_uart0_rx_ring, uart0_rx_drops, uart0_rx_try_pop, uart0_tx_try_write,
 };
+#[cfg(feature = "bridge-usb-ncm")]
+use esp32_sdr_fw::hal::esp32s3::usb_ncm::{USB_NCM_EP_OUT_BUF_LEN, UsbNcmDevice};
 #[cfg(feature = "bridge-usb-otg")]
 use esp32_sdr_fw::hal::esp32s3::usb_otg::{USB_OTG_EP_OUT_BUF_LEN, UsbOtgSerial};
 use esp32_sdr_fw::hal::pie::Esp32S3Pie;
 use esp32_sdr_fw::hal::spsc::{BurstRing, RingGateState, SpscChannel, SpscConsumer, SpscProducer};
 use esp32_sdr_fw::hal::{SharedModemScratch, SocRadio};
+#[cfg(not(feature = "bridge-usb-ncm"))]
 use sdr_bridge::CobsStreamDecoder;
+#[cfg(not(feature = "bridge-usb-ncm"))]
 use sdr_bridge::modem::{
-    MAX_MODEM_RAW_MSG, MAX_MODEM_WIRE_FRAME, ModemConfig, ModemDevMsg, ModemErrCode, ModemHostMsg,
-    ModemStatus, ModemTelemetry, decode_host_msg, encode_dev_msg,
+    MAX_MODEM_RAW_MSG, MAX_MODEM_WIRE_FRAME, ModemDevMsg, ModemHostMsg, decode_host_msg,
+    encode_dev_msg,
+};
+use sdr_bridge::modem::{ModemConfig, ModemErrCode, ModemStatus, ModemTelemetry};
+#[cfg(feature = "bridge-usb-ncm")]
+use sdr_bridge::ncm::{
+    ETH_HDR_LEN, EthL3Action, EthL3Shim, NCM_ETH_MAX_SEGMENT, Ntb16Builder, Ntb16Decoder,
 };
 use sdr_core::dsp::BurstGateConfig;
+#[cfg(feature = "bridge-usb-ncm")]
+use sdr_core::sar::{SAR_HDR_LEN, SarHeader, SarReassembler, decode_sar_batch, is_sar_batch};
 use sdr_core::{DspAccel, Radio, RxMeta, TxModem};
 use sdr_link::{
     AckMode, ChannelPolicy, LinkConfig, LinkFrame, LinkKey, LinkSession, LinkSessionConfig, Mcs,
@@ -48,7 +74,7 @@ use sdr_link::{
     build_msk_air_bytes,
 };
 use static_cell::ConstStaticCell;
-#[cfg(feature = "bridge-usb-otg")]
+#[cfg(any(feature = "bridge-usb-otg", feature = "bridge-usb-ncm"))]
 use static_cell::StaticCell;
 
 /// Static wire-frame capacity (`680 B` -> `646 B` encrypted payload -> fits `1280 B` IP + 6 B SAR
@@ -60,10 +86,10 @@ const MAX_WIRE: usize = 680;
 const TX_SLOTS: usize = 8;
 
 /// Zero-copy RF burst ring depth (`15,104` words = `59 KiB` on UART/JTAG holding two full
-/// `~7,000`-word `MSK-4M`/`OFDM-64QAM` bursts side-by-side; `13,824` words on USB-OTG).
-#[cfg(not(feature = "bridge-usb-otg"))]
+/// `~7,000`-word `MSK-4M`/`OFDM-64QAM` bursts side-by-side; `13,824` words on USB-OTG/NCM).
+#[cfg(not(any(feature = "bridge-usb-otg", feature = "bridge-usb-ncm")))]
 const RX_RING_WORDS: usize = 15_104;
-#[cfg(feature = "bridge-usb-otg")]
+#[cfg(any(feature = "bridge-usb-otg", feature = "bridge-usb-ncm"))]
 const RX_RING_WORDS: usize = 13_824;
 const RX_RING_SLOTS: usize = 8;
 
@@ -107,10 +133,15 @@ const MIN_BURST_WORDS: usize = 1_280;
 
 /// UART0 baud rate for default serial host transport (`4,000,000` baud = `3.2 Mbps` net,
 /// exact `0.000%` divisor on ESP32-S3 `80 MHz / 20` and CH343 `48 MHz / 12`).
-#[cfg(not(any(feature = "bridge-usb-jtag", feature = "bridge-usb-otg")))]
+#[cfg(not(any(
+    feature = "bridge-usb-jtag",
+    feature = "bridge-usb-otg",
+    feature = "bridge-usb-ncm"
+)))]
 const MODEM_UART_BAUD: u32 = 4_000_000;
 
 #[allow(clippy::large_enum_variant)]
+#[cfg_attr(feature = "bridge-usb-ncm", allow(dead_code))]
 enum HostCmdKind {
     Configure(ModemConfig),
     TxFrame,
@@ -151,6 +182,7 @@ struct RadioCmd {
     wire: [u8; MAX_WIRE],
 }
 
+#[cfg_attr(feature = "bridge-usb-ncm", allow(dead_code))]
 enum DevEventKind {
     ConfigAck(ModemStatus),
     RxFrame {
@@ -249,14 +281,24 @@ static RADIO_DONE_SEQ: AtomicU32 = AtomicU32::new(0);
 static RX_OVERRUNS: AtomicU32 = AtomicU32::new(0);
 static RX_RING_DROPS: AtomicU32 = AtomicU32::new(0);
 static SERIAL_RX_DROPS: AtomicU32 = AtomicU32::new(0);
-#[cfg(feature = "bridge-usb-otg")]
+#[cfg(any(feature = "bridge-usb-otg", feature = "bridge-usb-ncm"))]
 static OTG_RX_DROPS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "bridge-usb-ncm")]
+static ACTIVE_MAX_PAYLOAD: AtomicU32 = AtomicU32::new(160);
+#[cfg(feature = "bridge-usb-ncm")]
+static ACTIVE_LINK_BPS: AtomicU32 = AtomicU32::new(400_000);
 #[cfg(feature = "bridge-usb-otg")]
 static USB_OTG_EP_BUF: ConstStaticCell<[u8; USB_OTG_EP_OUT_BUF_LEN]> =
     ConstStaticCell::new([0u8; USB_OTG_EP_OUT_BUF_LEN]);
 #[cfg(feature = "bridge-usb-otg")]
 static USB_OTG_CELL: StaticCell<UsbOtgSerial<'static>> = StaticCell::new();
+#[cfg(feature = "bridge-usb-ncm")]
+static USB_NCM_EP_BUF: ConstStaticCell<[u8; USB_NCM_EP_OUT_BUF_LEN]> =
+    ConstStaticCell::new([0u8; USB_NCM_EP_OUT_BUF_LEN]);
+#[cfg(feature = "bridge-usb-ncm")]
+static USB_NCM_CELL: StaticCell<UsbNcmDevice<'static>> = StaticCell::new();
 
+#[cfg(not(feature = "bridge-usb-ncm"))]
 struct HostSerial<'d> {
     #[cfg(not(any(feature = "bridge-usb-jtag", feature = "bridge-usb-otg")))]
     uart: Uart<'d, esp_hal::Blocking>,
@@ -266,6 +308,7 @@ struct HostSerial<'d> {
     otg: &'d mut UsbOtgSerial<'static>,
 }
 
+#[cfg(not(feature = "bridge-usb-ncm"))]
 impl HostSerial<'_> {
     #[allow(clippy::unused_self)] // Used when `bridge-usb-otg` feature is enabled.
     #[inline]
@@ -328,6 +371,7 @@ impl HostSerial<'_> {
     }
 }
 
+#[cfg(not(feature = "bridge-usb-ncm"))]
 struct HostIoState {
     decoder: CobsStreamDecoder<MAX_MODEM_WIRE_FRAME>,
     rx_raw: [u8; MAX_MODEM_RAW_MSG],
@@ -336,6 +380,7 @@ struct HostIoState {
     tx_len: usize,
 }
 
+#[cfg(not(feature = "bridge-usb-ncm"))]
 impl HostIoState {
     const fn new() -> Self {
         Self {
@@ -444,7 +489,228 @@ impl HostIoState {
     }
 }
 
+#[cfg(not(feature = "bridge-usb-ncm"))]
 static HOST_IO_CELL: ConstStaticCell<HostIoState> = ConstStaticCell::new(HostIoState::new());
+
+/// On-chip CDC-NCM Ethernet ↔ Layer-3 SAR state (lives in static `.bss`, zero stack bloat).
+#[cfg(feature = "bridge-usb-ncm")]
+struct NcmHostIo {
+    shim: EthL3Shim,
+    reasm: SarReassembler<1_300, 2, 21>,
+    tx_ip_buf: [u8; 1_300],
+    tx_ip_len: usize,
+    tx_ip_off: usize,
+    tx_msg_id: u16,
+    rx_ntb_dg_skip: usize,
+    local_reply: [u8; 96],
+    local_reply_len: usize,
+    eth_scratch: [u8; 1_300 + ETH_HDR_LEN],
+    sar_frag_buf: [u8; MAX_WIRE],
+}
+
+#[cfg(feature = "bridge-usb-ncm")]
+impl NcmHostIo {
+    const fn new() -> Self {
+        Self {
+            shim: EthL3Shim::from_base_mac([0x02, 0x53, 0x44, 0x52, 0x00, 0x01]),
+            reasm: SarReassembler::new(2_500),
+            tx_ip_buf: [0; 1_300],
+            tx_ip_len: 0,
+            tx_ip_off: 0,
+            tx_msg_id: 1,
+            rx_ntb_dg_skip: 0,
+            local_reply: [0; 96],
+            local_reply_len: 0,
+            eth_scratch: [0; 1_300 + ETH_HDR_LEN],
+            sar_frag_buf: [0; MAX_WIRE],
+        }
+    }
+
+    fn flush_tx_ip(&mut self, host_prod: &mut SpscProducer<'_, HostCmd, 8>) {
+        while self.tx_ip_off < self.tx_ip_len && host_prod.has_space() {
+            let max_pay = (ACTIVE_MAX_PAYLOAD.load(Ordering::Relaxed) as usize)
+                .clamp(SAR_HDR_LEN + 8, MAX_WIRE);
+            let max_chunk = max_pay - SAR_HDR_LEN;
+            let take = (self.tx_ip_len - self.tx_ip_off).min(max_chunk);
+            let hdr = SarHeader {
+                msg_id: self.tx_msg_id,
+                offset: self.tx_ip_off as u16,
+                total_len: self.tx_ip_len as u16,
+            };
+            hdr.encode_into(&mut self.sar_frag_buf);
+            self.sar_frag_buf[SAR_HDR_LEN..SAR_HDR_LEN + take]
+                .copy_from_slice(&self.tx_ip_buf[self.tx_ip_off..self.tx_ip_off + take]);
+            if push_host_cmd(
+                host_prod,
+                HostCmdKind::TxFrame,
+                &self.sar_frag_buf[..SAR_HDR_LEN + take],
+            ) {
+                self.tx_ip_off += take;
+            } else {
+                break;
+            }
+        }
+        if self.tx_ip_off >= self.tx_ip_len {
+            self.tx_ip_len = 0;
+            self.tx_ip_off = 0;
+        }
+    }
+
+    fn pump_rx_ntb(
+        &mut self,
+        ncm: &mut UsbNcmDevice<'_>,
+        host_prod: &mut SpscProducer<'_, HostCmd, 8>,
+    ) {
+        if self.tx_ip_len != 0 || self.local_reply_len != 0 {
+            return;
+        }
+        let mut release = false;
+        if let Some(raw_ntb) = ncm.rx_ntb() {
+            if let Some(mut dec) = Ntb16Decoder::new(raw_ntb) {
+                let mut idx = 0usize;
+                let mut paused = false;
+                while let Some(eth) = dec.next_datagram() {
+                    if idx < self.rx_ntb_dg_skip {
+                        idx += 1;
+                        continue;
+                    }
+                    idx += 1;
+                    match self.shim.handle_tx_eth(eth, &mut self.local_reply) {
+                        EthL3Action::ForwardIp(ip) if ip.len() <= self.tx_ip_buf.len() => {
+                            let max_pay = (ACTIVE_MAX_PAYLOAD.load(Ordering::Relaxed) as usize)
+                                .clamp(SAR_HDR_LEN + 8, MAX_WIRE);
+                            self.tx_msg_id = self.tx_msg_id.wrapping_add(1);
+                            if ip.len() + SAR_HDR_LEN <= max_pay && host_prod.has_space() {
+                                let hdr = SarHeader {
+                                    msg_id: self.tx_msg_id,
+                                    offset: 0,
+                                    total_len: ip.len() as u16,
+                                };
+                                hdr.encode_into(&mut self.sar_frag_buf);
+                                self.sar_frag_buf[SAR_HDR_LEN..SAR_HDR_LEN + ip.len()]
+                                    .copy_from_slice(ip);
+                                if push_host_cmd(
+                                    host_prod,
+                                    HostCmdKind::TxFrame,
+                                    &self.sar_frag_buf[..SAR_HDR_LEN + ip.len()],
+                                ) {
+                                    continue;
+                                }
+                            }
+                            self.tx_ip_buf[..ip.len()].copy_from_slice(ip);
+                            self.tx_ip_len = ip.len();
+                            self.tx_ip_off = 0;
+                            self.flush_tx_ip(host_prod);
+                            if self.tx_ip_len > 0 {
+                                self.rx_ntb_dg_skip = idx;
+                                paused = true;
+                                break;
+                            }
+                        }
+                        EthL3Action::LocalReply(n) => {
+                            self.local_reply_len = n;
+                            self.rx_ntb_dg_skip = idx;
+                            paused = true;
+                            break;
+                        }
+                        EthL3Action::ForwardIp(_) | EthL3Action::Drop => {}
+                    }
+                }
+                if !paused {
+                    self.rx_ntb_dg_skip = 0;
+                    release = true;
+                }
+            } else {
+                self.rx_ntb_dg_skip = 0;
+                release = true;
+            }
+        }
+        if release {
+            ncm.release_rx_ntb();
+        }
+    }
+
+    fn pump_tx_ntb(
+        &mut self,
+        ncm: &mut UsbNcmDevice<'_>,
+        dev_cons: &mut SpscConsumer<'_, DevEvent, 4>,
+        now_ms: u32,
+    ) {
+        if !ncm.tx_ready() || (self.local_reply_len == 0 && !dev_cons.is_ready()) {
+            return;
+        }
+        let mut commit_len = 0usize;
+        if let Some((ntb_buf, max_sz, seq)) = ncm.tx_ntb_mut()
+            && let Some(mut builder) = Ntb16Builder::new(ntb_buf, max_sz, seq)
+        {
+            if self.local_reply_len > 0
+                && builder.try_push(&self.local_reply[..self.local_reply_len])
+            {
+                self.local_reply_len = 0;
+            }
+            // Keep >= 16 datagram slots free before popping another `dev_cons` frame so a
+            // full 15-packet `SAR_BATCH` from an `sdr-tun` peer can never overflow the NTB.
+            while builder.remaining_slots() >= 16 && builder.can_fit(NCM_ETH_MAX_SEGMENT as usize) {
+                let popped = dev_cons.try_consume(|ev| {
+                    if let DevEventKind::RxFrame { .. } = ev.kind {
+                        let pay = &ev.data[..usize::from(ev.len)];
+                        if is_sar_batch(pay) {
+                            decode_sar_batch(pay, |ip| {
+                                if let Some(elen) = self.shim.wrap_rx_ip(ip, &mut self.eth_scratch)
+                                {
+                                    let _ = builder.try_push(&self.eth_scratch[..elen]);
+                                }
+                            });
+                        } else if let Some(ip_len) = self.reasm.push_fragment(
+                            0,
+                            pay,
+                            now_ms,
+                            &mut self.eth_scratch[ETH_HDR_LEN..],
+                        ) {
+                            let ver = self.eth_scratch[ETH_HDR_LEN] >> 4;
+                            let etype: Option<u16> = match ver {
+                                4 if ip_len >= 20 => Some(0x0800),
+                                6 if ip_len >= 40 => Some(0x86DD),
+                                _ => None,
+                            };
+                            if let Some(et) = etype {
+                                self.eth_scratch[0..6].copy_from_slice(&self.shim.host_mac);
+                                self.eth_scratch[6..12].copy_from_slice(&self.shim.peer_mac);
+                                self.eth_scratch[12..14].copy_from_slice(&et.to_be_bytes());
+                                let _ = builder.try_push(&self.eth_scratch[..ETH_HDR_LEN + ip_len]);
+                            }
+                        }
+                    }
+                });
+                if !popped {
+                    break;
+                }
+            }
+            commit_len = builder.finish();
+        }
+        if commit_len > 0 {
+            ncm.commit_tx_ntb(commit_len);
+        }
+    }
+
+    fn pump(
+        &mut self,
+        ncm: &mut UsbNcmDevice<'_>,
+        host_prod: &mut SpscProducer<'_, HostCmd, 8>,
+        dev_cons: &mut SpscConsumer<'_, DevEvent, 4>,
+        now_ms: u32,
+    ) {
+        ncm.poll();
+        ncm.set_link_speed_bps(ACTIVE_LINK_BPS.load(Ordering::Relaxed));
+        OTG_RX_DROPS.store(ncm.rx_drops(), Ordering::Relaxed);
+        self.flush_tx_ip(host_prod);
+        self.pump_rx_ntb(ncm, host_prod);
+        self.pump_tx_ntb(ncm, dev_cons, now_ms);
+    }
+}
+
+#[cfg(feature = "bridge-usb-ncm")]
+static NCM_IO_CELL: ConstStaticCell<NcmHostIo> = ConstStaticCell::new(NcmHostIo::new());
 
 fn gate_for_mcs(mcs: Mcs, net_id: u16) -> BurstGateConfig {
     if mcs.is_ofdm() {
@@ -534,11 +800,15 @@ fn make_modem_telemetry(
     host_tx_accepted: u32,
 ) -> ModemTelemetry {
     let t = session.telemetry();
-    #[cfg(not(any(feature = "bridge-usb-jtag", feature = "bridge-usb-otg")))]
+    #[cfg(not(any(
+        feature = "bridge-usb-jtag",
+        feature = "bridge-usb-otg",
+        feature = "bridge-usb-ncm"
+    )))]
     let hw_drops = uart0_rx_drops();
     #[cfg(feature = "bridge-usb-jtag")]
     let hw_drops = 0u32;
-    #[cfg(feature = "bridge-usb-otg")]
+    #[cfg(any(feature = "bridge-usb-otg", feature = "bridge-usb-ncm"))]
     let hw_drops = OTG_RX_DROPS.load(Ordering::Relaxed);
     ModemTelemetry {
         current_mcs: t.current_mcs.as_u8(),
@@ -604,14 +874,30 @@ fn tx_wire_frame(
 #[esp_hal::main]
 fn main() -> ! {
     let mut ctx = init_app(BootConfig {
-        app_name: "link-modem",
+        app_name: if cfg!(feature = "bridge-usb-ncm") {
+            "link-modem-ncm"
+        } else {
+            "link-modem"
+        },
         freq_khz: 2_475_000,
         rx_gain_pct: Some(sdr_core::DEFAULT_RX_GAIN_PCT),
-        #[cfg(not(any(feature = "bridge-usb-jtag", feature = "bridge-usb-otg")))]
+        #[cfg(not(any(
+            feature = "bridge-usb-jtag",
+            feature = "bridge-usb-otg",
+            feature = "bridge-usb-ncm"
+        )))]
         uart_baud: MODEM_UART_BAUD,
-        #[cfg(any(feature = "bridge-usb-jtag", feature = "bridge-usb-otg"))]
+        #[cfg(any(
+            feature = "bridge-usb-jtag",
+            feature = "bridge-usb-otg",
+            feature = "bridge-usb-ncm"
+        ))]
         uart_baud: 115_200,
-        enable_uart_rx: !cfg!(any(feature = "bridge-usb-jtag", feature = "bridge-usb-otg")),
+        enable_uart_rx: !cfg!(any(
+            feature = "bridge-usb-jtag",
+            feature = "bridge-usb-otg",
+            feature = "bridge-usb-ncm"
+        )),
     });
 
     ctx.radio.set_tx_wideband(true);
@@ -633,7 +919,55 @@ fn main() -> ! {
         ));
         HostSerial { otg }
     };
-    #[cfg(not(any(feature = "bridge-usb-jtag", feature = "bridge-usb-otg")))]
+    #[cfg(feature = "bridge-usb-ncm")]
+    let (ncm, ncm_shim, ncm_boot_cfg) = {
+        let _ = ctx.uart;
+        let base_mac_slice = esp_hal::efuse::base_mac_address();
+        let raw = base_mac_slice.as_bytes();
+        let base_mac = [raw[0], raw[1], raw[2], raw[3], raw[4], raw[5]];
+        let shim = EthL3Shim::from_base_mac(base_mac);
+        let raw_addr = u16::from_be_bytes([base_mac[4], base_mac[5]]);
+        let node_addr = if raw_addr == 0x0000 || raw_addr == sdr_link::BROADCAST_ADDR {
+            0x0001
+        } else {
+            raw_addr
+        };
+        let ep_buf = USB_NCM_EP_BUF.take();
+        let dev = USB_NCM_CELL.init(UsbNcmDevice::new(
+            ctx.usb_fs, ctx.gpio20, ctx.gpio19, ep_buf, &shim,
+        ));
+        // Seed a fresh 31-bit TRNG epoch per boot (`1..=0x7FFF_FFFF`, leaving 2^31 rollover
+        // epochs before `u32::MAX`) so standalone CDC-NCM never reuses AES-128-CCM nonces
+        // across board power cycles (test key only; provision a unique PSK in production).
+        let boot_epoch = (esp_hal::rng::Rng::new().random() & 0x7FFF_FFFF).max(1);
+        let cfg = ModemConfig {
+            net_id: 0x1337,
+            node_addr,
+            peer_addr: sdr_link::BROADCAST_ADDR,
+            freq_khz: 2_475_000,
+            min_mcs: Mcs::Msk2m.as_u8(),
+            max_mcs: Mcs::Ofdm64Qam.as_u8(),
+            initial_mcs: Mcs::Msk2m.as_u8(),
+            ack_mode: 4,
+            max_retries: 4,
+            up_streak: 4,
+            rx_gain: sdr_core::DEFAULT_RX_GAIN_PCT,
+            msk_tx_amp: 184,
+            ofdm_tx_amp: 340,
+            max_airtime_us: 800,
+            tx_burst_max: 4,
+            csa_home_ch: 0xFF,
+            initial_epoch: boot_epoch,
+            key_present: 1,
+            key: *INSECURE_EXAMPLE_AES128_KEY.as_bytes(),
+        };
+        (dev, shim, cfg)
+    };
+    #[cfg(not(any(
+        feature = "bridge-usb-jtag",
+        feature = "bridge-usb-otg",
+        feature = "bridge-usb-ncm"
+    )))]
     let mut serial = {
         install_uart0_rx_ring(&mut ctx.uart, MODEM_UART_BAUD);
         HostSerial { uart: ctx.uart }
@@ -643,6 +977,11 @@ fn main() -> ! {
     let (mut host_prod, mut host_cons) = HOST_TO_C1.split();
     let (mut radio_prod, mut radio_cons) = C1_TO_RADIO.split();
     let (mut dev_prod, mut dev_cons) = C1_TO_HOST.split();
+
+    #[cfg(feature = "bridge-usb-ncm")]
+    {
+        let _ = push_host_cmd(&mut host_prod, HostCmdKind::Configure(ncm_boot_cfg), &[]);
+    }
 
     let mut cpu = CpuControl::new(ctx.cpu_ctrl);
     let _guard = cpu
@@ -665,122 +1004,135 @@ fn main() -> ! {
 
             loop {
                 // 1. Drain host commands from Core 0 in place (zero stack copy).
-                while host_cons.try_consume(|cmd| match cmd.kind {
-                    HostCmdKind::Configure(cfg) => {
-                        if let Some(scfg) = build_session_config(cfg) {
-                            session.reset(scfg);
-                            modem_scratch.reset_harq();
-                            host_tx_accepted = 0;
-                            SERIAL_RX_DROPS.store(0, Ordering::Relaxed);
-                            net_id = cfg.net_id;
-                            key = scfg.link.key;
-                            configured = true;
-                            last_credits = session.tx_credits() as u8;
-                            let rx_gain = if cfg.rx_gain <= 100 {
-                                Some(cfg.rx_gain)
-                            } else {
-                                None
-                            };
-                            let msk_amp = i16::from(cfg.msk_tx_amp.clamp(1, 240));
-                            let ofdm_amp = cfg.ofdm_tx_amp.clamp(1, 511) as i16;
-                            awaiting_tx_done = false;
-                            if push_radio_cmd(
-                                &mut radio_prod,
-                                RadioCmdKind::ConfigureRf {
-                                    freq_khz: session.active_freq_khz(),
-                                    mcs: session.current_mcs(),
-                                    net_id,
-                                    rx_gain,
-                                    msk_tx_amp: msk_amp,
-                                    ofdm_tx_amp: ofdm_amp,
-                                },
-                                &[],
-                            ) {
-                                cmds_pushed = cmds_pushed.wrapping_add(1);
-                            }
-                            let caps: u16 = if cfg!(feature = "bridge-usb-otg") {
-                                0b1011
-                            } else if cfg!(feature = "bridge-usb-jtag") {
-                                0b0111
-                            } else {
-                                0b0011
-                            };
-                            let _ = push_dev_event(
-                                &mut dev_prod,
-                                DevEventKind::ConfigAck(ModemStatus {
-                                    freq_khz: session.active_freq_khz(),
-                                    current_mcs: session.current_mcs().as_u8(),
-                                    tx_credits: last_credits,
-                                    active_max_payload: session.active_max_payload() as u16,
-                                    max_wire_cap: MAX_WIRE as u16,
-                                    caps_flags: caps,
-                                }),
-                                &[],
-                            );
-                        } else {
-                            let _ = push_dev_event(
-                                &mut dev_prod,
-                                DevEventKind::Error(ModemErrCode::BadConfig),
-                                &[],
-                            );
-                        }
-                    }
-                    HostCmdKind::TxFrame => {
-                        if !configured {
-                            let _ = push_dev_event(
-                                &mut dev_prod,
-                                DevEventKind::Error(ModemErrCode::NotConfigured),
-                                &[],
-                            );
-                            return;
-                        }
-                        match session.enqueue_tx(&cmd.data[..usize::from(cmd.len)]) {
-                            Ok(()) => {
-                                host_tx_accepted = host_tx_accepted.wrapping_add(1);
+                // Under `bridge-usb-ncm`, pause draining once `LinkSession`'s TX queue is full
+                // so `HOST_TO_C1` backs up into `NcmHostIo` and leaves `EP2 OUT` unarmed
+                // (hardware DWC2 USB NAK backpressure directly into the host OS qdisc).
+                #[cfg(feature = "bridge-usb-ncm")]
+                let can_drain_host = |cfgd: bool, sess: &LinkSession<MAX_WIRE, TX_SLOTS>| {
+                    !cfgd || sess.tx_credits() > 0
+                };
+                #[cfg(not(feature = "bridge-usb-ncm"))]
+                let can_drain_host = |_cfgd: bool, _sess: &LinkSession<MAX_WIRE, TX_SLOTS>| true;
+                while can_drain_host(configured, session)
+                    && host_cons.try_consume(|cmd| match cmd.kind {
+                        HostCmdKind::Configure(cfg) => {
+                            if let Some(scfg) = build_session_config(cfg) {
+                                session.reset(scfg);
+                                modem_scratch.reset_harq();
+                                host_tx_accepted = 0;
+                                SERIAL_RX_DROPS.store(0, Ordering::Relaxed);
+                                net_id = cfg.net_id;
+                                key = scfg.link.key;
+                                configured = true;
                                 last_credits = session.tx_credits() as u8;
-                            }
-                            Err(SessionTxError::QueueFull) => {
+                                let rx_gain = if cfg.rx_gain <= 100 {
+                                    Some(cfg.rx_gain)
+                                } else {
+                                    None
+                                };
+                                let msk_amp = i16::from(cfg.msk_tx_amp.clamp(1, 240));
+                                let ofdm_amp = cfg.ofdm_tx_amp.clamp(1, 511) as i16;
+                                awaiting_tx_done = false;
+                                if push_radio_cmd(
+                                    &mut radio_prod,
+                                    RadioCmdKind::ConfigureRf {
+                                        freq_khz: session.active_freq_khz(),
+                                        mcs: session.current_mcs(),
+                                        net_id,
+                                        rx_gain,
+                                        msk_tx_amp: msk_amp,
+                                        ofdm_tx_amp: ofdm_amp,
+                                    },
+                                    &[],
+                                ) {
+                                    cmds_pushed = cmds_pushed.wrapping_add(1);
+                                }
+                                let caps: u16 = if cfg!(feature = "bridge-usb-ncm") {
+                                    0b1_0011
+                                } else if cfg!(feature = "bridge-usb-otg") {
+                                    0b1011
+                                } else if cfg!(feature = "bridge-usb-jtag") {
+                                    0b0111
+                                } else {
+                                    0b0011
+                                };
                                 let _ = push_dev_event(
                                     &mut dev_prod,
-                                    DevEventKind::Error(ModemErrCode::QueueFull),
+                                    DevEventKind::ConfigAck(ModemStatus {
+                                        freq_khz: session.active_freq_khz(),
+                                        current_mcs: session.current_mcs().as_u8(),
+                                        tx_credits: last_credits,
+                                        active_max_payload: session.active_max_payload() as u16,
+                                        max_wire_cap: MAX_WIRE as u16,
+                                        caps_flags: caps,
+                                    }),
                                     &[],
                                 );
-                            }
-                            Err(SessionTxError::PayloadTooLarge) => {
+                            } else {
                                 let _ = push_dev_event(
                                     &mut dev_prod,
-                                    DevEventKind::Error(ModemErrCode::PayloadTooLarge),
+                                    DevEventKind::Error(ModemErrCode::BadConfig),
                                     &[],
                                 );
                             }
                         }
-                    }
-                    HostCmdKind::RejectOversize => {
-                        let _ = push_dev_event(
-                            &mut dev_prod,
-                            DevEventKind::Error(ModemErrCode::PayloadTooLarge),
-                            &[],
-                        );
-                    }
-                    HostCmdKind::PollTelemetry => {
-                        let _ = push_dev_event(
-                            &mut dev_prod,
-                            DevEventKind::Telemetry(make_modem_telemetry(
-                                session,
-                                modem_scratch.harq_combines(),
-                                host_tx_accepted,
-                            )),
-                            &[],
-                        );
-                        last_tel_at = Instant::now();
-                    }
-                    HostCmdKind::ReserveEpoch(ep) => {
-                        session.acknowledge_epoch_reserved(ep);
-                    }
-                    HostCmdKind::ScheduleCsa { ch_next, count } => {
-                        session.schedule_csa(ch_next, count);
-                    }
-                }) {}
+                        HostCmdKind::TxFrame => {
+                            if !configured {
+                                let _ = push_dev_event(
+                                    &mut dev_prod,
+                                    DevEventKind::Error(ModemErrCode::NotConfigured),
+                                    &[],
+                                );
+                                return;
+                            }
+                            match session.enqueue_tx(&cmd.data[..usize::from(cmd.len)]) {
+                                Ok(()) => {
+                                    host_tx_accepted = host_tx_accepted.wrapping_add(1);
+                                    last_credits = session.tx_credits() as u8;
+                                }
+                                Err(SessionTxError::QueueFull) => {
+                                    let _ = push_dev_event(
+                                        &mut dev_prod,
+                                        DevEventKind::Error(ModemErrCode::QueueFull),
+                                        &[],
+                                    );
+                                }
+                                Err(SessionTxError::PayloadTooLarge) => {
+                                    let _ = push_dev_event(
+                                        &mut dev_prod,
+                                        DevEventKind::Error(ModemErrCode::PayloadTooLarge),
+                                        &[],
+                                    );
+                                }
+                            }
+                        }
+                        HostCmdKind::RejectOversize => {
+                            let _ = push_dev_event(
+                                &mut dev_prod,
+                                DevEventKind::Error(ModemErrCode::PayloadTooLarge),
+                                &[],
+                            );
+                        }
+                        HostCmdKind::PollTelemetry => {
+                            let _ = push_dev_event(
+                                &mut dev_prod,
+                                DevEventKind::Telemetry(make_modem_telemetry(
+                                    session,
+                                    modem_scratch.harq_combines(),
+                                    host_tx_accepted,
+                                )),
+                                &[],
+                            );
+                            last_tel_at = Instant::now();
+                        }
+                        HostCmdKind::ReserveEpoch(ep) => {
+                            session.acknowledge_epoch_reserved(ep);
+                        }
+                        HostCmdKind::ScheduleCsa { ch_next, count } => {
+                            session.schedule_csa(ch_next, count);
+                        }
+                    })
+                {}
 
                 if !configured {
                     continue;
@@ -899,32 +1251,62 @@ fn main() -> ! {
                     }
                 }
 
-                // 4. Push telemetry immediately on credit replenish or every 250 ms.
-                let cur_credits = session.tx_credits() as u8;
-                if cur_credits < last_credits {
-                    last_credits = cur_credits;
-                } else if (cur_credits > last_credits
-                    || last_tel_at.elapsed() >= Duration::from_millis(250))
-                    && dev_prod.has_space()
+                // 4. Publish active MTU/speed (CDC-NCM) or push telemetry (COBS stream).
+                #[cfg(feature = "bridge-usb-ncm")]
                 {
-                    last_credits = cur_credits;
-                    let _ = push_dev_event(
-                        &mut dev_prod,
-                        DevEventKind::Telemetry(make_modem_telemetry(
-                            session,
-                            modem_scratch.harq_combines(),
-                            host_tx_accepted,
-                        )),
-                        &[],
+                    if session.controller().needs_epoch_reservation() {
+                        let next_ep = session.controller().tx_epoch().saturating_add(1);
+                        session.acknowledge_epoch_reserved(next_ep);
+                    }
+                    ACTIVE_MAX_PAYLOAD
+                        .store(session.active_max_payload() as u32, Ordering::Relaxed);
+                    ACTIVE_LINK_BPS.store(
+                        match session.current_mcs() {
+                            Mcs::Ofdm64Qam | Mcs::Msk4m => 400_000,
+                            Mcs::Ofdm16Qam => 250_000,
+                            Mcs::OfdmQpsk | Mcs::Msk2m => 150_000,
+                            Mcs::Msk1mFec => 64_000,
+                            Mcs::CssSf7 | Mcs::CssSf8 => 16_000,
+                        },
+                        Ordering::Relaxed,
                     );
-                    last_tel_at = Instant::now();
+                    let _ = (&mut last_credits, &mut last_tel_at);
+                }
+                #[cfg(not(feature = "bridge-usb-ncm"))]
+                {
+                    let cur_credits = session.tx_credits() as u8;
+                    if cur_credits < last_credits {
+                        last_credits = cur_credits;
+                    } else if (cur_credits > last_credits
+                        || last_tel_at.elapsed() >= Duration::from_millis(250))
+                        && dev_prod.has_space()
+                    {
+                        last_credits = cur_credits;
+                        let _ = push_dev_event(
+                            &mut dev_prod,
+                            DevEventKind::Telemetry(make_modem_telemetry(
+                                session,
+                                modem_scratch.harq_combines(),
+                                host_tx_accepted,
+                            )),
+                            &[],
+                        );
+                        last_tel_at = Instant::now();
+                    }
                 }
             }
         })
         .expect("start Core 1");
 
     // Core 0: real-time RF DMA capture + CCA + non-blocking host I/O + PIE TX.
+    #[cfg(not(feature = "bridge-usb-ncm"))]
     let host_io = HOST_IO_CELL.take();
+    #[cfg(feature = "bridge-usb-ncm")]
+    let (ncm_io, t_core0) = {
+        let io = NCM_IO_CELL.take();
+        io.shim = ncm_shim;
+        (io, Instant::now())
+    };
     let mut gate: RingGateState<'_, RX_RING_WORDS, RX_RING_SLOTS, MIN_BURST_WORDS, RX_RING_WORDS> =
         RingGateState::new();
     let mut q_drops = 0u32;
@@ -943,6 +1325,20 @@ fn main() -> ! {
         warm_chunks < 125
     });
 
+    macro_rules! pump_host {
+        () => {{
+            #[cfg(not(feature = "bridge-usb-ncm"))]
+            host_io.pump(&mut serial, &mut host_prod, &mut dev_cons);
+            #[cfg(feature = "bridge-usb-ncm")]
+            ncm_io.pump(
+                ncm,
+                &mut host_prod,
+                &mut dev_cons,
+                t_core0.elapsed().as_millis() as u32,
+            );
+        }};
+    }
+
     loop {
         // 1. Service RF RX + host serial/USB continuously; exit within <= 16 us on TX/Retune.
         ctx.radio.stream_gapless(256, |raw, ovr| {
@@ -955,7 +1351,7 @@ fn main() -> ! {
                 RX_RING_DROPS.fetch_add(q_drops.wrapping_sub(prev_qd), Ordering::Relaxed);
             }
             CCA_BUSY.store(gate.is_channel_busy(), Ordering::Relaxed);
-            host_io.pump(&mut serial, &mut host_prod, &mut dev_cons);
+            pump_host!();
             !radio_cons.is_ready()
         });
 
@@ -1008,17 +1404,17 @@ fn main() -> ! {
                         ofdm_tx_amp,
                     );
                     gate.reset_burst();
-                    host_io.pump(&mut serial, &mut host_prod, &mut dev_cons);
+                    pump_host!();
                     if ifg_us > 0 {
                         let t_ifg = Instant::now();
                         while t_ifg.elapsed() < Duration::from_micros(u64::from(ifg_us)) {
-                            host_io.pump(&mut serial, &mut host_prod, &mut dev_cons);
+                            pump_host!();
                         }
                     }
                 }
             }
             RADIO_DONE_SEQ.fetch_add(1, Ordering::Release);
-            host_io.pump(&mut serial, &mut host_prod, &mut dev_cons);
+            pump_host!();
         }) {}
     }
 }

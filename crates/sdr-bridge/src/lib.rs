@@ -9,6 +9,7 @@
 
 pub mod cobs;
 pub mod modem;
+pub mod ncm;
 pub mod protocol;
 pub mod router;
 pub mod transport;
@@ -17,6 +18,11 @@ pub use modem::{
     MAX_MODEM_RAW_MSG, MAX_MODEM_WIRE_FRAME, ModemConfig, ModemDevMsg, ModemErrCode, ModemHostMsg,
     ModemMsgKind, ModemStatus, ModemTelemetry, decode_dev_msg, decode_framed_dev_msg,
     decode_host_msg, encode_dev_msg, encode_host_msg,
+};
+pub use ncm::{
+    ETH_HDR_LEN, EthL3Action, EthL3Shim, NCM_ETH_MAX_SEGMENT, NCM_IP_MTU, NCM_MAX_DATAGRAMS,
+    NCM_NTB_MAX_SIZE, NTB_PARAMETERS_LEN, Ntb16Builder, Ntb16Decoder, Ntb16Params,
+    encode_network_connection, encode_speed_change, peek_ntb16_block_len,
 };
 
 pub use cobs::{

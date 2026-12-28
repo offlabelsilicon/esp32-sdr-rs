@@ -22,15 +22,6 @@ use esp_hal::peripherals::{GPIO19, GPIO20, USB_FS};
 use esp_hal::usb::otg::Usb;
 use esp_hal::usb::otg::embassy_usb_device::{Bus, Config, Driver};
 
-/// Minimal 1 MHz time-driver hook required by `embassy-usb-synopsys-otg`'s endpoint abort
-/// timeout helper (backed by ESP32-S3's 16 MHz crystal `SYSTIMER`, zero async runtime).
-#[unsafe(no_mangle)]
-extern "Rust" fn _embassy_time_now() -> u64 {
-    esp_hal::time::Instant::now()
-        .duration_since_epoch()
-        .as_micros()
-}
-
 /// Recommended caller-owned endpoint OUT buffer size for [`UsbOtgSerial::new`].
 ///
 /// The driver needs 128 bytes for the control (`EP0`) and Bulk OUT (`EP2`) packets;

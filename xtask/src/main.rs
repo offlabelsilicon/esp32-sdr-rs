@@ -19,6 +19,14 @@ enum TxMode {
     Required,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UsbTransport {
+    Default,
+    Jtag,
+    Otg,
+    Ncm,
+}
+
 struct AppSpec {
     /// CLI alias (kebab-case) and exact Cargo `[[bin]]` name (`snake_case`).
     cli_name: &'static str,
@@ -363,8 +371,7 @@ fn fw_build_one(
     root: &Path,
     app: &AppSpec,
     enable_tx: bool,
-    usb_jtag: bool,
-    usb_otg: bool,
+    transport: UsbTransport,
 ) -> Result<PathBuf, String> {
     if app.tx_mode == TxMode::Required && !enable_tx {
         return Err(format!(
@@ -372,25 +379,29 @@ fn fw_build_one(
             app.cli_name
         ));
     }
-    if usb_jtag && usb_otg {
-        return Err("enable at most one of `--usb-jtag` or `--usb-otg`".to_string());
-    }
-    if usb_jtag && !matches!(app.bin_name, "bridge" | "link_modem") {
-        return Err("`--usb-jtag` is only supported for `bridge` and `link-modem`".to_string());
-    }
-    if usb_otg && app.bin_name != "link_modem" {
-        return Err("`--usb-otg` is only supported for `link-modem`".to_string());
+    match transport {
+        UsbTransport::Default => {}
+        UsbTransport::Jtag if matches!(app.bin_name, "bridge" | "link_modem") => {}
+        UsbTransport::Jtag => {
+            return Err("`--usb-jtag` is only supported for `bridge` and `link-modem`".to_string());
+        }
+        UsbTransport::Otg | UsbTransport::Ncm if app.bin_name == "link_modem" => {}
+        UsbTransport::Otg | UsbTransport::Ncm => {
+            return Err(
+                "`--usb-otg` / `--usb-ncm` are only supported for `link-modem`".to_string(),
+            );
+        }
     }
     let env_vars = esp_env();
     let mut features = app.soc_feature.to_string();
     if enable_tx && app.tx_mode != TxMode::RxOnly {
         features.push_str(",tx");
     }
-    if usb_jtag {
-        features.push_str(",bridge-usb-jtag");
-    }
-    if usb_otg {
-        features.push_str(",bridge-usb-otg");
+    match transport {
+        UsbTransport::Default => {}
+        UsbTransport::Jtag => features.push_str(",bridge-usb-jtag"),
+        UsbTransport::Otg => features.push_str(",bridge-usb-otg"),
+        UsbTransport::Ncm => features.push_str(",bridge-usb-ncm"),
     }
     let label = format!(
         "cargo +esp build --release --bin {} ({features})",
@@ -462,98 +473,63 @@ fn fw_clippy(root: &Path) -> Result<(), String> {
         &["fmt", "--check"],
         "cargo fmt --check (firmware)",
     )?;
-    fw_cargo(
-        root,
-        &env_vars,
-        &[
-            "clippy",
-            "--release",
-            "--target",
+    let matrices: &[(&str, &str, Option<&str>, &str)] = &[
+        (
             "xtensa-esp32-none-elf",
-            "--no-default-features",
-            "--features",
             "esp32",
-            "--bins",
-            "--",
-            "-D",
-            "warnings",
-        ],
-        "cargo +esp clippy (esp32 bins)",
-    )?;
-    fw_cargo(
-        root,
-        &env_vars,
-        &[
-            "clippy",
-            "--release",
-            "--target",
+            None,
+            "cargo +esp clippy (esp32 bins)",
+        ),
+        (
             "xtensa-esp32s3-none-elf",
-            "--no-default-features",
-            "--features",
             "esp32s3",
-            "--bins",
-            "--",
-            "-D",
-            "warnings",
-        ],
-        "cargo +esp clippy (esp32s3 RX-only bins)",
-    )?;
-    fw_cargo(
-        root,
-        &env_vars,
-        &[
-            "clippy",
-            "--release",
-            "--target",
+            None,
+            "cargo +esp clippy (esp32s3 RX-only bins)",
+        ),
+        (
             "xtensa-esp32s3-none-elf",
-            "--no-default-features",
-            "--features",
             "esp32s3,tx",
-            "--bins",
-            "--",
-            "-D",
-            "warnings",
-        ],
-        "cargo +esp clippy (esp32s3 +tx bins)",
-    )?;
-    fw_cargo(
-        root,
-        &env_vars,
-        &[
-            "clippy",
-            "--release",
-            "--target",
+            None,
+            "cargo +esp clippy (esp32s3 +tx bins)",
+        ),
+        (
             "xtensa-esp32s3-none-elf",
-            "--no-default-features",
-            "--features",
             "esp32s3,tx,bridge-usb-jtag",
-            "--bin",
-            "bridge",
-            "--",
-            "-D",
-            "warnings",
-        ],
-        "cargo +esp clippy (bridge +usb-jtag)",
-    )?;
-    fw_cargo(
-        root,
-        &env_vars,
-        &[
+            Some("bridge"),
+            "cargo +esp clippy (bridge +usb-jtag)",
+        ),
+        (
+            "xtensa-esp32s3-none-elf",
+            "esp32s3,tx,bridge-usb-otg",
+            Some("link_modem"),
+            "cargo +esp clippy (link_modem +usb-otg)",
+        ),
+        (
+            "xtensa-esp32s3-none-elf",
+            "esp32s3,tx,bridge-usb-ncm",
+            Some("link_modem"),
+            "cargo +esp clippy (link_modem +usb-ncm)",
+        ),
+    ];
+    for &(target, features, bin, label) in matrices {
+        let mut args = vec![
             "clippy",
             "--release",
             "--target",
-            "xtensa-esp32s3-none-elf",
+            target,
             "--no-default-features",
             "--features",
-            "esp32s3,tx,bridge-usb-otg",
-            "--bin",
-            "link_modem",
-            "--",
-            "-D",
-            "warnings",
-        ],
-        "cargo +esp clippy (link_modem +usb-otg)",
-    )
+            features,
+        ];
+        if let Some(b) = bin {
+            args.extend(["--bin", b]);
+        } else {
+            args.push("--bins");
+        }
+        args.extend(["--", "-D", "warnings"]);
+        fw_cargo(root, &env_vars, &args, label)?;
+    }
+    Ok(())
 }
 
 fn fw_flash(
@@ -562,10 +538,9 @@ fn fw_flash(
     port: &str,
     baud: Option<&str>,
     enable_tx: bool,
-    usb_jtag: bool,
-    usb_otg: bool,
+    transport: UsbTransport,
 ) -> Result<(), String> {
-    let elf = fw_build_one(root, app, enable_tx, usb_jtag, usb_otg)?;
+    let elf = fw_build_one(root, app, enable_tx, transport)?;
     let mut cmd = Command::new("espflash");
     cmd.args([
         "flash",
@@ -594,18 +569,19 @@ fn print_apps() {
 }
 
 fn usage() -> &'static str {
-    "usage: cargo xtask <command> [args] [--tx] [--usb-jtag] [--usb-otg] [--plot]\n\
+    "usage: cargo xtask <command> [args] [--tx] [--usb-jtag|--usb-otg|--usb-ncm] [--plot]\n\
      commands:\n\
        list                                       list all firmware apps and targets\n\
        test                                       host fmt + clippy + unit tests + docs\n\
        demo [--plot]                              run zero-hardware RF protocol demo (+ optional plots)\n\
        clippy                                     host + all firmware targets clippy\n\
-       build [app|all] [--tx] [--usb-jtag|--usb-otg]  release-build firmware app(s)\n\
-       flash <app> <port> [baud] [--tx] [--usb-jtag|--usb-otg]  build and flash via espflash\n\
+       build [app|all] [--tx] [--usb-jtag|--usb-otg|--usb-ncm]  release-build firmware app(s)\n\
+       flash <app> <port> [baud] [--tx] [--usb-jtag|--usb-otg|--usb-ncm]  build and flash via espflash\n\
      flags:\n\
        --tx                                       enable compile-time RF TX (`--features tx`)\n\
        --usb-jtag                                 use native USB-Serial-JTAG on `bridge` / `link-modem`\n\
        --usb-otg                                  use native USB-OTG CDC-ACM on `link-modem`\n\
+       --usb-ncm                                  use driverless USB-OTG CDC-NCM NIC on `link-modem`\n\
        --plot                                     regenerate scientific plots in docs/plots/"
 }
 
@@ -643,10 +619,24 @@ fn main() -> ExitCode {
     let enable_tx = raw_args.iter().any(|a| a == "--tx");
     let usb_jtag = raw_args.iter().any(|a| a == "--usb-jtag");
     let usb_otg = raw_args.iter().any(|a| a == "--usb-otg");
+    let usb_ncm = raw_args.iter().any(|a| a == "--usb-ncm");
+    let transport = match (usb_jtag, usb_otg, usb_ncm) {
+        (false, false, false) => Ok(UsbTransport::Default),
+        (true, false, false) => Ok(UsbTransport::Jtag),
+        (false, true, false) => Ok(UsbTransport::Otg),
+        (false, false, true) => Ok(UsbTransport::Ncm),
+        _ => Err("enable at most one of `--usb-jtag`, `--usb-otg`, or `--usb-ncm`".to_string()),
+    };
     let make_plots = raw_args.iter().any(|a| a == "--plot");
     let args: Vec<String> = raw_args
         .into_iter()
-        .filter(|a| a != "--tx" && a != "--usb-jtag" && a != "--usb-otg" && a != "--plot")
+        .filter(|a| {
+            a != "--tx"
+                && a != "--usb-jtag"
+                && a != "--usb-otg"
+                && a != "--usb-ncm"
+                && a != "--plot"
+        })
         .collect();
     let root = repo_root();
 
@@ -660,20 +650,22 @@ fn main() -> ExitCode {
         Some("clippy") => host_test(&root).and_then(|()| fw_clippy(&root)),
         Some("build") => match args.get(1).map_or("all", String::as_str) {
             "all" => fw_build_all(&root, enable_tx),
-            name => find_app(name)
-                .and_then(|a| fw_build_one(&root, a, enable_tx, usb_jtag, usb_otg).map(|_| ())),
+            name => transport.and_then(|t| {
+                find_app(name).and_then(|a| fw_build_one(&root, a, enable_tx, t).map(|_| ()))
+            }),
         },
         Some("flash") => match (args.get(1), args.get(2)) {
-            (Some(name), Some(port)) => find_app(name).and_then(|a| {
-                fw_flash(
-                    &root,
-                    a,
-                    port,
-                    args.get(3).map(String::as_str),
-                    enable_tx,
-                    usb_jtag,
-                    usb_otg,
-                )
+            (Some(name), Some(port)) => transport.and_then(|t| {
+                find_app(name).and_then(|a| {
+                    fw_flash(
+                        &root,
+                        a,
+                        port,
+                        args.get(3).map(String::as_str),
+                        enable_tx,
+                        t,
+                    )
+                })
             }),
             _ => Err(usage().to_string()),
         },

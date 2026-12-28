@@ -37,6 +37,9 @@ bridge-usb-jtag = []
 # Optional native ESP32-S3 Full-Speed USB-OTG CDC-ACM transport for `link_modem` (12 Mbps Bulk).
 bridge-usb-otg = ["dep:embassy-usb-driver"]
 
+# Optional driverless native ESP32-S3 USB-OTG CDC-NCM 1.0 Ethernet NIC for `link_modem` (zero host daemon).
+bridge-usb-ncm = ["dep:embassy-usb-driver"]
+
 # Optional one-shot UART waveform telemetry dump for capturing live OTA signal plots.
 ota-dump = []
 

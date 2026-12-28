@@ -13,9 +13,22 @@ mod rx_dma;
 mod tx_dma;
 /// IRAM-resident hardware-interrupt-backed `UART0` RX ring buffer.
 pub mod uart_rx;
+/// Bare-metal ESP32-S3 Full-Speed (`12 Mbps`) USB-OTG CDC-NCM 1.0 network interface driver.
+#[cfg(feature = "bridge-usb-ncm")]
+pub mod usb_ncm;
 /// Bare-metal ESP32-S3 Full-Speed (`12 Mbps`) USB-OTG CDC-ACM serial driver.
 #[cfg(feature = "bridge-usb-otg")]
 pub mod usb_otg;
+
+/// Minimal 1 MHz time-driver hook required by `embassy-usb-synopsys-otg`'s endpoint abort
+/// timeout helper (backed by ESP32-S3's 16 MHz crystal `SYSTIMER`, zero async runtime).
+#[cfg(any(feature = "bridge-usb-otg", feature = "bridge-usb-ncm"))]
+#[unsafe(no_mangle)]
+extern "Rust" fn _embassy_time_now() -> u64 {
+    esp_hal::time::Instant::now()
+        .duration_since_epoch()
+        .as_micros()
+}
 
 #[cfg(feature = "tx")]
 pub use rf_ctrl::TxIqCal;

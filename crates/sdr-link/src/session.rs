@@ -621,7 +621,13 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
                 && let (Some(prev), Some(curr)) = (prev_ctr, new_ctr)
                 && curr.saturating_sub(prev) >= 16
             {
-                self.sack_rx.reset_to(frame.hdr.seq);
+                // On a peer epoch reboot (`epoch` stepped up without natural `0xFFFF -> 0`
+                // wrap) where an early burst slot (`seq < 16`) arrives first, anchor at `0` so
+                // a dropped slot 0 (`seq = 0`) is still selectively retransmitted.
+                let epoch_reboot =
+                    (curr >> 16) > (prev >> 16) && (prev & 0xFFFF) < 0xFFF0 && frame.hdr.seq < 16;
+                self.sack_rx
+                    .reset_to(if epoch_reboot { 0 } else { frame.hdr.seq });
             }
             let _ = self.sack_rx.record_rx(frame.hdr.seq);
             self.ctrl.record_rx_data(meta);
@@ -2203,14 +2209,15 @@ mod tests {
             a.enqueue_tx(&[0xA0 + k; 64]).expect("enq reboot");
         }
 
-        // Transmit the 4-frame burst from `A`, dropping slot 1 (`seq = 1`) on the air.
+        // Transmit the 4-frame burst from `A`, dropping slot 0 (`seq = 0`, the very first
+        // post-reboot frame!) on the air so `seq = 1` arrives first at `B`.
         let mut wire = [0u8; 680];
         let mut sent_idx = 0usize;
         for _ in 0..4 {
             match a.poll_action(now, false, &mut wire) {
                 SessionAction::TxFrame { len, ifg_us, .. } => {
                     let frame = decode_frame(&wire[..len], cfg_a2.link.key.as_ref()).expect("dec");
-                    if sent_idx != 1 {
+                    if sent_idx != 0 {
                         let meta = RxMeta {
                             timestamp: sdr_core::SampleTime(0),
                             snr_db_q4: 22 * 16,
@@ -2226,10 +2233,10 @@ mod tests {
                 other => panic!("expected burst TxFrame, got {other:?}"),
             }
         }
-        assert_eq!(rx_b.len(), 3, "slot 1 was dropped on air");
+        assert_eq!(rx_b.len(), 3, "slot 0 was dropped on air");
 
-        // `B` must have re-anchored `SackRxWindow` to seq=0 and report missing slot 1,
-        // so `A` selectively retransmits slot 1 and `B` receives all 4 reboot frames.
+        // `B` must have re-anchored `SackRxWindow` to seq=0 (not seq=1!) and report missing
+        // slot 0, so `A` selectively retransmits slot 0 and `B` receives all 4 reboot frames.
         for _ in 0..30 {
             step_exchange(&mut b, &mut a, &mut now, 22, false, &mut rx_b, &mut rx_a);
             step_exchange(&mut a, &mut b, &mut now, 22, false, &mut rx_a, &mut rx_b);
@@ -2240,10 +2247,10 @@ mod tests {
         assert_eq!(
             rx_b.len(),
             4,
-            "dropped slot 1 after peer epoch reboot must be selectively retransmitted"
+            "dropped slot 0 after peer epoch reboot must be selectively retransmitted"
         );
         assert_eq!(a.telemetry().tx_fail, 0);
-        assert!(rx_b.iter().any(|p| p[0] == 0xA1));
+        assert!(rx_b.iter().any(|p| p[0] == 0xA0));
     }
 
     #[test]
