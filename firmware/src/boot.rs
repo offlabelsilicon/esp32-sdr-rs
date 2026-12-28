@@ -60,9 +60,12 @@ pub struct BootContext {
     pub uart: Uart<'static, esp_hal::Blocking>,
     /// Dual-core CPU control peripheral for apps that offload DSP to Core 1.
     pub cpu_ctrl: esp_hal::peripherals::CPU_CTRL<'static>,
-    /// USB-Serial-JTAG peripheral + pins (used by `bridge` with `bridge-usb-jtag`).
+    /// USB-Serial-JTAG peripheral (used by `bridge` / `link_modem` with `bridge-usb-jtag`).
     #[cfg(feature = "esp32s3")]
     pub usb_device: esp_hal::peripherals::USB_DEVICE<'static>,
+    /// Full-Speed USB-OTG peripheral (used by `link_modem` with `bridge-usb-otg`).
+    #[cfg(feature = "esp32s3")]
+    pub usb_fs: esp_hal::peripherals::USB_FS<'static>,
     /// Native USB D+ pin (`GPIO20`) on ESP32-S3.
     #[cfg(feature = "esp32s3")]
     pub gpio20: esp_hal::peripherals::GPIO20<'static>,
@@ -151,6 +154,8 @@ pub fn init_app(cfg: BootConfig) -> BootContext {
         cpu_ctrl: peripherals.CPU_CTRL,
         #[cfg(feature = "esp32s3")]
         usb_device: peripherals.USB_DEVICE,
+        #[cfg(feature = "esp32s3")]
+        usb_fs: peripherals.USB_FS,
         #[cfg(feature = "esp32s3")]
         gpio20: peripherals.GPIO20,
         #[cfg(feature = "esp32s3")]

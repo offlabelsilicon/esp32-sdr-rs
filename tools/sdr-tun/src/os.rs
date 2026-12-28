@@ -78,6 +78,8 @@ impl SerialPort {
                 921_600 => libc::B921600,
                 1_500_000 => libc::B1500000,
                 2_000_000 => libc::B2000000,
+                3_000_000 => libc::B3000000,
+                4_000_000 => libc::B4000000,
                 _ => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,

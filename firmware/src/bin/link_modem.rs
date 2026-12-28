@@ -18,16 +18,23 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use esp_hal::system::{CpuControl, Stack};
 use esp_hal::time::{Duration, Instant};
-#[cfg(not(feature = "bridge-usb-jtag"))]
+#[cfg(all(feature = "bridge-usb-jtag", feature = "bridge-usb-otg"))]
+compile_error!("Enable at most one of `bridge-usb-jtag` or `bridge-usb-otg`");
+
+#[cfg(not(any(feature = "bridge-usb-jtag", feature = "bridge-usb-otg")))]
 use esp_hal::uart::Uart;
 #[cfg(feature = "bridge-usb-jtag")]
 use esp_hal::usb::usb_serial_jtag::{Config as UsbConfig, UsbSerialJtag};
 use esp32_sdr_fw::boot::{BootConfig, init_app};
-use esp32_sdr_fw::hal::SocRadio;
-#[cfg(not(feature = "bridge-usb-jtag"))]
-use esp32_sdr_fw::hal::esp32s3::uart_rx::{install_uart0_rx_ring, uart0_rx_try_pop};
+#[cfg(not(any(feature = "bridge-usb-jtag", feature = "bridge-usb-otg")))]
+use esp32_sdr_fw::hal::esp32s3::uart_rx::{
+    install_uart0_rx_ring, uart0_rx_drops, uart0_rx_try_pop, uart0_tx_try_write,
+};
+#[cfg(feature = "bridge-usb-otg")]
+use esp32_sdr_fw::hal::esp32s3::usb_otg::{USB_OTG_EP_OUT_BUF_LEN, UsbOtgSerial};
 use esp32_sdr_fw::hal::pie::Esp32S3Pie;
 use esp32_sdr_fw::hal::spsc::{BurstRing, RingGateState, SpscChannel, SpscConsumer, SpscProducer};
+use esp32_sdr_fw::hal::{SharedModemScratch, SocRadio};
 use sdr_bridge::CobsStreamDecoder;
 use sdr_bridge::modem::{
     MAX_MODEM_RAW_MSG, MAX_MODEM_WIRE_FRAME, ModemConfig, ModemDevMsg, ModemErrCode, ModemHostMsg,
@@ -37,22 +44,27 @@ use sdr_core::dsp::BurstGateConfig;
 use sdr_core::{DspAccel, Radio, RxMeta, TxModem};
 use sdr_link::{
     AckMode, ChannelPolicy, LinkConfig, LinkFrame, LinkKey, LinkSession, LinkSessionConfig, Mcs,
-    McsPolicy, MskModem, MskProfile, MskScratch, OfdmModem, OfdmProfile, OfdmScratch,
-    SessionAction, SessionTxError, build_msk_air_bytes,
+    McsPolicy, MskModem, MskProfile, OfdmModem, OfdmProfile, SessionAction, SessionTxError,
+    build_msk_air_bytes,
 };
 use static_cell::ConstStaticCell;
+#[cfg(feature = "bridge-usb-otg")]
+use static_cell::StaticCell;
 
 /// Static wire-frame capacity (`680 B` -> `646 B` encrypted payload -> fits `1280 B` IP + 6 B SAR
 /// in exactly 2 OFDM-64QAM/16QAM frames while fitting inside one `16,384`-word 40 MS/s TX bank).
 const MAX_WIRE: usize = 680;
 
-/// `LinkSession` TX queue depth (`4` slots = 2 full `1,280 B` IP packets in flight on OFDM,
-/// strictly <= `HOST_TO_C1` depth `8` so host credit pacing never overflows).
-const TX_SLOTS: usize = 4;
+/// `LinkSession` TX queue depth (`8` slots = 4 full `1,280 B` IP packets pipelined in modem,
+/// strictly matching `HOST_TO_C1` depth `8` so host credit pacing never overflows).
+const TX_SLOTS: usize = 8;
 
-/// Zero-copy RF burst ring depth (`14,080` words = `55 KiB` = `880 us` @ `16 MS/s`, holding
-/// two back-to-back `680 B` OFDM-64QAM bursts + full pre-roll/hang margins simultaneously).
-const RX_RING_WORDS: usize = 14_080;
+/// Zero-copy RF burst ring depth (`16,384` words = `64 KiB` on UART/JTAG with >2 KiB BSS margin;
+/// `15,360` words = `60 KiB` when `bridge-usb-otg` reserves 9 KiB for USB-OTG CDC-ACM rings).
+#[cfg(not(feature = "bridge-usb-otg"))]
+const RX_RING_WORDS: usize = 16_384;
+#[cfg(feature = "bridge-usb-otg")]
+const RX_RING_WORDS: usize = 15_360;
 const RX_RING_SLOTS: usize = 8;
 
 /// OFDM LLR capacity (`5,472` pairs = `57` symbols x `96` pairs/sym -> full `680 B` @ `16-QAM R1/2`).
@@ -73,10 +85,18 @@ const _: () = {
     );
 };
 
-/// MSK burst FM capacity (`7,168` samples = `448 us` @ `4 sps` `MSK-4M`, `896 us` `MSK-2M`,
-/// `1,792 us` `MSK-1M-FEC`) and FEC LLR capacity (`1,040` pairs = `128 B` `MSK-1M-FEC`).
-const MSK_FM_WORDS: usize = 7_168;
+/// MSK burst FM capacity (`8,192` samples = `512 us` @ `4 sps` `MSK-4M`, `1,024 us` `MSK-2M`,
+/// `2,048 us` `MSK-1M-FEC`) and FEC LLR capacity (`1,040` pairs = `128 B` `MSK-1M-FEC`).
+/// Overlaps `OfdmScratch` inside `SharedModemScratch`.
+const MSK_FM_WORDS: usize = 8_192;
 const MSK_VIT_BITS: usize = 1_040;
+
+const _: () = {
+    assert!(
+        MSK_FM_WORDS * 2 >= RX_RING_WORDS,
+        "MSK_FM_WORDS must hold any MSK-2M burst that fits in RX_RING_WORDS"
+    );
+};
 
 /// Maximum MSK air bytes for TX (`4 pre + 4 sync + 6 len + 680*2 + 2 = 1,376 B`).
 const MSK_TX_AIR_BYTES: usize = 1_408;
@@ -84,13 +104,16 @@ const MSK_TX_AIR_BYTES: usize = 1_408;
 /// Minimum burst words accepted by `RingGateState` (`32 us` @ `16 MS/s`, allowing short ACKs/SACKs).
 const MIN_BURST_WORDS: usize = 512;
 
-/// UART0 baud rate for default serial host transport (`~715 kbps` net, fits `1.35 ms` TX in 128 B FIFO).
-const MODEM_UART_BAUD: u32 = 921_600;
+/// UART0 baud rate for default serial host transport (`4,000,000` baud = `3.2 Mbps` net,
+/// exact `0.000%` divisor on ESP32-S3 `80 MHz / 20` and CH343 `48 MHz / 12`).
+#[cfg(not(any(feature = "bridge-usb-jtag", feature = "bridge-usb-otg")))]
+const MODEM_UART_BAUD: u32 = 4_000_000;
 
 #[allow(clippy::large_enum_variant)]
 enum HostCmdKind {
     Configure(ModemConfig),
     TxFrame,
+    RejectOversize,
     PollTelemetry,
     ReserveEpoch(u32),
     ScheduleCsa { ch_next: u8, count: u8 },
@@ -148,7 +171,7 @@ struct DevEvent {
 
 #[inline]
 fn push_host_cmd(
-    prod: &mut SpscProducer<'_, HostCmd, 4>,
+    prod: &mut SpscProducer<'_, HostCmd, 8>,
     kind: HostCmdKind,
     payload: &[u8],
 ) -> bool {
@@ -161,6 +184,7 @@ fn push_host_cmd(
         if !payload.is_empty() {
             dst.data[..payload.len()].copy_from_slice(payload);
         }
+        dst
     })
 }
 
@@ -179,6 +203,7 @@ fn push_radio_cmd(
         if !wire.is_empty() {
             dst.wire[..wire.len()].copy_from_slice(wire);
         }
+        dst
     })
 }
 
@@ -197,18 +222,18 @@ fn push_dev_event(
         if !payload.is_empty() {
             dst.data[..payload.len()].copy_from_slice(payload);
         }
+        dst
     })
 }
 
 static RX_RING: BurstRing<RX_RING_WORDS, RX_RING_SLOTS> = BurstRing::new();
-static HOST_TO_C1: SpscChannel<HostCmd, 4> = SpscChannel::new();
+static HOST_TO_C1: SpscChannel<HostCmd, 8> = SpscChannel::new();
 static C1_TO_RADIO: SpscChannel<RadioCmd, 2> = SpscChannel::new();
 static C1_TO_HOST: SpscChannel<DevEvent, 4> = SpscChannel::new();
 
-static OFDM_SCRATCH: ConstStaticCell<OfdmScratch<OFDM_VIT_BITS, OFDM_HARQ_BITS, MAX_WIRE>> =
-    ConstStaticCell::new(OfdmScratch::new());
-static MSK_SCRATCH: ConstStaticCell<MskScratch<MSK_FM_WORDS, MSK_VIT_BITS, MAX_WIRE>> =
-    ConstStaticCell::new(MskScratch::new());
+static MODEM_SCRATCH: ConstStaticCell<
+    SharedModemScratch<OFDM_VIT_BITS, OFDM_HARQ_BITS, MSK_FM_WORDS, MSK_VIT_BITS, MAX_WIRE>,
+> = ConstStaticCell::new(SharedModemScratch::new());
 static SESSION_CELL: ConstStaticCell<LinkSession<MAX_WIRE, TX_SLOTS>> =
     ConstStaticCell::new(LinkSession::new(LinkSessionConfig::dual_core_adaptive(
         0x1337, 0x0012, 0x0000, 1,
@@ -221,19 +246,39 @@ static CORE1_STACK: ConstStaticCell<Stack<10_240>> = ConstStaticCell::new(Stack:
 static CCA_BUSY: AtomicBool = AtomicBool::new(false);
 static RADIO_DONE_SEQ: AtomicU32 = AtomicU32::new(0);
 static RX_OVERRUNS: AtomicU32 = AtomicU32::new(0);
+static SERIAL_RX_DROPS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "bridge-usb-otg")]
+static OTG_RX_DROPS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "bridge-usb-otg")]
+static USB_OTG_EP_BUF: ConstStaticCell<[u8; USB_OTG_EP_OUT_BUF_LEN]> =
+    ConstStaticCell::new([0u8; USB_OTG_EP_OUT_BUF_LEN]);
+#[cfg(feature = "bridge-usb-otg")]
+static USB_OTG_CELL: StaticCell<UsbOtgSerial<'static>> = StaticCell::new();
 
 struct HostSerial<'d> {
-    #[cfg(not(feature = "bridge-usb-jtag"))]
+    #[cfg(not(any(feature = "bridge-usb-jtag", feature = "bridge-usb-otg")))]
     uart: Uart<'d, esp_hal::Blocking>,
     #[cfg(feature = "bridge-usb-jtag")]
     usb: UsbSerialJtag<'d, esp_hal::Blocking>,
+    #[cfg(feature = "bridge-usb-otg")]
+    otg: &'d mut UsbOtgSerial<'static>,
 }
 
 impl HostSerial<'_> {
-    #[allow(clippy::unused_self)] // Used when `bridge-usb-jtag` feature is enabled.
+    #[allow(clippy::unused_self)] // Used when `bridge-usb-otg` feature is enabled.
+    #[inline]
+    fn poll_bus(&mut self) {
+        #[cfg(feature = "bridge-usb-otg")]
+        {
+            self.otg.poll();
+            OTG_RX_DROPS.store(self.otg.rx_drops(), Ordering::Relaxed);
+        }
+    }
+
+    #[allow(clippy::unused_self)] // Used when USB transport features are enabled.
     #[inline]
     fn try_read_byte(&mut self) -> Option<u8> {
-        #[cfg(not(feature = "bridge-usb-jtag"))]
+        #[cfg(not(any(feature = "bridge-usb-jtag", feature = "bridge-usb-otg")))]
         {
             uart0_rx_try_pop()
         }
@@ -248,6 +293,10 @@ impl HostSerial<'_> {
                 _ => None,
             }
         }
+        #[cfg(feature = "bridge-usb-otg")]
+        {
+            self.otg.try_read_byte()
+        }
     }
 
     #[inline]
@@ -255,14 +304,11 @@ impl HostSerial<'_> {
         if data.is_empty() {
             return 0;
         }
-        #[cfg(not(feature = "bridge-usb-jtag"))]
+        #[cfg(not(any(feature = "bridge-usb-jtag", feature = "bridge-usb-otg")))]
         {
-            if !self.uart.write_ready() {
-                return 0;
-            }
-            // Write at most 32 bytes per call so we never block waiting on the 128 B HW FIFO.
-            let n = data.len().min(32);
-            self.uart.write(&data[..n]).unwrap_or(0)
+            let _ = &self.uart;
+            // Zero-blocking IRAM MMIO write up to exact available space in 128 B HW TX FIFO.
+            uart0_tx_try_write(data)
         }
         #[cfg(feature = "bridge-usb-jtag")]
         {
@@ -272,6 +318,10 @@ impl HostSerial<'_> {
                 let _ = self.usb.flush();
             }
             written
+        }
+        #[cfg(feature = "bridge-usb-otg")]
+        {
+            self.otg.try_write_chunk(data)
         }
     }
 }
@@ -298,38 +348,50 @@ impl HostIoState {
     fn pump(
         &mut self,
         serial: &mut HostSerial<'_>,
-        host_prod: &mut SpscProducer<'_, HostCmd, 4>,
+        host_prod: &mut SpscProducer<'_, HostCmd, 8>,
         dev_cons: &mut SpscConsumer<'_, DevEvent, 4>,
     ) {
-        // 1. Drain up to 32 incoming bytes non-blocking from UART0 / USB-JTAG.
-        for _ in 0..32 {
+        serial.poll_bus();
+        // 1. Drain up to 128 incoming bytes non-blocking from UART0 / USB-JTAG / USB-OTG.
+        for _ in 0..128 {
             let Some(b) = serial.try_read_byte() else {
                 break;
             };
-            if let Ok(Some(n)) = self.decoder.push_byte(b, &mut self.rx_raw)
-                && let Some(msg) = decode_host_msg(&self.rx_raw[..n])
-            {
-                match msg {
-                    ModemHostMsg::Configure(cfg) => {
-                        let _ = push_host_cmd(host_prod, HostCmdKind::Configure(cfg), &[]);
+            match self.decoder.push_byte(b, &mut self.rx_raw) {
+                Ok(Some(n)) => {
+                    if let Some(msg) = decode_host_msg(&self.rx_raw[..n]) {
+                        let pushed = match msg {
+                            ModemHostMsg::Configure(cfg) => {
+                                push_host_cmd(host_prod, HostCmdKind::Configure(cfg), &[])
+                            }
+                            ModemHostMsg::TxFrame(pay) if pay.len() <= MAX_WIRE => {
+                                push_host_cmd(host_prod, HostCmdKind::TxFrame, pay)
+                            }
+                            ModemHostMsg::TxFrame(_) => {
+                                push_host_cmd(host_prod, HostCmdKind::RejectOversize, &[])
+                            }
+                            ModemHostMsg::PollTelemetry => {
+                                push_host_cmd(host_prod, HostCmdKind::PollTelemetry, &[])
+                            }
+                            ModemHostMsg::ReserveEpoch(ep) => {
+                                push_host_cmd(host_prod, HostCmdKind::ReserveEpoch(ep), &[])
+                            }
+                            ModemHostMsg::ScheduleCsa { ch_next, count } => push_host_cmd(
+                                host_prod,
+                                HostCmdKind::ScheduleCsa { ch_next, count },
+                                &[],
+                            ),
+                        };
+                        if !pushed {
+                            SERIAL_RX_DROPS.fetch_add(1, Ordering::Relaxed);
+                        }
+                    } else {
+                        SERIAL_RX_DROPS.fetch_add(1, Ordering::Relaxed);
                     }
-                    ModemHostMsg::TxFrame(pay) if pay.len() <= MAX_WIRE => {
-                        let _ = push_host_cmd(host_prod, HostCmdKind::TxFrame, pay);
-                    }
-                    ModemHostMsg::TxFrame(_) => {}
-                    ModemHostMsg::PollTelemetry => {
-                        let _ = push_host_cmd(host_prod, HostCmdKind::PollTelemetry, &[]);
-                    }
-                    ModemHostMsg::ReserveEpoch(ep) => {
-                        let _ = push_host_cmd(host_prod, HostCmdKind::ReserveEpoch(ep), &[]);
-                    }
-                    ModemHostMsg::ScheduleCsa { ch_next, count } => {
-                        let _ = push_host_cmd(
-                            host_prod,
-                            HostCmdKind::ScheduleCsa { ch_next, count },
-                            &[],
-                        );
-                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    SERIAL_RX_DROPS.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -467,8 +529,15 @@ fn build_session_config(cfg: ModemConfig) -> Option<LinkSessionConfig> {
 fn make_modem_telemetry(
     session: &LinkSession<MAX_WIRE, TX_SLOTS>,
     harq_combines: u32,
+    host_tx_accepted: u32,
 ) -> ModemTelemetry {
     let t = session.telemetry();
+    #[cfg(not(any(feature = "bridge-usb-jtag", feature = "bridge-usb-otg")))]
+    let hw_drops = uart0_rx_drops();
+    #[cfg(feature = "bridge-usb-jtag")]
+    let hw_drops = 0u32;
+    #[cfg(feature = "bridge-usb-otg")]
+    let hw_drops = OTG_RX_DROPS.load(Ordering::Relaxed);
     ModemTelemetry {
         current_mcs: t.current_mcs.as_u8(),
         active_ch: t.active_ch,
@@ -487,6 +556,10 @@ fn make_modem_telemetry(
         csma_defers: t.csma_defers,
         rx_overruns: RX_OVERRUNS.load(Ordering::Relaxed),
         harq_combines,
+        host_tx_accepted,
+        serial_rx_drops: SERIAL_RX_DROPS
+            .load(Ordering::Relaxed)
+            .saturating_add(hw_drops),
     }
 }
 
@@ -531,8 +604,11 @@ fn main() -> ! {
         app_name: "link-modem",
         freq_khz: 2_475_000,
         rx_gain_pct: Some(sdr_core::DEFAULT_RX_GAIN_PCT),
+        #[cfg(not(any(feature = "bridge-usb-jtag", feature = "bridge-usb-otg")))]
         uart_baud: MODEM_UART_BAUD,
-        enable_uart_rx: true,
+        #[cfg(any(feature = "bridge-usb-jtag", feature = "bridge-usb-otg"))]
+        uart_baud: 115_200,
+        enable_uart_rx: !cfg!(any(feature = "bridge-usb-jtag", feature = "bridge-usb-otg")),
     });
 
     ctx.radio.set_tx_wideband(true);
@@ -545,7 +621,16 @@ fn main() -> ! {
                 .expect("USB-JTAG init"),
         }
     };
-    #[cfg(not(feature = "bridge-usb-jtag"))]
+    #[cfg(feature = "bridge-usb-otg")]
+    let mut serial = {
+        let _ = ctx.uart;
+        let ep_buf = USB_OTG_EP_BUF.take();
+        let otg = USB_OTG_CELL.init(UsbOtgSerial::new(
+            ctx.usb_fs, ctx.gpio20, ctx.gpio19, ep_buf,
+        ));
+        HostSerial { otg }
+    };
+    #[cfg(not(any(feature = "bridge-usb-jtag", feature = "bridge-usb-otg")))]
     let mut serial = {
         install_uart0_rx_ring(&mut ctx.uart, MODEM_UART_BAUD);
         HostSerial { uart: ctx.uart }
@@ -559,8 +644,7 @@ fn main() -> ! {
     let mut cpu = CpuControl::new(ctx.cpu_ctrl);
     let _guard = cpu
         .start_app_core(CORE1_STACK.take(), move || {
-            let ofdm_scratch = OFDM_SCRATCH.take();
-            let msk_scratch = MSK_SCRATCH.take();
+            let modem_scratch = MODEM_SCRATCH.take();
             let session = SESSION_CELL.take();
             let ofdm_modem: OfdmModem<OFDM_VIT_BITS, OFDM_HARQ_BITS, MAX_WIRE> = OfdmModem;
             let msk_modem: MskModem<MSK_FM_WORDS, MSK_VIT_BITS, MAX_WIRE> = MskModem;
@@ -568,6 +652,7 @@ fn main() -> ! {
             let mut configured = false;
             let mut cmds_pushed = 0u32;
             let mut awaiting_tx_done = false;
+            let mut host_tx_accepted = 0u32;
             let mut net_id = 0x1337u16;
             let mut key: Option<LinkKey> = None;
             let mut last_credits = session.tx_credits() as u8;
@@ -581,7 +666,9 @@ fn main() -> ! {
                     HostCmdKind::Configure(cfg) => {
                         if let Some(scfg) = build_session_config(cfg) {
                             session.reset(scfg);
-                            ofdm_scratch.reset_harq();
+                            modem_scratch.reset_harq();
+                            host_tx_accepted = 0;
+                            SERIAL_RX_DROPS.store(0, Ordering::Relaxed);
                             net_id = cfg.net_id;
                             key = scfg.link.key;
                             configured = true;
@@ -608,10 +695,12 @@ fn main() -> ! {
                             ) {
                                 cmds_pushed = cmds_pushed.wrapping_add(1);
                             }
-                            let caps: u16 = if cfg!(feature = "bridge-usb-jtag") {
-                                0b111
+                            let caps: u16 = if cfg!(feature = "bridge-usb-otg") {
+                                0b1011
+                            } else if cfg!(feature = "bridge-usb-jtag") {
+                                0b0111
                             } else {
-                                0b011
+                                0b0011
                             };
                             let _ = push_dev_event(
                                 &mut dev_prod,
@@ -644,6 +733,7 @@ fn main() -> ! {
                         }
                         match session.enqueue_tx(&cmd.data[..usize::from(cmd.len)]) {
                             Ok(()) => {
+                                host_tx_accepted = host_tx_accepted.wrapping_add(1);
                                 last_credits = session.tx_credits() as u8;
                             }
                             Err(SessionTxError::QueueFull) => {
@@ -662,12 +752,20 @@ fn main() -> ! {
                             }
                         }
                     }
+                    HostCmdKind::RejectOversize => {
+                        let _ = push_dev_event(
+                            &mut dev_prod,
+                            DevEventKind::Error(ModemErrCode::PayloadTooLarge),
+                            &[],
+                        );
+                    }
                     HostCmdKind::PollTelemetry => {
                         let _ = push_dev_event(
                             &mut dev_prod,
                             DevEventKind::Telemetry(make_modem_telemetry(
                                 session,
-                                ofdm_scratch.harq_combines(),
+                                modem_scratch.harq_combines(),
+                                host_tx_accepted,
                             )),
                             &[],
                         );
@@ -716,7 +814,7 @@ fn main() -> ! {
                             Esp32S3Pie,
                             prof,
                             words,
-                            ofdm_scratch,
+                            modem_scratch.as_ofdm(),
                             &mut handle,
                         );
                     } else if cur_mcs.is_msk() {
@@ -726,45 +824,54 @@ fn main() -> ! {
                             Esp32S3Pie,
                             prof,
                             words,
-                            msk_scratch,
+                            modem_scratch.as_msk(),
                             &mut handle,
                         );
                     }
                 });
 
-                // 3. Complete physical TX timing handoff, then poll LinkSession MAC actions
-                // only when Core 0 has finished executing all previously queued radio commands.
+                // 3. Complete physical TX timing handoff, then poll LinkSession MAC actions.
+                // When `more_in_burst` was true, Core 1 pipelines the next burst frame into
+                // slot 2 of `C1_TO_RADIO` while Core 0 is still transmitting frame 0; only the
+                // terminal frame of a burst (`!more_in_burst`) sets `awaiting_tx_done` to
+                // re-anchor the SACK/ACK RTT clock to actual RF TX completion.
                 let radio_idle = RADIO_DONE_SEQ.load(Ordering::Acquire) == cmds_pushed;
                 if awaiting_tx_done && radio_idle {
                     awaiting_tx_done = false;
                     session.on_tx_complete(t_boot.elapsed().as_micros());
                 }
-                if radio_idle && radio_prod.has_space() {
+                if !awaiting_tx_done && radio_prod.has_space() {
                     let now_poll = t_boot.elapsed().as_micros();
                     let busy = CCA_BUSY.load(Ordering::Relaxed);
                     match session.poll_action_with(Esp32S3Pie, now_poll, busy, &mut wire_buf) {
                         SessionAction::Idle => {}
                         SessionAction::Retune { freq_khz, mcs } => {
-                            ofdm_scratch.reset_harq();
+                            modem_scratch.reset_harq();
                             if push_radio_cmd(
                                 &mut radio_prod,
                                 RadioCmdKind::Retune { freq_khz, mcs },
                                 &[],
                             ) {
                                 cmds_pushed = cmds_pushed.wrapping_add(1);
+                                awaiting_tx_done = true;
                             }
                             let _ = push_dev_event(
                                 &mut dev_prod,
                                 DevEventKind::Telemetry(make_modem_telemetry(
                                     session,
-                                    ofdm_scratch.harq_combines(),
+                                    modem_scratch.harq_combines(),
+                                    host_tx_accepted,
                                 )),
                                 &[],
                             );
                             last_tel_at = Instant::now();
                         }
                         SessionAction::TxFrame {
-                            len, mcs, ifg_us, ..
+                            len,
+                            mcs,
+                            more_in_burst,
+                            ifg_us,
+                            ..
                         } => {
                             if push_radio_cmd(
                                 &mut radio_prod,
@@ -772,7 +879,7 @@ fn main() -> ! {
                                 &wire_buf[..len],
                             ) {
                                 cmds_pushed = cmds_pushed.wrapping_add(1);
-                                awaiting_tx_done = true;
+                                awaiting_tx_done = !more_in_burst;
                             }
                         }
                         SessionAction::NonceError(_) => {
@@ -787,20 +894,23 @@ fn main() -> ! {
 
                 // 4. Push telemetry immediately on credit replenish or every 250 ms.
                 let cur_credits = session.tx_credits() as u8;
-                if cur_credits > last_credits || last_tel_at.elapsed() >= Duration::from_millis(250)
+                if cur_credits < last_credits {
+                    last_credits = cur_credits;
+                } else if (cur_credits > last_credits
+                    || last_tel_at.elapsed() >= Duration::from_millis(250))
+                    && dev_prod.has_space()
                 {
                     last_credits = cur_credits;
-                    if dev_prod.has_space() {
-                        let _ = push_dev_event(
-                            &mut dev_prod,
-                            DevEventKind::Telemetry(make_modem_telemetry(
-                                session,
-                                ofdm_scratch.harq_combines(),
-                            )),
-                            &[],
-                        );
-                        last_tel_at = Instant::now();
-                    }
+                    let _ = push_dev_event(
+                        &mut dev_prod,
+                        DevEventKind::Telemetry(make_modem_telemetry(
+                            session,
+                            modem_scratch.harq_combines(),
+                            host_tx_accepted,
+                        )),
+                        &[],
+                    );
+                    last_tel_at = Instant::now();
                 }
             }
         })

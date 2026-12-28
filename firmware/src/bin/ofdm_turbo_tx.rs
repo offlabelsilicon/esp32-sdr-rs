@@ -31,6 +31,9 @@ const OFDM_TX_AMP: i16 = 340;
 const MSK_TX_AMP: i16 = 192;
 const MAX_DAC_WORDS: usize = 10_240;
 const SACK_BURST_WORDS: usize = 3_584;
+/// Explicit single-bank `OFDM-64QAM` benchmark payload (`226 B` -> `254 B` encrypted wire ->
+/// `11` data symbols + `7` preamble = `7,360` DAC words `<= MAX_DAC_WORDS = 10,240`).
+const TURBO_OFDM64_PAYLOAD: usize = 226;
 
 // `(MCS, payload_len, win_len, bursts, ifg_us)` — SACK wait timeouts derive from `Mcs::sack_timeout_ms`.
 // MSK-4M uses a short inter-frame gap matching Core 1's ~150 us demod turnaround; OFDM
@@ -38,7 +41,7 @@ const SACK_BURST_WORDS: usize = 3_584;
 const SWEEPS: &[(Mcs, usize, u8, u32, u64)] = &[
     (Mcs::Msk4m, 160, 16, 40, 180),
     (Mcs::Msk4m, 128, 16, 40, 160),
-    (Mcs::Ofdm64Qam, MAX_PAYLOAD, 9, 24, 0),
+    (Mcs::Ofdm64Qam, TURBO_OFDM64_PAYLOAD, 9, 24, 0),
     (Mcs::Ofdm16Qam, 160, 8, 24, 0),
 ];
 

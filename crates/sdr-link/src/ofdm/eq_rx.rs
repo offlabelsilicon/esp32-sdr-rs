@@ -196,19 +196,14 @@ fn estimate_fine_cfo_and_channel<
 
     // By DFT linearity, coherently averaging the 4 identical LTF symbols in time and running
     // one 64-pt FFT yields the exact same 4x-averaged channel estimate `H[k]` as 4 FFTs.
-    scratch.fft.fill(Complex32::ZERO);
-    let cfo_step_u = cfo_total as u32;
-    for s in 0..NUM_LTF {
-        let sym_start = lock.ltf0_start + s * OFDM_SYM;
-        let mut phase = ((s * OFDM_SYM) as i32).wrapping_mul(cfo_total) as u32;
-        for (n, slot) in scratch.fft.iter_mut().enumerate() {
-            let samp = rx8_sample(words, sym_start + n, lock.dc_i, lock.dc_q);
-            let (c, sn) = sincos_q15(phase);
-            slot.re += (samp.re * c + samp.im * sn + 1_024) >> 11;
-            slot.im += (samp.im * c - samp.re * sn + 1_024) >> 11;
-            phase = phase.wrapping_add(cfo_step_u);
-        }
-    }
+    accel.ofdm_ltf_avg_iq10(
+        words,
+        lock.ltf0_start,
+        cfo_total,
+        lock.dc_i,
+        lock.dc_q,
+        &mut scratch.fft,
+    );
     let exp_ltf = accel.fft_bfp(&mut scratch.fft);
 
     scratch.h.fill(Complex32::ZERO);

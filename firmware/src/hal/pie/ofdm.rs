@@ -283,3 +283,108 @@ pub(crate) fn ofdm_eq_and_demap_symbol_iram(
     }
     *deint_idx = idx;
 }
+
+/// IRAM-resident `8.0 MS/s` OFDM cyclic-prefix + amplitude scaler (`64 -> 80` samples).
+#[esp_hal::ram]
+pub(crate) fn ofdm_render_sym_8m_iram(
+    buf: &[Complex32; 64],
+    exp: u8,
+    amp: i16,
+    out: &mut [sdr_core::Sample; 80],
+) {
+    let a = i32::from(amp);
+    let sh = u32::from(exp).min(6);
+    for (dst, &src) in out[..16].iter_mut().zip(&buf[48..]) {
+        let re = ((((src.re << sh) * a) + 65_536) >> 17).clamp(-240, 240) as i16;
+        let im = ((((src.im << sh) * a) + 65_536) >> 17).clamp(-240, 240) as i16;
+        *dst = sdr_core::Sample::new(re, im);
+    }
+    for (dst, &src) in out[16..].iter_mut().zip(buf.iter()) {
+        let re = ((((src.re << sh) * a) + 65_536) >> 17).clamp(-240, 240) as i16;
+        let im = ((((src.im << sh) * a) + 65_536) >> 17).clamp(-240, 240) as i16;
+        *dst = sdr_core::Sample::new(re, im);
+    }
+}
+
+/// IRAM-resident 4x coherent LTF time-domain averaging using 1-cycle `SIN256_DRAM` lookups.
+#[allow(clippy::too_many_arguments)]
+#[esp_hal::ram]
+pub(crate) fn ofdm_ltf_avg_iq10_iram(
+    words: &[u32],
+    ltf0_start: usize,
+    cfo_total: i32,
+    dc_i: i32,
+    dc_q: i32,
+    avg_out: &mut [Complex32; 64],
+) {
+    avg_out.fill(Complex32::ZERO);
+    let end_word = (ltf0_start + 3 * 80 + 64) << 1;
+    if end_word > words.len() {
+        return;
+    }
+    let cfo_step_u = cfo_total as u32;
+    for s in 0..4usize {
+        let sym_start = ltf0_start + s * 80;
+        let mut phase = ((s * 80) as i32)
+            .wrapping_mul(cfo_total)
+            .wrapping_add(0x0080_0000) as u32;
+        for (n, slot) in avg_out.iter_mut().enumerate() {
+            let w_idx = (sym_start + n) << 1;
+            let w0 = words[w_idx];
+            let w1 = words[w_idx + 1];
+            let sr = (((w0 << 12) as i32) >> 22) + (((w1 << 12) as i32) >> 22) - dc_i;
+            let si = (((w0 << 22) as i32) >> 22) + (((w1 << 22) as i32) >> 22) - dc_q;
+            let idx = (phase >> 24) as usize;
+            let sn = i32::from(SIN256_DRAM[idx]);
+            let c = i32::from(SIN256_DRAM[(idx + 64) & 255]);
+            slot.re += (sr * c + si * sn + 1_024) >> 11;
+            slot.im += (si * c - sr * sn + 1_024) >> 11;
+            phase = phase.wrapping_add(cfo_step_u);
+        }
+    }
+}
+
+/// IRAM-resident `5x` linear-interpolation OFDM TX symbol renderer emitting `400`
+/// `40.0 MS/s` packed 10-bit Espressif DAC words (`(Q << 10) | I`) per `80`-sample symbol.
+#[esp_hal::ram]
+pub(crate) fn ofdm_interp5x_dac_iq10_iram(
+    prev: sdr_core::Sample,
+    sym: &[sdr_core::Sample; 80],
+    out: &mut [u32],
+) {
+    #[inline]
+    fn pack_dac(re: i32, im: i32) -> u32 {
+        (((im as u32) & 0x3FF) << 10) | ((re as u32) & 0x3FF)
+    }
+    if out.len() < 400 {
+        return;
+    }
+    let mut p_re = i32::from(prev.re);
+    let mut p_im = i32::from(prev.im);
+    let mut pos = 0usize;
+    for &next_s in sym {
+        let n_re = i32::from(next_s.re);
+        let n_im = i32::from(next_s.im);
+        let d_re = n_re - p_re;
+        let d_im = n_im - p_im;
+        // Exact incremental Q15 stepping: 1 multiply per component instead of 4.
+        let s_re = d_re * 6_554;
+        let s_im = d_im * 6_554;
+        let mut a_re = s_re + 16_384;
+        let mut a_im = s_im + 16_384;
+        out[pos] = pack_dac(p_re + (a_re >> 15), p_im + (a_im >> 15));
+        a_re += s_re;
+        a_im += s_im;
+        out[pos + 1] = pack_dac(p_re + (a_re >> 15), p_im + (a_im >> 15));
+        a_re += s_re;
+        a_im += s_im;
+        out[pos + 2] = pack_dac(p_re + (a_re >> 15), p_im + (a_im >> 15));
+        a_re += s_re;
+        a_im += s_im;
+        out[pos + 3] = pack_dac(p_re + (a_re >> 15), p_im + (a_im >> 15));
+        out[pos + 4] = pack_dac(n_re, n_im);
+        pos += 5;
+        p_re = n_re;
+        p_im = n_im;
+    }
+}

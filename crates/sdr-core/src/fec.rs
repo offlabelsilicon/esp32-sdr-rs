@@ -153,17 +153,19 @@ pub fn conv_encode_bytes(input: &[u8], rate: CodeRate, out_bits: &mut [u8]) -> u
 }
 
 /// Sliding-window Viterbi traceback depth (`64` steps = `9.1x` constraint length `K = 7`,
-/// guaranteeing full path-merge convergence even on punctured `R = 2/3` and `R = 3/4` codes).
+/// exceeding the `2.5 * (K - 1) / (1 - R)` path-merge horizon across `R = 1/2` (`30`),
+/// punctured `R = 2/3` (`45`), and punctured `R = 3/4` (`60`) codes).
 pub const VITERBI_TB_DEPTH: usize = 64;
 
-/// Sliding-window survivor ring size (`128` steps = `64` emit + `64` traceback = `1 KiB` flat).
-pub const VITERBI_WIN_STEPS: usize = VITERBI_TB_DEPTH * 2;
+/// Sliding-window survivor ring size (`256` steps = `192` emit + `64` traceback = `2 KiB` flat,
+/// cutting sliding-window traceback and survivor-shift overhead by `3x` on long OFDM frames).
+pub const VITERBI_WIN_STEPS: usize = 256;
 
-/// Caller-owned zero-heap sliding-window Viterbi traceback scratch (`1,024` bytes flat).
+/// Caller-owned zero-heap sliding-window Viterbi traceback scratch (`2,048` bytes flat).
 ///
-/// Decodes arbitrarily long frames (`1..=65,535` bytes) in constant `1 KiB` SRAM using a
-/// 64-step sliding traceback window (`> 9 * K`) with zero coding-gain loss versus full-packet
-/// traceback.
+/// Decodes arbitrarily long frames (`1..=65,535` bytes) in constant `2 KiB` SRAM using a
+/// 64-step sliding traceback window (`> 9 * K`) with full coding gain across `R = 1/2`,
+/// `R = 2/3`, and `R = 3/4` punctured codes.
 pub struct ViterbiScratch {
     /// Bit `s` of `survivors[t]` stores which predecessor (`0` = `s >> 1`, `1` = `(s >> 1) | 32`)
     /// won the ACS comparison for state `s` at window slot `t`.
@@ -179,14 +181,14 @@ impl ViterbiScratch {
         }
     }
 
-    /// Mutable access to the 128-entry survivor window for hardware [`crate::DspAccel`] backends.
+    /// Mutable access to the 256-entry survivor window for hardware [`crate::DspAccel`] backends.
     #[must_use]
     #[inline]
     pub fn survivors_mut(&mut self) -> &mut [u64; VITERBI_WIN_STEPS] {
         &mut self.survivors
     }
 
-    /// Read-only access to the 128-entry survivor window for hardware [`crate::DspAccel`] backends.
+    /// Read-only access to the 256-entry survivor window for hardware [`crate::DspAccel`] backends.
     #[must_use]
     #[inline]
     pub fn survivors(&self) -> &[u64; VITERBI_WIN_STEPS] {

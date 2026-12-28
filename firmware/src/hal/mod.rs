@@ -32,6 +32,138 @@ pub fn bss_dma_bounds() -> (usize, usize) {
     (bss_end, dma_base)
 }
 
+#[repr(C)]
+union ModemScratchUnion<
+    const OFDM_VIT: usize,
+    const OFDM_HARQ: usize,
+    const MSK_FM: usize,
+    const MSK_VIT: usize,
+    const MAX_WIRE: usize,
+> {
+    ofdm: core::mem::ManuallyDrop<sdr_link::OfdmScratch<OFDM_VIT, OFDM_HARQ, MAX_WIRE>>,
+    msk: core::mem::ManuallyDrop<sdr_link::MskScratch<MSK_FM, MSK_VIT, MAX_WIRE>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveModemScratch {
+    Ofdm,
+    Msk,
+}
+
+/// Safe mutually-exclusive static storage sharing `.bss` between `OfdmScratch` and
+/// `MskScratch` (`max(sizeof(Ofdm), sizeof(Msk))` instead of `sum`), saving ~18 KiB DRAM
+/// with zero stack temporaries on MCS tier switch.
+pub struct SharedModemScratch<
+    const OFDM_VIT: usize,
+    const OFDM_HARQ: usize,
+    const MSK_FM: usize,
+    const MSK_VIT: usize,
+    const MAX_WIRE: usize,
+> {
+    active: ActiveModemScratch,
+    harq_combines_total: u32,
+    storage: ModemScratchUnion<OFDM_VIT, OFDM_HARQ, MSK_FM, MSK_VIT, MAX_WIRE>,
+}
+
+impl<
+    const OFDM_VIT: usize,
+    const OFDM_HARQ: usize,
+    const MSK_FM: usize,
+    const MSK_VIT: usize,
+    const MAX_WIRE: usize,
+> Default for SharedModemScratch<OFDM_VIT, OFDM_HARQ, MSK_FM, MSK_VIT, MAX_WIRE>
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<
+    const OFDM_VIT: usize,
+    const OFDM_HARQ: usize,
+    const MSK_FM: usize,
+    const MSK_VIT: usize,
+    const MAX_WIRE: usize,
+> SharedModemScratch<OFDM_VIT, OFDM_HARQ, MSK_FM, MSK_VIT, MAX_WIRE>
+{
+    /// Creates a zero-initialized shared scratch cell suitable for `ConstStaticCell` (`.bss`).
+    #[must_use]
+    #[allow(clippy::large_stack_arrays)]
+    pub const fn new() -> Self {
+        Self {
+            active: ActiveModemScratch::Ofdm,
+            harq_combines_total: 0,
+            storage: ModemScratchUnion {
+                ofdm: core::mem::ManuallyDrop::new(sdr_link::OfdmScratch::new()),
+            },
+        }
+    }
+
+    /// Returns a mutable reference to `OfdmScratch`, zero-initializing in place on switch.
+    pub fn as_ofdm(&mut self) -> &mut sdr_link::OfdmScratch<OFDM_VIT, OFDM_HARQ, MAX_WIRE> {
+        if self.active != ActiveModemScratch::Ofdm {
+            // SAFETY: Both union variants are POD integer/bool arrays where all-zero bytes
+            // match `OfdmScratch::new()` exactly (`false` = 0u8, `0` ints).
+            unsafe {
+                core::ptr::write_bytes(
+                    core::ptr::addr_of_mut!(self.storage).cast::<u8>(),
+                    0,
+                    core::mem::size_of::<
+                        ModemScratchUnion<OFDM_VIT, OFDM_HARQ, MSK_FM, MSK_VIT, MAX_WIRE>,
+                    >(),
+                );
+            }
+            self.active = ActiveModemScratch::Ofdm;
+        }
+        // SAFETY: `self.active == ActiveModemScratch::Ofdm` and storage is validly initialized.
+        unsafe { &mut self.storage.ofdm }
+    }
+
+    /// Returns a mutable reference to `MskScratch`, zero-initializing in place on switch.
+    pub fn as_msk(&mut self) -> &mut sdr_link::MskScratch<MSK_FM, MSK_VIT, MAX_WIRE> {
+        if self.active != ActiveModemScratch::Msk {
+            if self.active == ActiveModemScratch::Ofdm {
+                // SAFETY: `self.active == ActiveModemScratch::Ofdm`.
+                let prev = unsafe { (*self.storage.ofdm).harq_combines() };
+                self.harq_combines_total = self.harq_combines_total.wrapping_add(prev);
+            }
+            // SAFETY: `MskScratch` is pure POD integer arrays where all-zero bytes match `new()`.
+            unsafe {
+                core::ptr::write_bytes(
+                    core::ptr::addr_of_mut!(self.storage).cast::<u8>(),
+                    0,
+                    core::mem::size_of::<
+                        ModemScratchUnion<OFDM_VIT, OFDM_HARQ, MSK_FM, MSK_VIT, MAX_WIRE>,
+                    >(),
+                );
+            }
+            self.active = ActiveModemScratch::Msk;
+        }
+        // SAFETY: `self.active == ActiveModemScratch::Msk` and storage is validly initialized.
+        unsafe { &mut self.storage.msk }
+    }
+
+    /// Resets any cached Chase-HARQ state if currently in OFDM mode.
+    pub fn reset_harq(&mut self) {
+        if self.active == ActiveModemScratch::Ofdm {
+            // SAFETY: `self.active == ActiveModemScratch::Ofdm`.
+            unsafe { (*self.storage.ofdm).reset_harq() };
+        }
+    }
+
+    /// Cumulative Chase-HARQ frame recoveries across OFDM sessions.
+    #[must_use]
+    pub fn harq_combines(&self) -> u32 {
+        if self.active == ActiveModemScratch::Ofdm {
+            // SAFETY: `self.active == ActiveModemScratch::Ofdm`.
+            let cur = unsafe { (*self.storage.ofdm).harq_combines() };
+            self.harq_combines_total.wrapping_add(cur)
+        } else {
+            self.harq_combines_total
+        }
+    }
+}
+
 /// Emergency lock-free UART0 FIFO writer for the panic handler (writes directly to
 /// `UART0_FIFO` after waiting for TX FIFO space so panics on either core are visible).
 pub fn uart_emergency_write_str(s: &str) {

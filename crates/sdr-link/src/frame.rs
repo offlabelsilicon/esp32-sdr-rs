@@ -371,8 +371,12 @@ impl FrameFlags {
     pub const CSA: u8 = 1 << 2;
     /// Commits a negotiated MCS switch to `peer_mcs_hint`.
     pub const MCS_COMMIT: u8 = 1 << 1;
-    /// More fragments follow in a SACK window burst.
+    /// On DATA frames: more fragments follow in a SACK window burst.
     pub const FRAG: u8 = 1 << 0;
+    /// On ACK / SACK frames: Reverse Direction Grant (`MORE_DATA`) signaling that the
+    /// responder has queued reverse DATA to transmit immediately after this reply so the
+    /// peer yields for one bounded reverse TXOP instead of colliding half-duplex.
+    pub const MORE_DATA: u8 = 1 << 0;
 
     /// Returns `true` if all bits in `mask` are set.
     #[must_use]

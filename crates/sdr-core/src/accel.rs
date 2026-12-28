@@ -268,6 +268,101 @@ pub trait DspAccel: Copy {
         crate::dsp::modulate_2fsk_bytes_dac_iq10(bytes, sps, dphi, amp, out)
     }
 
+    /// Converts one `64`-pt IFFT symbol (`buf`, `exp`) into an `80`-sample `8.0 MS/s`
+    /// cyclic-prefixed OFDM symbol scaled by `amp` (IRAM-resident on `ESP32-S3`).
+    #[inline]
+    fn ofdm_render_sym_8m(self, buf: &[Complex32; 64], exp: u8, amp: i16, out: &mut [Sample; 80]) {
+        let a = i32::from(amp);
+        let sh = u32::from(exp).min(6);
+        for (dst, &src) in out[..16].iter_mut().zip(&buf[48..]) {
+            let re = ((((src.re << sh) * a) + 65_536) >> 17).clamp(-240, 240) as i16;
+            let im = ((((src.im << sh) * a) + 65_536) >> 17).clamp(-240, 240) as i16;
+            *dst = Sample::new(re, im);
+        }
+        for (dst, &src) in out[16..].iter_mut().zip(buf.iter()) {
+            let re = ((((src.re << sh) * a) + 65_536) >> 17).clamp(-240, 240) as i16;
+            let im = ((((src.im << sh) * a) + 65_536) >> 17).clamp(-240, 240) as i16;
+            *dst = Sample::new(re, im);
+        }
+    }
+
+    /// Computes fine 2-symbol LTF phase correlation `(pf_re, pf_im)` and coherently averages
+    /// all 4 LTF symbols into `avg_out` (`[Complex32; 64]`) in IRAM on `ESP32-S3`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn ofdm_ltf_avg_iq10(
+        self,
+        words: &[u32],
+        ltf0_start: usize,
+        cfo_total: i32,
+        dc_i: i32,
+        dc_q: i32,
+        avg_out: &mut [Complex32; 64],
+    ) {
+        avg_out.fill(Complex32::ZERO);
+        let cfo_step_u = cfo_total as u32;
+        for s in 0..4usize {
+            let sym_start = ltf0_start + s * 80;
+            let mut phase = ((s * 80) as i32).wrapping_mul(cfo_total) as u32;
+            for (n, slot) in avg_out.iter_mut().enumerate() {
+                let k = sym_start + n;
+                let s0 = Sample::from_esp_iq10(words[k << 1]);
+                let s1 = Sample::from_esp_iq10(words[(k << 1) + 1]);
+                let sr = i32::from(s0.re) + i32::from(s1.re) - dc_i;
+                let si = i32::from(s0.im) + i32::from(s1.im) - dc_q;
+                let (sn, c) = sincos_interp_q15(phase);
+                slot.re += (sr * c + si * sn + 1_024) >> 11;
+                slot.im += (si * c - sr * sn + 1_024) >> 11;
+                phase = phase.wrapping_add(cfo_step_u);
+            }
+        }
+    }
+
+    /// Emits one complete `80`-sample `8.0 MS/s` OFDM symbol as `400` `40.0 MS/s` `5x`
+    /// linearly interpolated Espressif 10-bit DAC words into `out[..400]`.
+    ///
+    /// On `ESP32-S3` this runs directly from IRAM (`ofdm_interp5x_dac_iq10_iram`),
+    /// avoiding SPI Flash cache misses across the `14,400`-word burst fill loop.
+    #[inline]
+    fn ofdm_interp5x_dac_iq10(self, prev: Sample, sym: &[Sample; 80], out: &mut [u32]) {
+        if out.len() < 400 {
+            return;
+        }
+        let mut p_re = i32::from(prev.re);
+        let mut p_im = i32::from(prev.im);
+        let mut pos = 0usize;
+        for &next_s in sym {
+            let n_re = i32::from(next_s.re);
+            let n_im = i32::from(next_s.im);
+            let d_re = n_re - p_re;
+            let d_im = n_im - p_im;
+            out[pos] = Sample::new(
+                (p_re + ((d_re * 6_554 + 16_384) >> 15)) as i16,
+                (p_im + ((d_im * 6_554 + 16_384) >> 15)) as i16,
+            )
+            .to_esp_dac_iq10();
+            out[pos + 1] = Sample::new(
+                (p_re + ((d_re * 13_107 + 16_384) >> 15)) as i16,
+                (p_im + ((d_im * 13_107 + 16_384) >> 15)) as i16,
+            )
+            .to_esp_dac_iq10();
+            out[pos + 2] = Sample::new(
+                (p_re + ((d_re * 19_661 + 16_384) >> 15)) as i16,
+                (p_im + ((d_im * 19_661 + 16_384) >> 15)) as i16,
+            )
+            .to_esp_dac_iq10();
+            out[pos + 3] = Sample::new(
+                (p_re + ((d_re * 26_214 + 16_384) >> 15)) as i16,
+                (p_im + ((d_im * 26_214 + 16_384) >> 15)) as i16,
+            )
+            .to_esp_dac_iq10();
+            out[pos + 4] = next_s.to_esp_dac_iq10();
+            pos += 5;
+            p_re = n_re;
+            p_im = n_im;
+        }
+    }
+
     /// Fused 48-data-subcarrier OFDM zero-forcing (ZF) equalize + common phase error
     /// (CPE) and frequency-slope derotation + CSI-weighted Max-Log-MAP LLR demap
     /// (`mod_code`: `0` = QPSK, `1` = 16-QAM, `2` = 64-QAM) + additive deinterleave

@@ -8,8 +8,8 @@ use super::math::{pick_interleave_stride, sig_crc6};
 use super::pilots_ltf::{DATA_CARRIERS, PILOT_BINS, PILOT_SIGNS, fill_ltf_freq, fill_stf_freq};
 use super::qam::{Q12, QPSK_A, map_pam4, map_pam8};
 use super::{
-    NUM_LTF, NUM_STF, OFDM_CP, OFDM_DATA_CARRIERS, OFDM_N, OFDM_SYM, OfdmMod, OfdmProfile,
-    PREAMBLE_SYMS, TX_OSR,
+    NUM_LTF, NUM_STF, OFDM_DATA_CARRIERS, OFDM_N, OFDM_SYM, OfdmMod, OfdmProfile, PREAMBLE_SYMS,
+    TX_OSR,
 };
 
 /// Full 10-bit wire ceiling coded-bit upper bound (`ceil((1023*8 + 6) * 2 / 288) * 288 = 16,416` bits).
@@ -27,22 +27,19 @@ const fn parity7(x: u8) -> u8 {
     (x.count_ones() & 1) as u8
 }
 
-/// Converts one `8 MS/s` symbol from `ifft_bfp_unscaled` (`buf`, `exp`) into `80`
-/// `Sample` values (16-sample CP + 64-sample body) with constant gain across all symbols.
-fn render_ofdm_sym_8m(buf: &[Complex32; OFDM_N], exp: u8, amp: i16, out: &mut [Sample; OFDM_SYM]) {
-    let a = i32::from(amp);
-    let sh = u32::from(exp).min(6);
-    for (dst, &src) in out[..OFDM_CP].iter_mut().zip(&buf[OFDM_N - OFDM_CP..]) {
-        let re = ((((src.re << sh) * a) + 65_536) >> 17).clamp(-240, 240) as i16;
-        let im = ((((src.im << sh) * a) + 65_536) >> 17).clamp(-240, 240) as i16;
-        *dst = Sample::new(re, im);
+/// Precomputed 128-entry `K=7` `(G0, G1)` lookup table (`(c0 << 1) | c1`) eliminating
+/// per-bit `count_ones` loops during convolutional TX encoding.
+const CONV_K7_LUT: [u8; 128] = {
+    let mut lut = [0u8; 128];
+    let mut s = 0usize;
+    while s < 128 {
+        let c0 = parity7((s as u8) & CONV_G0);
+        let c1 = parity7((s as u8) & CONV_G1);
+        lut[s] = (c0 << 1) | c1;
+        s += 1;
     }
-    for (dst, &src) in out[OFDM_CP..].iter_mut().zip(buf.iter()) {
-        let re = ((((src.re << sh) * a) + 65_536) >> 17).clamp(-240, 240) as i16;
-        let im = ((((src.im << sh) * a) + 65_536) >> 17).clamp(-240, 240) as i16;
-        *dst = Sample::new(re, im);
-    }
-}
+    lut
+};
 
 /// Zero-allocation streaming `40.0 MS/s` DAC TX generator for `MCS 5..=7` OFDM frames.
 ///
@@ -157,66 +154,91 @@ impl<A: DspAccel> OfdmTxStream<A> {
 
         let mut lfsr: u16 = ((profile.net_id ^ 0x01FF) & 0x01FF).max(1);
         let mut conv_reg = 0u8;
-        let mut step = 0usize;
-        for &raw_byte in wire_frame {
-            let wb = raw_byte ^ ((lfsr & 0xFF) as u8);
-            let lo4 = (lfsr ^ (lfsr >> 5)) & 0x0F;
-            let hi4 = ((lfsr >> 4) ^ lo4) & 0x0F;
-            lfsr = (lfsr >> 8) | (lo4 << 1) | (hi4 << 5);
-
-            for bit in (0..8).rev() {
-                conv_reg = ((conv_reg << 1) | ((wb >> bit) & 1)) & 0x7F;
-                let c0 = parity7(conv_reg & CONV_G0);
-                let c1 = parity7(conv_reg & CONV_G1);
-                match rate {
-                    CodeRate::R1_2 => {
-                        emit_coded(c0, &mut st.inter_bits);
-                        emit_coded(c1, &mut st.inter_bits);
+        match rate {
+            CodeRate::R1_2 => {
+                for &raw_byte in wire_frame {
+                    let wb = raw_byte ^ ((lfsr & 0xFF) as u8);
+                    let lo4 = (lfsr ^ (lfsr >> 5)) & 0x0F;
+                    let hi4 = ((lfsr >> 4) ^ lo4) & 0x0F;
+                    lfsr = (lfsr >> 8) | (lo4 << 1) | (hi4 << 5);
+                    for bit in (0..8).rev() {
+                        conv_reg = ((conv_reg << 1) | ((wb >> bit) & 1)) & 0x7F;
+                        let pair = CONV_K7_LUT[usize::from(conv_reg)];
+                        emit_coded(pair >> 1, &mut st.inter_bits);
+                        emit_coded(pair & 1, &mut st.inter_bits);
                     }
-                    CodeRate::R2_3 => {
-                        emit_coded(c0, &mut st.inter_bits);
-                        if (step & 1) == 0 {
-                            emit_coded(c1, &mut st.inter_bits);
+                }
+                for _ in 0..6 {
+                    conv_reg = (conv_reg << 1) & 0x7F;
+                    let pair = CONV_K7_LUT[usize::from(conv_reg)];
+                    emit_coded(pair >> 1, &mut st.inter_bits);
+                    emit_coded(pair & 1, &mut st.inter_bits);
+                }
+            }
+            CodeRate::R2_3 => {
+                // Process 2 input bits at a time -> 3 punctured coded bits (pattern 11 10).
+                for &raw_byte in wire_frame {
+                    let wb = raw_byte ^ ((lfsr & 0xFF) as u8);
+                    let lo4 = (lfsr ^ (lfsr >> 5)) & 0x0F;
+                    let hi4 = ((lfsr >> 4) ^ lo4) & 0x0F;
+                    lfsr = (lfsr >> 8) | (lo4 << 1) | (hi4 << 5);
+                    for shift in [6u8, 4, 2, 0] {
+                        let b0 = (wb >> (shift + 1)) & 1;
+                        let b1 = (wb >> shift) & 1;
+                        conv_reg = ((conv_reg << 1) | b0) & 0x7F;
+                        let p0 = CONV_K7_LUT[usize::from(conv_reg)];
+                        emit_coded(p0 >> 1, &mut st.inter_bits);
+                        emit_coded(p0 & 1, &mut st.inter_bits);
+                        conv_reg = ((conv_reg << 1) | b1) & 0x7F;
+                        let p1 = CONV_K7_LUT[usize::from(conv_reg)];
+                        emit_coded(p1 >> 1, &mut st.inter_bits);
+                    }
+                }
+                for _ in 0..3 {
+                    conv_reg = (conv_reg << 1) & 0x7F;
+                    let p0 = CONV_K7_LUT[usize::from(conv_reg)];
+                    emit_coded(p0 >> 1, &mut st.inter_bits);
+                    emit_coded(p0 & 1, &mut st.inter_bits);
+                    conv_reg = (conv_reg << 1) & 0x7F;
+                    let p1 = CONV_K7_LUT[usize::from(conv_reg)];
+                    emit_coded(p1 >> 1, &mut st.inter_bits);
+                }
+            }
+            CodeRate::R3_4 => {
+                let mut step = 0usize;
+                for &raw_byte in wire_frame {
+                    let wb = raw_byte ^ ((lfsr & 0xFF) as u8);
+                    let lo4 = (lfsr ^ (lfsr >> 5)) & 0x0F;
+                    let hi4 = ((lfsr >> 4) ^ lo4) & 0x0F;
+                    lfsr = (lfsr >> 8) | (lo4 << 1) | (hi4 << 5);
+                    for bit in (0..8).rev() {
+                        conv_reg = ((conv_reg << 1) | ((wb >> bit) & 1)) & 0x7F;
+                        let pair = CONV_K7_LUT[usize::from(conv_reg)];
+                        match step % 3 {
+                            0 => {
+                                emit_coded(pair >> 1, &mut st.inter_bits);
+                                emit_coded(pair & 1, &mut st.inter_bits);
+                            }
+                            1 => emit_coded(pair >> 1, &mut st.inter_bits),
+                            _ => emit_coded(pair & 1, &mut st.inter_bits),
                         }
+                        step += 1;
                     }
-                    CodeRate::R3_4 => match step % 3 {
+                }
+                for _ in 0..6 {
+                    conv_reg = (conv_reg << 1) & 0x7F;
+                    let pair = CONV_K7_LUT[usize::from(conv_reg)];
+                    match step % 3 {
                         0 => {
-                            emit_coded(c0, &mut st.inter_bits);
-                            emit_coded(c1, &mut st.inter_bits);
+                            emit_coded(pair >> 1, &mut st.inter_bits);
+                            emit_coded(pair & 1, &mut st.inter_bits);
                         }
-                        1 => emit_coded(c0, &mut st.inter_bits),
-                        _ => emit_coded(c1, &mut st.inter_bits),
-                    },
-                }
-                step += 1;
-            }
-        }
-        // 6 zero tail bits.
-        for _ in 0..6 {
-            conv_reg = (conv_reg << 1) & 0x7F;
-            let c0 = parity7(conv_reg & CONV_G0);
-            let c1 = parity7(conv_reg & CONV_G1);
-            match rate {
-                CodeRate::R1_2 => {
-                    emit_coded(c0, &mut st.inter_bits);
-                    emit_coded(c1, &mut st.inter_bits);
-                }
-                CodeRate::R2_3 => {
-                    emit_coded(c0, &mut st.inter_bits);
-                    if (step & 1) == 0 {
-                        emit_coded(c1, &mut st.inter_bits);
+                        1 => emit_coded(pair >> 1, &mut st.inter_bits),
+                        _ => emit_coded(pair & 1, &mut st.inter_bits),
                     }
+                    step += 1;
                 }
-                CodeRate::R3_4 => match step % 3 {
-                    0 => {
-                        emit_coded(c0, &mut st.inter_bits);
-                        emit_coded(c1, &mut st.inter_bits);
-                    }
-                    1 => emit_coded(c0, &mut st.inter_bits),
-                    _ => emit_coded(c1, &mut st.inter_bits),
-                },
             }
-            step += 1;
         }
         for i in 0..(n_coded - raw_bits) {
             emit_coded(((i ^ (i >> 2) ^ 1) & 1) as u8, &mut st.inter_bits);
@@ -297,46 +319,16 @@ impl<A: DspAccel> OfdmTxStream<A> {
         }
 
         let exp = self.accel.ifft_bfp_unscaled(&mut freq);
-        render_ofdm_sym_8m(&freq, exp, self.amp, &mut self.cur_sym);
+        self.accel
+            .ofdm_render_sym_8m(&freq, exp, self.amp, &mut self.cur_sym);
         self.s_pos = 0;
         self.sub_pos = 0;
         self.sym_loaded = true;
     }
 
     fn emit_whole_symbol(&mut self, out: &mut [u32]) {
-        let mut p_re = i32::from(self.prev_samp.re);
-        let mut p_im = i32::from(self.prev_samp.im);
-        let mut pos = 0usize;
-        for &next_s in &self.cur_sym {
-            let n_re = i32::from(next_s.re);
-            let n_im = i32::from(next_s.im);
-            let d_re = n_re - p_re;
-            let d_im = n_im - p_im;
-            out[pos] = Sample::new(
-                (p_re + ((d_re * 6_554 + 16_384) >> 15)) as i16,
-                (p_im + ((d_im * 6_554 + 16_384) >> 15)) as i16,
-            )
-            .to_esp_dac_iq10();
-            out[pos + 1] = Sample::new(
-                (p_re + ((d_re * 13_107 + 16_384) >> 15)) as i16,
-                (p_im + ((d_im * 13_107 + 16_384) >> 15)) as i16,
-            )
-            .to_esp_dac_iq10();
-            out[pos + 2] = Sample::new(
-                (p_re + ((d_re * 19_661 + 16_384) >> 15)) as i16,
-                (p_im + ((d_im * 19_661 + 16_384) >> 15)) as i16,
-            )
-            .to_esp_dac_iq10();
-            out[pos + 3] = Sample::new(
-                (p_re + ((d_re * 26_214 + 16_384) >> 15)) as i16,
-                (p_im + ((d_im * 26_214 + 16_384) >> 15)) as i16,
-            )
-            .to_esp_dac_iq10();
-            out[pos + 4] = next_s.to_esp_dac_iq10();
-            pos += TX_OSR;
-            p_re = n_re;
-            p_im = n_im;
-        }
+        self.accel
+            .ofdm_interp5x_dac_iq10(self.prev_samp, &self.cur_sym, out);
         self.prev_samp = self.cur_sym[OFDM_SYM - 1];
         self.sym_idx += 1;
         self.sym_loaded = false;

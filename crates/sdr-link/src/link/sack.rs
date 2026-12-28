@@ -100,6 +100,18 @@ impl SackTxWindow {
         self.acked_mask.count_ones() as u8
     }
 
+    /// Returns the `peer_mcs_hint` advertised on every frame in this burst.
+    #[must_use]
+    pub(crate) const fn peer_mcs_hint(&self) -> Mcs {
+        self.peer_mcs_hint
+    }
+
+    /// Overrides `peer_mcs_hint` before the burst is transmitted (used to defer a voluntary
+    /// MCS step-down until queued frames larger than the target MCS MTU have drained).
+    pub(crate) fn set_peer_mcs_hint(&mut self, mcs: Mcs) {
+        self.peer_mcs_hint = mcs;
+    }
+
     /// Returns the deterministic [`LinkHeader`] for burst slot `slot` (`0..len`).
     ///
     /// Sets `FrameFlags::FRAG` deterministically to `slot + 1 < self.len` so

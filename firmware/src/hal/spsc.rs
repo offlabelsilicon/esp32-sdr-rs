@@ -117,8 +117,17 @@ impl<T, const SLOTS: usize> SpscProducer<'_, T, SLOTS> {
 
     /// Zero-copy in-place push: passes a mutable pointer-backed `MaybeUninit<T>` slot
     /// directly inside the static ring so large messages never live on the caller's stack.
-    /// Returns `true` if `init` wrote the slot and it was published, `false` if full.
-    pub fn try_push_with(&mut self, init: impl FnOnce(&mut core::mem::MaybeUninit<T>)) -> bool {
+    ///
+    /// The closure must initialize `slot` (e.g. via `slot.write(..)`) and return the
+    /// resulting `&mut T` pointing at `slot`.
+    /// Returns `true` if the slot was initialized and published, `false` if full.
+    ///
+    /// # Panics
+    /// Panics before publishing if `init` returns a reference that does not point at `slot`.
+    pub fn try_push_with<F>(&mut self, init: F) -> bool
+    where
+        F: for<'s> FnOnce(&'s mut core::mem::MaybeUninit<T>) -> &'s mut T,
+    {
         let head = self.ch.head.load(Ordering::Relaxed);
         let tail = self.ch.tail.load(Ordering::Acquire);
         if head.wrapping_sub(tail) >= SLOTS {
@@ -127,7 +136,12 @@ impl<T, const SLOTS: usize> SpscProducer<'_, T, SLOTS> {
         let mask = SpscChannel::<T, SLOTS>::MASK;
         // SAFETY: `&mut self` guarantees exclusive producer ownership of `slots[head & mask]`.
         let slot = unsafe { &mut *self.ch.slots[head & mask].get() };
-        init(slot);
+        let expected_ptr = slot.as_ptr();
+        let written: &mut T = init(slot);
+        assert!(
+            core::ptr::eq(core::ptr::from_ref(written), expected_ptr),
+            "SpscProducer::try_push_with closure must return the reference from slot.write(..)"
+        );
         self.ch.head.store(head.wrapping_add(1), Ordering::Release);
         true
     }
@@ -706,6 +720,7 @@ impl<
 
     /// Feeds an arbitrary-length chunk of `16 MS/s` packed `iq10` words into the gate.
     /// When `emit` is `false`, updates DC/noise tracking without publishing bursts (used for warm-up).
+    #[cfg_attr(feature = "esp32s3", esp_hal::ram)]
     pub fn push_chunk(
         &mut self,
         mut words: &[u32],

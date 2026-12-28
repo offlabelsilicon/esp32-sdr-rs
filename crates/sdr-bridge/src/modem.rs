@@ -214,7 +214,7 @@ pub struct ModemStatus {
     pub active_max_payload: u16,
     /// Static compile-time maximum wire frame capacity on this firmware.
     pub max_wire_cap: u16,
-    /// Capability flags (`bit 0 = hw_aes_ccm`, `bit 1 = dual_core`, `bit 2 = usb_jtag`).
+    /// Capability flags (`bit 0 = hw_aes_ccm`, `bit 1 = dual_core`, `bit 2 = usb_jtag`, `bit 3 = usb_otg`).
     pub caps_flags: u16,
 }
 
@@ -253,7 +253,7 @@ impl ModemStatus {
     }
 }
 
-/// Live modem telemetry + credit update (`51 B`).
+/// Live modem telemetry + credit update (`59 B`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModemTelemetry {
     /// Active MCS (`0..=7`).
@@ -286,15 +286,19 @@ pub struct ModemTelemetry {
     pub anchor_fallbacks: u32,
     /// Count of CSMA channel-busy TX deferrals.
     pub csma_defers: u32,
-    /// Cumulative RF DMA RX overruns on Core 0.
+    /// Cumulative RF DMA RX overruns and burst-ring drops on Core 0.
     pub rx_overruns: u32,
     /// Cumulative Chase-Combining HARQ recoveries on Core 1.
     pub harq_combines: u32,
+    /// Cumulative host `TxFrame` messages received and accepted by Core 1 (for credit resync).
+    pub host_tx_accepted: u32,
+    /// Cumulative host serial/USB RX drops (FIFO/ring overflows + COBS/CRC errors).
+    pub serial_rx_drops: u32,
 }
 
 impl ModemTelemetry {
     /// Encoded payload length (excluding the 1-byte `ModemMsgKind`).
-    pub const WIRE_LEN: usize = 51;
+    pub const WIRE_LEN: usize = 59;
 
     /// Encodes into `out[..Self::WIRE_LEN]`.
     pub fn encode_into(self, out: &mut [u8]) -> bool {
@@ -318,6 +322,8 @@ impl ModemTelemetry {
         out[39..43].copy_from_slice(&self.csma_defers.to_le_bytes());
         out[43..47].copy_from_slice(&self.rx_overruns.to_le_bytes());
         out[47..51].copy_from_slice(&self.harq_combines.to_le_bytes());
+        out[51..55].copy_from_slice(&self.host_tx_accepted.to_le_bytes());
+        out[55..59].copy_from_slice(&self.serial_rx_drops.to_le_bytes());
         true
     }
 
@@ -345,6 +351,8 @@ impl ModemTelemetry {
             csma_defers: u32::from_le_bytes([b[39], b[40], b[41], b[42]]),
             rx_overruns: u32::from_le_bytes([b[43], b[44], b[45], b[46]]),
             harq_combines: u32::from_le_bytes([b[47], b[48], b[49], b[50]]),
+            host_tx_accepted: u32::from_le_bytes([b[51], b[52], b[53], b[54]]),
+            serial_rx_drops: u32::from_le_bytes([b[55], b[56], b[57], b[58]]),
         })
     }
 }
@@ -642,6 +650,8 @@ mod tests {
             csma_defers: 3,
             rx_overruns: 0,
             harq_combines: 4,
+            host_tx_accepted: 1_235,
+            serial_rx_drops: 0,
         };
         let n3 = encode_dev_msg(ModemDevMsg::Telemetry(tel), &mut wire).expect("enc tel");
         assert_eq!(

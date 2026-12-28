@@ -13,6 +13,9 @@ mod rx_dma;
 mod tx_dma;
 /// IRAM-resident hardware-interrupt-backed `UART0` RX ring buffer.
 pub mod uart_rx;
+/// Bare-metal ESP32-S3 Full-Speed (`12 Mbps`) USB-OTG CDC-ACM serial driver.
+#[cfg(feature = "bridge-usb-otg")]
+pub mod usb_otg;
 
 #[cfg(feature = "tx")]
 pub use rf_ctrl::TxIqCal;

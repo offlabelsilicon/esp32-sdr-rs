@@ -13,6 +13,104 @@
 /// Fixed SAR header size in bytes (`msg_id: u16`, `offset: u16`, `total_len: u16`).
 pub const SAR_HDR_LEN: usize = 6;
 
+/// Magic 6-byte prefix identifying an L2 multi-packet batch frame (`total_len == 0`,
+/// which is strictly invalid for single-datagram [`SarHeader`] fragments).
+///
+/// Wire layout: `[0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00][len0: u16 LE][pkt0][len1: u16 LE][pkt1]...`
+pub const SAR_BATCH_MAGIC: [u8; SAR_HDR_LEN] = [0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00];
+
+/// Zero-heap builder coalescing multiple small complete datagrams (e.g. TCP ACKs, ICMP pings,
+/// DNS queries) into a single radio payload up to `max_payload` bytes.
+pub struct SarBatchBuilder<'a> {
+    out: &'a mut [u8],
+    cap: usize,
+    pos: usize,
+    count: usize,
+}
+
+impl<'a> SarBatchBuilder<'a> {
+    /// Starts a new batch inside `out[..max_payload.min(out.len())]`.
+    #[must_use]
+    pub fn new(out: &'a mut [u8], max_payload: usize) -> Option<Self> {
+        let cap = max_payload.min(out.len());
+        if cap < SAR_HDR_LEN + 3 {
+            return None;
+        }
+        out[..SAR_HDR_LEN].copy_from_slice(&SAR_BATCH_MAGIC);
+        Some(Self {
+            out,
+            cap,
+            pos: SAR_HDR_LEN,
+            count: 0,
+        })
+    }
+
+    /// Returns `true` if `datagram` fits in the remaining space of this batch.
+    #[must_use]
+    #[inline]
+    pub const fn can_fit(&self, datagram_len: usize) -> bool {
+        datagram_len > 0
+            && datagram_len <= u16::MAX as usize
+            && self.pos.saturating_add(2).saturating_add(datagram_len) <= self.cap
+    }
+
+    /// Appends one complete datagram to the batch. Returns `false` if it does not fit.
+    pub fn try_push(&mut self, datagram: &[u8]) -> bool {
+        if !self.can_fit(datagram.len()) {
+            return false;
+        }
+        let len_u16 = datagram.len() as u16;
+        self.out[self.pos..self.pos + 2].copy_from_slice(&len_u16.to_le_bytes());
+        self.pos += 2;
+        self.out[self.pos..self.pos + datagram.len()].copy_from_slice(datagram);
+        self.pos += datagram.len();
+        self.count += 1;
+        true
+    }
+
+    /// Number of datagrams currently packed in this batch.
+    #[must_use]
+    #[inline]
+    pub const fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Finalizes the batch and returns the total encoded byte length (`0` if empty).
+    #[must_use]
+    #[inline]
+    pub const fn finish(self) -> usize {
+        if self.count == 0 { 0 } else { self.pos }
+    }
+}
+
+/// Returns `true` if `frame` carries an L2 multi-packet batch built by [`SarBatchBuilder`].
+#[must_use]
+#[inline]
+pub fn is_sar_batch(frame: &[u8]) -> bool {
+    frame.len() >= SAR_HDR_LEN && frame[..SAR_HDR_LEN] == SAR_BATCH_MAGIC
+}
+
+/// Decodes a multi-packet batch frame, invoking `on_datagram` for each packed datagram
+/// and returning the number of datagrams delivered.
+pub fn decode_sar_batch(frame: &[u8], mut on_datagram: impl FnMut(&[u8])) -> usize {
+    if !is_sar_batch(frame) {
+        return 0;
+    }
+    let mut pos = SAR_HDR_LEN;
+    let mut count = 0usize;
+    while pos + 2 <= frame.len() {
+        let len = usize::from(u16::from_le_bytes([frame[pos], frame[pos + 1]]));
+        pos += 2;
+        if len == 0 || pos + len > frame.len() {
+            break;
+        }
+        on_datagram(&frame[pos..pos + len]);
+        pos += len;
+        count += 1;
+    }
+    count
+}
+
 /// Decoded 6-byte SAR fragment header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SarHeader {
@@ -295,6 +393,27 @@ impl<const MAX_DATAGRAM: usize, const SLOTS: usize, const COV_WORDS: usize>
             None
         }
     }
+
+    /// Processes either a multi-packet batch frame ([`SarBatchBuilder`]) or a single/fragmented
+    /// SAR frame, invoking `on_datagram` for each completed datagram and returning the count.
+    pub fn push_frame(
+        &mut self,
+        src_addr: u16,
+        frame: &[u8],
+        now_ms: u32,
+        scratch: &mut [u8],
+        mut on_datagram: impl FnMut(&[u8]),
+    ) -> usize {
+        if is_sar_batch(frame) {
+            return decode_sar_batch(frame, on_datagram);
+        }
+        if let Some(n) = self.push_fragment(src_addr, frame, now_ms, scratch) {
+            on_datagram(&scratch[..n]);
+            1
+        } else {
+            0
+        }
+    }
 }
 
 #[cfg(test)]
@@ -363,5 +482,32 @@ mod tests {
         assert_eq!(reasm.push_fragment(1, &fbuf[..n1], 1_000, &mut out), None);
         reasm.expire(1_600);
         assert!(!reasm.slots[0].active);
+    }
+
+    #[test]
+    fn multi_packet_batch_roundtrips_alongside_regular_sar() {
+        let mut wire = [0u8; 256];
+        let mut b = SarBatchBuilder::new(&mut wire, 200).expect("batch builder");
+        assert!(b.try_push(b"tcp-ack-1"));
+        assert!(b.try_push(b"tcp-ack-2"));
+        assert!(b.try_push(b"icmp-echo-payload-84b"));
+        assert_eq!(b.count(), 3);
+        let n = b.finish();
+        assert!(is_sar_batch(&wire[..n]));
+
+        let mut reasm = SarReassembler::<1_536, 2, 24>::new(1_000);
+        let mut scratch = [0u8; 1_536];
+        let mut got = [[0u8; 32]; 4];
+        let mut glens = [0usize; 4];
+        let mut gi = 0usize;
+        let delivered = reasm.push_frame(0x0012, &wire[..n], 50, &mut scratch, |pkt| {
+            got[gi][..pkt.len()].copy_from_slice(pkt);
+            glens[gi] = pkt.len();
+            gi += 1;
+        });
+        assert_eq!(delivered, 3);
+        assert_eq!(&got[0][..glens[0]], b"tcp-ack-1");
+        assert_eq!(&got[1][..glens[1]], b"tcp-ack-2");
+        assert_eq!(&got[2][..glens[2]], b"icmp-echo-payload-84b");
     }
 }

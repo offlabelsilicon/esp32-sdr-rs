@@ -244,6 +244,7 @@ pub struct LinkSession<
     last_rx_us: u64,
     last_tx_us: u64,
     csma_ready_us: u64,
+    rdg_yield_until_us: u64,
     csma_backoff_exp: u8,
     consec_tx_fails: u8,
     prng: u32,
@@ -294,6 +295,7 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
             last_rx_us: 0,
             last_tx_us: 0,
             csma_ready_us: 0,
+            rdg_yield_until_us: 0,
             csma_backoff_exp: 0,
             consec_tx_fails: 0,
             prng: if seed == 0 { 0x1337_BEEF } else { seed },
@@ -324,6 +326,7 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
         self.last_rx_us = 0;
         self.last_tx_us = 0;
         self.csma_ready_us = 0;
+        self.rdg_yield_until_us = 0;
         self.csma_backoff_exp = 0;
         self.consec_tx_fails = 0;
         self.prng = if seed == 0 { 0x1337_BEEF } else { seed };
@@ -372,12 +375,12 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
     /// `max_airtime_us` / `max_payload_cap` budgets.
     #[must_use]
     pub const fn max_payload_for_mcs(&self, mcs: Mcs) -> usize {
-        // Reserve 512 words (2 blocks) for pre-roll + burst-gate tail margins.
         let buf_air_us: u32 = if self.cfg.rx_burst_cap_words == 0 {
             0
         } else {
-            // Reserve 4 blocks (1,024 words) for pre-roll + hang tail + ring alignment.
-            let usable = self.cfg.rx_burst_cap_words.saturating_sub(1_024);
+            // Reserve 8 blocks (2,048 words = 128 us @ 16 MS/s) for pre-roll + hang tail +
+            // partial-block/wrap alignment so long MSK-1M-FEC frames never clip the RX ring.
+            let usable = self.cfg.rx_burst_cap_words.saturating_sub(2_048);
             let mult = if self.cfg.predecimated_rx && mcs.is_msk() {
                 mcs.rx_decim()
             } else {
@@ -402,6 +405,14 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
         if matches!(mcs, Mcs::Msk4m) && (eff_air_us == 0 || eff_air_us > 405) {
             eff_air_us = 405;
         }
+        // Keep all non-CSS raw 16 MS/s / 40 MS/s bursts <= 800 us (~12,800 RX words,
+        // <= 32,000 TX DAC words = 2 pre-filled TX DMA banks) so every burst fits cleanly
+        // inside `RX_RING` with pre-roll + hang + wrap headroom and never needs a 3rd TX
+        // DMA bank refill (`OFDM-64QAM` 680 B = 360 us and `OFDM-16QAM` 680 B = 640 us
+        // stay at full MTU; `OFDM-QPSK` caps cleanly at 415 B / 800 us).
+        if !mcs.is_css() && !self.cfg.predecimated_rx && (eff_air_us == 0 || eff_air_us > 800) {
+            eff_air_us = 800;
+        }
         let mut lim = mcs.max_payload_for_budget(
             eff_air_us,
             MAX_WIRE,
@@ -418,10 +429,37 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
         lim
     }
 
-    /// Returns the maximum safe user payload length (in bytes) for the currently active MCS.
+    /// Returns the maximum safe user payload length (in bytes) advertised for **new** host frames.
+    ///
+    /// When a voluntary MCS step-down is desired while larger queued frames are still draining
+    /// at the current MCS, this proactively advertises the target MCS's smaller payload ceiling
+    /// so the host immediately fragments new traffic for the upcoming tier without losing
+    /// queued datagrams across the downshift.
     #[must_use]
-    pub const fn active_max_payload(&self) -> usize {
-        self.max_payload_for_mcs(self.ctrl.current_mcs())
+    pub fn active_max_payload(&self) -> usize {
+        let cur = self.ctrl.current_mcs();
+        let cur_lim = self.max_payload_for_mcs(cur);
+        let desired = self.ctrl.desired_mcs();
+        if (desired as u8) < (cur as u8) {
+            cur_lim.min(self.max_payload_for_mcs(desired))
+        } else {
+            cur_lim
+        }
+    }
+
+    /// Returns `true` if any queued TX slot from `start_idx..self.tx_count` exceeds the
+    /// maximum payload size permitted by `target_mcs`.
+    fn has_oversized_queued_after(&self, start_idx: usize, target_mcs: Mcs) -> bool {
+        let target_lim = self.max_payload_for_mcs(target_mcs);
+        let mut i = start_idx;
+        while i < self.tx_count {
+            let idx = (self.tx_head + i) % TX_SLOTS;
+            if usize::from(self.tx_ring[idx].len) > target_lim {
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 
     /// Returns a live telemetry snapshot.
@@ -430,10 +468,10 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
     /// window that has not yet been popped from `tx_ring`, preserving the exact monotonic
     /// flow-control invariant `tx_ok + tx_fail == retired_user_frames`.
     #[must_use]
-    pub const fn telemetry(&self) -> LinkTelemetry {
+    pub fn telemetry(&self) -> LinkTelemetry {
         let stats = self.ctrl.stats();
         let unretired_acked = match self.in_flight {
-            TxInFlight::SackBurst { win, .. } => win.acked_count() as u32,
+            TxInFlight::SackBurst { win, .. } => u32::from(win.acked_count()),
             TxInFlight::Single { .. } | TxInFlight::None => 0,
         };
         LinkTelemetry {
@@ -464,7 +502,9 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
         if self.tx_count >= TX_SLOTS {
             return Err(SessionTxError::QueueFull);
         }
-        if payload.len() > self.active_max_payload() {
+        // Accept up to the currently active MCS MTU so frames already in flight from the host
+        // during a proactive voluntary step-down still drain cleanly before the MCS shifts.
+        if payload.len() > self.max_payload_for_mcs(self.ctrl.current_mcs()) {
             return Err(SessionTxError::PayloadTooLarge);
         }
         let idx = (self.tx_head + self.tx_count) % TX_SLOTS;
@@ -500,7 +540,10 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
             } => Some(self.ack_wait_us(hdr.current_mcs, usize::from(hdr.payload_len))),
             TxInFlight::SackBurst {
                 pending_tx_mask: 0, ..
-            } => Some(self.sack_wait_us(self.ctrl.current_mcs(), self.active_max_payload())),
+            } => {
+                let mcs = self.ctrl.current_mcs();
+                Some(self.sack_wait_us(mcs, self.max_payload_for_mcs(mcs)))
+            }
             _ => None,
         };
         if let Some(wait_us) = wait_us {
@@ -581,20 +624,45 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
                 self.rx_sack_last_csa = frame.hdr.csa;
             }
             if is_frag {
-                self.in_rx_sack_burst = true;
-                // Flush SACK automatically if the final non-FRAG frame is lost.
+                // Flush SACK automatically if the final non-FRAG frame is lost. Never push
+                // an already-armed flush deadline forward on a duplicate FRAG retry so a lost
+                // burst tail cannot livelock against the sender's SACK timeout.
                 let flush_delay_us = u64::from(self.burst_tail_flush_us(mcs));
-                self.rx_sack_flush_us = now_us.saturating_add(flush_delay_us);
+                let candidate = now_us.saturating_add(flush_delay_us);
+                if !self.in_rx_sack_burst || is_new {
+                    self.rx_sack_flush_us = candidate;
+                } else {
+                    self.rx_sack_flush_us = self.rx_sack_flush_us.min(candidate);
+                }
+                self.in_rx_sack_burst = true;
             } else {
                 self.in_rx_sack_burst = false;
+                // Peer finished its reverse burst; cancel any remaining RDG yield window.
+                self.rdg_yield_until_us = 0;
                 self.queue_sack_reply();
             }
         } else {
             self.sack_rx.clear();
+            self.rdg_yield_until_us = 0;
             if is_new && !frame.payload_bytes().is_empty() {
                 on_data(frame.payload_bytes(), meta);
             }
-            if let Ok((ack_hdr, ack_pay, commit_mcs)) = self.ctrl.prepare_ack_for(frame, meta) {
+            if let Ok((mut ack_hdr, ack_pay, mut commit_mcs)) =
+                self.ctrl.prepare_ack_for(frame, meta)
+            {
+                // Defer a peer-requested voluntary step-down while our own TX queue still holds
+                // frames larger than the target MCS MTU so reverse traffic drains losslessly.
+                if let Some(next) = commit_mcs
+                    && (next as u8) < (self.ctrl.current_mcs() as u8)
+                    && self.has_oversized_queued_after(0, next)
+                {
+                    ack_hdr.flags.0 &= !FrameFlags::MCS_COMMIT;
+                    ack_hdr.peer_mcs_hint = self.ctrl.current_mcs();
+                    commit_mcs = None;
+                }
+                if self.tx_count > 0 && matches!(self.in_flight, TxInFlight::None) {
+                    ack_hdr.flags.0 |= FrameFlags::MORE_DATA;
+                }
                 self.pending_reply = Some(PendingReply::Ack {
                     hdr: ack_hdr,
                     payload: ack_pay,
@@ -820,15 +888,15 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
 
         // 5. Start a new TXOP burst (or single DATA frame) if queue non-empty.
         if self.tx_count > 0 {
-            if now_us < self.csma_ready_us {
+            if now_us < self.csma_ready_us || now_us < self.rdg_yield_until_us {
                 return SessionAction::Idle;
             }
             if channel_busy {
                 self.defer_csma(now_us);
                 return SessionAction::Idle;
             }
-            // Drop head frame if an MCS downshift made it physically too large to capture.
-            let max_pay = self.active_max_payload();
+            // Drop head frame only if an involuntary fallback left it larger than the active MCS.
+            let max_pay = self.max_payload_for_mcs(self.ctrl.current_mcs());
             while self.tx_count > 0 && usize::from(self.tx_ring[self.tx_head].len) > max_pay {
                 self.ctrl.record_tx_fail(1);
                 self.pop_tx_slots(1);
@@ -936,13 +1004,22 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
             self.mcs_shifts = self.mcs_shifts.wrapping_add(1);
             self.pending_retune = true;
         }
+        let has_rdg = hdr.flags.has(FrameFlags::MORE_DATA);
+        if has_rdg {
+            // Peer will yield for our reverse TXOP; fire immediately after minimal IFG.
+            self.csma_ready_us = now_us;
+        }
         self.last_tx_us = now_us;
         SessionAction::TxFrame {
             len: wlen,
             mcs: tx_mcs,
             is_ack: true,
-            more_in_burst: false,
-            ifg_us: 0,
+            more_in_burst: has_rdg,
+            ifg_us: if has_rdg {
+                self.derived_ifg_us(tx_mcs, 48)
+            } else {
+                0
+            },
         }
     }
 
@@ -956,6 +1033,11 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
         } else {
             1
         };
+        // On dual-core targets, Core 1 drains compact 405 us MSK-4M bursts faster than Core 0
+        // transmits them (~0.95 ms demod < ~1.20 ms TX), so the streaming RX ring never
+        // accumulates back-to-back MSK-4M bursts; keep static ring bounding for longer tiers.
+        let bound_ring = self.cfg.rx_burst_cap_words > 0
+            && !(self.cfg.dual_core_rx && matches!(cur_mcs, Mcs::Msk4m));
         let mut eligible = 0usize;
         let mut acc_ring_words = 0usize;
         while eligible < self.tx_count && eligible < sack_cap {
@@ -964,7 +1046,7 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
             if plen > max_pay {
                 break;
             }
-            if self.cfg.rx_burst_cap_words > 0 {
+            if bound_ring {
                 let air_us = cur_mcs.frame_airtime_us(plen + overhead) as usize;
                 // 256 pre-roll + burst words + 1,024 hang/partial-block/wrap margin.
                 let burst_w = (air_us * 16) / decim + 1_280;
@@ -978,13 +1060,14 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
         eligible
     }
 
+    #[allow(clippy::too_many_lines)]
     fn start_new_tx<A: DspAccel>(
         &mut self,
         accel: A,
         now_us: u64,
         wire_out: &mut [u8],
     ) -> SessionAction {
-        let max_pay = self.active_max_payload();
+        let max_pay = self.max_payload_for_mcs(self.ctrl.current_mcs());
         let sack_cap = match self.cfg.link.ack_mode {
             AckMode::SackWindow(n) => usize::from(n.clamp(1, 16))
                 .min(usize::from(self.cfg.tx_burst_max.max(1)))
@@ -997,13 +1080,18 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
         }
 
         if eligible == 1 || !matches!(self.cfg.link.ack_mode, AckMode::SackWindow(_)) {
-            let slot = &self.tx_ring[self.tx_head];
-            let pay_len = slot.len;
-            let hdr = match self.ctrl.prepare_data_header(self.cfg.peer_addr, pay_len) {
+            let pay_len = self.tx_ring[self.tx_head].len;
+            let mut hdr = match self.ctrl.prepare_data_header(self.cfg.peer_addr, pay_len) {
                 Ok(h) => h,
                 Err(e) => return SessionAction::NonceError(e),
             };
             let mcs = hdr.current_mcs;
+            if (hdr.peer_mcs_hint as u8) < (mcs as u8)
+                && self.has_oversized_queued_after(1, hdr.peer_mcs_hint)
+            {
+                hdr.peer_mcs_hint = mcs;
+            }
+            let slot = &self.tx_ring[self.tx_head];
             let Ok(wlen) = encode_frame_with(
                 accel,
                 &hdr,
@@ -1040,13 +1128,18 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
         }
 
         // Coalesce `2..=eligible` frames into one SACK TXOP burst!
-        let win = match self
+        let mut win = match self
             .ctrl
             .begin_sack_burst(self.cfg.peer_addr, eligible as u8)
         {
             Ok(w) => w,
             Err(e) => return SessionAction::NonceError(e),
         };
+        let cur_mcs = self.ctrl.current_mcs();
+        let hint = win.peer_mcs_hint();
+        if (hint as u8) < (cur_mcs as u8) && self.has_oversized_queued_after(eligible, hint) {
+            win.set_peer_mcs_hint(cur_mcs);
+        }
         let pay_len = self.tx_ring[self.tx_head].len;
         let hdr = win.header_for_slot(0, pay_len);
         let mcs = hdr.current_mcs;
@@ -1108,6 +1201,10 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
                     self.pop_tx_slots(1);
                 }
                 self.csma_backoff_exp = 0;
+                if frame.hdr.flags.has(FrameFlags::MORE_DATA) {
+                    let yield_us = self.rdg_yield_us(self.ctrl.current_mcs());
+                    self.rdg_yield_until_us = now_us.saturating_add(yield_us);
+                }
                 if committed_mcs.is_some() {
                     self.mcs_shifts = self.mcs_shifts.wrapping_add(1);
                     self.pending_retune = true;
@@ -1196,6 +1293,10 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
                 self.pop_tx_slots(1);
             }
             self.csma_backoff_exp = 0;
+            if frame.hdr.flags.has(FrameFlags::MORE_DATA) {
+                let yield_us = self.rdg_yield_us(self.ctrl.current_mcs());
+                self.rdg_yield_until_us = now_us.saturating_add(yield_us);
+            }
             if committed_mcs.is_some() {
                 self.mcs_shifts = self.mcs_shifts.wrapping_add(1);
                 self.pending_retune = true;
@@ -1228,6 +1329,10 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
             self.in_flight = TxInFlight::None;
             self.pop_tx_slots(usize::from(win.len()));
             self.csma_backoff_exp = 0;
+            if frame.hdr.flags.has(FrameFlags::MORE_DATA) {
+                let yield_us = self.rdg_yield_us(self.ctrl.current_mcs());
+                self.rdg_yield_until_us = now_us.saturating_add(yield_us);
+            }
         } else if newly_acked > 0 {
             // Immediately retransmit only the missing slots in the same TXOP!
             self.in_flight = TxInFlight::SackBurst {
@@ -1241,13 +1346,24 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
     }
 
     fn queue_sack_reply(&mut self) {
-        if let Ok((sack_hdr, sack_pay, commit_mcs)) = self.ctrl.prepare_sack_for(
+        if let Ok((mut sack_hdr, sack_pay, mut commit_mcs)) = self.ctrl.prepare_sack_for(
             self.rx_sack_peer,
             &self.sack_rx,
             self.rx_sack_last_meta,
             self.rx_sack_last_hint,
             self.rx_sack_last_peer_snr,
         ) {
+            if let Some(next) = commit_mcs
+                && (next as u8) < (self.ctrl.current_mcs() as u8)
+                && self.has_oversized_queued_after(0, next)
+            {
+                sack_hdr.flags.0 &= !FrameFlags::MCS_COMMIT;
+                sack_hdr.peer_mcs_hint = self.ctrl.current_mcs();
+                commit_mcs = None;
+            }
+            if self.tx_count > 0 && matches!(self.in_flight, TxInFlight::None) {
+                sack_hdr.flags.0 |= FrameFlags::MORE_DATA;
+            }
             self.pending_reply = Some(PendingReply::Sack {
                 hdr: sack_hdr,
                 payload: sack_pay,
@@ -1255,6 +1371,13 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
                 commit_csa: self.rx_sack_last_csa.take(),
             });
         }
+    }
+
+    /// Bounded yield duration after receiving an ACK/SACK carrying `FrameFlags::MORE_DATA`
+    /// so the peer's reverse TXOP arrives without half-duplex collision, while guaranteeing
+    /// timely recovery if the peer's reverse burst is lost on air.
+    fn rdg_yield_us(&self, mcs: Mcs) -> u64 {
+        self.ack_wait_us(mcs, self.active_max_payload())
     }
 
     fn trigger_anchor_fallback(&mut self, now_us: u64) {
@@ -1312,13 +1435,13 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
             return self.cfg.burst_ifg_us;
         }
         if self.cfg.dual_core_rx {
-            // Dual-core receiver overlaps Core 0 capture with Core 1 PIE decode: scale IFG
-            // with frame air time so multi-frame bursts never overrun the RX ring.
+            // Dual-core receiver captures continuously into `BurstRing`; keep clean burst-gate
+            // separation while matching Core 1's turnaround cadence.
             let air = mcs.frame_airtime_us(BASE_HDR_LEN + 14 + payload_len);
             match mcs {
-                Mcs::Ofdm64Qam | Mcs::Ofdm16Qam | Mcs::OfdmQpsk => air.max(300),
-                Mcs::Msk4m | Mcs::Msk2m => 200u32.max(air / 2),
-                Mcs::Msk1mFec => 500u32.max(air / 2),
+                Mcs::Ofdm64Qam | Mcs::Ofdm16Qam | Mcs::OfdmQpsk => 220,
+                Mcs::Msk4m | Mcs::Msk2m => 180,
+                Mcs::Msk1mFec => 400u32.max(air / 2),
                 Mcs::CssSf7 | Mcs::CssSf8 => 1_000,
             }
         } else {
@@ -1337,27 +1460,42 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
 
     fn sack_wait_us(&self, mcs: Mcs, payload_len: usize) -> u64 {
         if self.cfg.dual_core_rx {
-            u64::from(mcs.ack_timeout_ms(payload_len)).saturating_mul(2_000)
+            u64::from(mcs.ack_timeout_ms(payload_len))
+                .saturating_mul(1_400)
+                .max(8_000)
         } else {
             u64::from(mcs.sack_timeout_ms(payload_len)).saturating_mul(1_000)
         }
     }
 
     fn burst_tail_flush_us(&self, mcs: Mcs) -> u32 {
-        // Must strictly exceed both peer TX inter-frame cadence and local per-frame
-        // demod time so a healthy multi-frame burst never fires a premature mid-burst SACK.
-        let pay = self.active_max_payload();
+        // Must exceed one healthy inter-frame demod/air interval while staying strictly
+        // below `sack_wait_us / 3` so a lost terminal non-FRAG frame always flushes a
+        // partial SACK back to the sender before its SACK timeout fires.
+        let pay = self.max_payload_for_mcs(mcs);
         let air = mcs.frame_airtime_us(BASE_HDR_LEN + 14 + pay);
         let ifg = self.derived_ifg_us(mcs, pay);
         let p = pay as u32;
-        let frame_proc_us: u32 = match mcs {
-            Mcs::Ofdm64Qam | Mcs::Ofdm16Qam | Mcs::OfdmQpsk => 3_000 + p.saturating_mul(12),
-            Mcs::Msk4m => 1_200 + p.saturating_mul(6),
-            Mcs::Msk2m => 2_200 + p.saturating_mul(12),
-            Mcs::Msk1mFec => 3_000 + p.saturating_mul(16),
-            Mcs::CssSf7 | Mcs::CssSf8 => 5_000,
+        let frame_proc_us: u32 = if self.cfg.dual_core_rx {
+            match mcs {
+                Mcs::Ofdm64Qam | Mcs::Ofdm16Qam | Mcs::OfdmQpsk => 2_500 + p.saturating_mul(6),
+                Mcs::Msk4m => 1_000 + p.saturating_mul(4),
+                Mcs::Msk2m => 1_200 + p.saturating_mul(6),
+                Mcs::Msk1mFec => 1_800 + p.saturating_mul(12),
+                Mcs::CssSf7 | Mcs::CssSf8 => 5_000,
+            }
+        } else {
+            match mcs {
+                Mcs::Ofdm64Qam | Mcs::Ofdm16Qam | Mcs::OfdmQpsk => 3_000 + p.saturating_mul(12),
+                Mcs::Msk4m => 1_200 + p.saturating_mul(6),
+                Mcs::Msk2m => 2_200 + p.saturating_mul(12),
+                Mcs::Msk1mFec => 3_000 + p.saturating_mul(16),
+                Mcs::CssSf7 | Mcs::CssSf8 => 5_000,
+            }
         };
-        (frame_proc_us + air + ifg).saturating_mul(2)
+        let raw = frame_proc_us.saturating_add(air).saturating_add(ifg);
+        let max_flush = ((self.sack_wait_us(mcs, pay) / 3) as u32).max(2_000);
+        raw.min(max_flush)
     }
 }
 
@@ -1667,5 +1805,226 @@ mod tests {
         }
         assert_eq!(s.current_mcs(), Mcs::Msk2m);
         assert_eq!(s.telemetry().anchor_fallbacks, 1);
+    }
+
+    #[test]
+    fn rdg_more_data_grants_reverse_txop_and_recovers_if_grant_or_reverse_lost() {
+        let (mut a, mut b) = make_pair(true);
+        // Fix both nodes at OFDM-64QAM so timing is deterministic.
+        let mut cfg_a = a.controller().config();
+        cfg_a.mcs_policy = McsPolicy::Fixed(Mcs::Ofdm64Qam);
+        let mut cfg_b = b.controller().config();
+        cfg_b.mcs_policy = McsPolicy::Fixed(Mcs::Ofdm64Qam);
+        let mut sc_a = LinkSessionConfig::dual_core_adaptive(0x1337, 0x0012, ROOT_ADDR, 1);
+        sc_a.link = cfg_a;
+        sc_a.initial_mcs = Mcs::Ofdm64Qam;
+        let mut sc_b = LinkSessionConfig::dual_core_adaptive(0x1337, ROOT_ADDR, 0x0012, 1);
+        sc_b.link = cfg_b;
+        sc_b.initial_mcs = Mcs::Ofdm64Qam;
+        a.reset(sc_a);
+        b.reset(sc_b);
+
+        let mut wire = [0u8; MAX_WIRE_LEN];
+        let meta = RxMeta {
+            snr_db_q4: 24 * 16,
+            ..RxMeta::default()
+        };
+        let key = a.controller().config().key;
+
+        // 1. Both A and B have queued data; A sends first -> B's SACK must set MORE_DATA.
+        a.enqueue_tx(b"FWD-1").expect("enq a1");
+        a.enqueue_tx(b"FWD-2").expect("enq a2");
+        b.enqueue_tx(b"REV-1").expect("enq b1");
+
+        // A transmits FWD-1 + FWD-2 burst.
+        for _ in 0..2 {
+            let SessionAction::TxFrame { len, .. } = a.poll_action(1_000, false, &mut wire) else {
+                panic!("expected A data frame");
+            };
+            let dec = decode_frame(&wire[..len], key.as_ref()).expect("dec a->b");
+            b.on_rx_frame(&dec, meta, 1_200, |_, _| {});
+        }
+        a.on_tx_complete(1_300);
+
+        // B replies with SACK carrying MORE_DATA (RDG).
+        let SessionAction::TxFrame {
+            len,
+            is_ack,
+            more_in_burst,
+            ..
+        } = b.poll_action(1_500, false, &mut wire)
+        else {
+            panic!("expected B SACK");
+        };
+        assert!(is_ack);
+        assert!(more_in_burst, "SACK with queued reverse data must set RDG");
+        let sack = decode_frame(&wire[..len], key.as_ref()).expect("dec sack");
+        assert!(sack.hdr.flags.has(FrameFlags::SACK));
+        assert!(sack.hdr.flags.has(FrameFlags::MORE_DATA));
+
+        // Deliver granting SACK to A; enqueue FWD-3 on A -> A MUST yield for B's reverse TXOP!
+        a.on_rx_frame(&sack, meta, 1_700, |_, _| {});
+        a.enqueue_tx(b"FWD-3").expect("enq a3");
+        assert!(
+            matches!(a.poll_action(2_000, false, &mut wire), SessionAction::Idle),
+            "A must yield during RDG window so B's reverse TXOP does not collide"
+        );
+
+        // Simulate lost reverse DATA from B: after bounded RDG yield expires, A MUST resume
+        // transmitting FWD-3 without deadlocking.
+        let mut resumed = false;
+        let mut t = 2_000u64;
+        while t < 60_000 {
+            if matches!(
+                a.poll_action(t, false, &mut wire),
+                SessionAction::TxFrame { is_ack: false, .. }
+            ) {
+                resumed = true;
+                break;
+            }
+            t += 2_000;
+        }
+        assert!(resumed, "A must recover after bounded RDG yield timeout");
+    }
+
+    #[test]
+    fn burst_tail_flush_beats_sack_timeout_and_duplicate_frag_does_not_reset() {
+        let mut cfg = LinkSessionConfig::dual_core_adaptive(0x1337, 0x0012, ROOT_ADDR, 1);
+        cfg.rx_burst_cap_words = 16_384;
+        cfg.max_airtime_us = 1_600;
+        cfg.link.ack_mode = AckMode::SackWindow(4);
+
+        for mcs in [
+            Mcs::Msk1mFec,
+            Mcs::Msk2m,
+            Mcs::Msk4m,
+            Mcs::OfdmQpsk,
+            Mcs::Ofdm16Qam,
+            Mcs::Ofdm64Qam,
+        ] {
+            let mut c = cfg;
+            c.initial_mcs = mcs;
+            c.link.mcs_policy = McsPolicy::Fixed(mcs);
+            let s: LinkSession<680, 8> = LinkSession::new(c);
+            let pay = s.active_max_payload();
+            let flush = u64::from(s.burst_tail_flush_us(mcs));
+            let wait = s.sack_wait_us(mcs, pay);
+            assert!(
+                flush <= wait / 3,
+                "mcs={mcs:?}: flush={flush}us must be <= sack_wait/3 ({}us)",
+                wait / 3
+            );
+        }
+
+        // Duplicate FRAG retry must not push an armed flush deadline forward.
+        let mut tx_cfg = LinkSessionConfig::dual_core_adaptive(0x1337, 0x0012, ROOT_ADDR, 1);
+        tx_cfg.initial_mcs = Mcs::Msk1mFec;
+        tx_cfg.link.mcs_policy = McsPolicy::Fixed(Mcs::Msk1mFec);
+        tx_cfg.link.ack_mode = AckMode::SackWindow(4);
+        let mut rx_cfg = LinkSessionConfig::dual_core_adaptive(0x1337, ROOT_ADDR, 0x0012, 1);
+        rx_cfg.initial_mcs = Mcs::Msk1mFec;
+        rx_cfg.link.mcs_policy = McsPolicy::Fixed(Mcs::Msk1mFec);
+        rx_cfg.link.ack_mode = AckMode::SackWindow(4);
+
+        let mut tx: LinkSession<680, 8> = LinkSession::new(tx_cfg);
+        let mut rx: LinkSession<680, 8> = LinkSession::new(rx_cfg);
+        tx.enqueue_tx(b"frag-a").expect("enq a");
+        tx.enqueue_tx(b"frag-b").expect("enq b");
+
+        let mut wire = [0u8; 680];
+        let mut now = 10_000u64;
+        let f0 = match tx.poll_action(now, false, &mut wire) {
+            SessionAction::TxFrame {
+                len, more_in_burst, ..
+            } => {
+                assert!(more_in_burst);
+                decode_frame(&wire[..len], tx_cfg.link.key.as_ref()).expect("dec f0")
+            }
+            other => panic!("expected first FRAG frame, got {other:?}"),
+        };
+        // Deliver frame 0 to RX; frame 1 is lost on air.
+        let meta = RxMeta {
+            snr_db_q4: 22 * 16,
+            ..RxMeta::default()
+        };
+        rx.on_rx_frame(&f0, meta, now, |_, _| {});
+        let armed_deadline = rx.rx_sack_flush_us;
+        assert!(armed_deadline > now);
+
+        // Simulate a duplicate FRAG retry arriving 1.5 ms later: deadline must NOT move later.
+        now += 1_500;
+        rx.on_rx_frame(&f0, meta, now, |_, _| {});
+        assert_eq!(rx.rx_sack_flush_us, armed_deadline);
+
+        // Advancing to `armed_deadline` immediately emits the delayed SACK well before TX timeout.
+        match rx.poll_action(armed_deadline, false, &mut wire) {
+            SessionAction::TxFrame { len, .. } => {
+                let sack = decode_frame(&wire[..len], rx_cfg.link.key.as_ref()).expect("dec sack");
+                assert!(sack.hdr.flags.has(FrameFlags::SACK));
+            }
+            other => panic!("expected delayed SACK at armed_deadline, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn voluntary_step_down_drains_oversized_queue_without_loss() {
+        let mut cfg_a = LinkSessionConfig::dual_core_adaptive(0x1337, 0x0012, ROOT_ADDR, 1);
+        cfg_a.initial_mcs = Mcs::OfdmQpsk;
+        cfg_a.link.mcs_policy = McsPolicy::Auto {
+            min: Mcs::Msk2m,
+            max: Mcs::OfdmQpsk,
+        };
+        cfg_a.link.ack_mode = AckMode::SackWindow(4);
+        cfg_a.rx_burst_cap_words = 16_384;
+        cfg_a.max_airtime_us = 1_600;
+
+        let mut cfg_b = cfg_a;
+        cfg_b.link.node_addr = ROOT_ADDR;
+        cfg_b.peer_addr = 0x0012;
+
+        let mut a: LinkSession<680, 8> = LinkSession::new(cfg_a);
+        let mut b: LinkSession<680, 8> = LinkSession::new(cfg_b);
+
+        // Enqueue 6 full-size OFDM-QPSK frames (400 B > MSK-2M's 163 B MTU).
+        for idx in 0..6u8 {
+            let mut pay = [idx; 400];
+            pay[0] = idx;
+            a.enqueue_tx(&pay).expect("enq qpsk frame");
+        }
+
+        // Drive exchange under a 10 dB fade (< 12 dB OFDM-QPSK floor -> voluntary step-down to MSK-2M).
+        let mut now = 1_000u64;
+        let mut rx_a = std::vec::Vec::new();
+        let mut rx_b = std::vec::Vec::new();
+        let mut saw_proactive_mtu_shrink = false;
+        for _ in 0..400 {
+            if a.current_mcs() == Mcs::OfdmQpsk
+                && a.active_max_payload() <= a.max_payload_for_mcs(Mcs::Msk2m)
+            {
+                saw_proactive_mtu_shrink = true;
+            }
+            step_exchange(&mut a, &mut b, &mut now, 10, false, &mut rx_a, &mut rx_b);
+            step_exchange(&mut b, &mut a, &mut now, 10, false, &mut rx_b, &mut rx_a);
+            if rx_b.len() == 6 && a.current_mcs() == Mcs::Msk2m && b.current_mcs() == Mcs::Msk2m {
+                break;
+            }
+        }
+
+        assert!(
+            saw_proactive_mtu_shrink,
+            "active_max_payload must proactively shrink to target MCS MTU while oversized frames drain"
+        );
+        assert_eq!(
+            rx_b.len(),
+            6,
+            "all 6 oversized OFDM-QPSK frames must drain losslessly"
+        );
+        assert_eq!(
+            a.telemetry().tx_fail,
+            0,
+            "voluntary step-down must drop 0 frames"
+        );
+        assert_eq!(a.current_mcs(), Mcs::Msk2m);
+        assert_eq!(b.current_mcs(), Mcs::Msk2m);
     }
 }

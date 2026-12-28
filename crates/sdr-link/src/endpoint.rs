@@ -11,14 +11,17 @@ use sdr_core::{
 };
 
 use crate::frame::{
-    FrameFlags, LinkFrame, LinkHeader, MAX_PAYLOAD, MAX_WIRE_LEN, Mcs, encode_frame_with,
+    BASE_HDR_LEN, CRC_LEN, FrameFlags, LinkFrame, LinkHeader, MAX_WIRE_LEN, MIC_LEN, Mcs,
+    encode_frame_with,
 };
 use crate::link::{AckMode, ChannelPolicy, LinkConfig, LinkController, LinkNonceError};
 use crate::msk::{
-    DEFAULT_MSK_VITERBI_BITS, MAX_MSK_AIR_BYTES, MskModem, MskProfile, MskScratch,
-    build_msk_air_bytes,
+    DEFAULT_MSK_MAX_WIRE, DEFAULT_MSK_VITERBI_BITS, MAX_MSK_AIR_BYTES, MskModem, MskProfile,
+    MskScratch, build_msk_air_bytes,
 };
-use crate::ofdm::{DEFAULT_OFDM_VITERBI_BITS, OfdmModem, OfdmProfile, OfdmScratch};
+use crate::ofdm::{
+    DEFAULT_OFDM_MAX_WIRE, DEFAULT_OFDM_VITERBI_BITS, OfdmMod, OfdmModem, OfdmProfile, OfdmScratch,
+};
 
 /// Strongly typed configuration for [`SdrLinkEndpoint`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,7 +67,7 @@ impl SdrLinkEndpointConfig {
 /// Errors returned by [`SdrLinkEndpoint`] operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SdrLinkEndpointError<E> {
-    /// Payload exceeds [`MAX_PAYLOAD`] or frame encoding failed.
+    /// Payload exceeds [`SdrLinkEndpoint::max_payload_for_mcs`] or frame encoding failed.
     FrameEncode,
     /// Selected MCS requires streaming CSS (`MCS 0/1`); use `CssModem` directly.
     UnsupportedMcs,
@@ -136,6 +139,66 @@ impl<const BURST_WORDS: usize, const MSK_VITERBI: usize, const OFDM_VITERBI: usi
         self.ctrl.stats()
     }
 
+    /// Returns `true` when a serialized `wlen`-byte wire frame fits this endpoint's
+    /// scratch wire buffer (`DEFAULT_*_MAX_WIRE`) and Viterbi LLR capacity for `mcs`.
+    #[must_use]
+    pub const fn wire_fits_mcs(mcs: Mcs, wlen: usize) -> bool {
+        if wlen < BASE_HDR_LEN + CRC_LEN || wlen > MAX_WIRE_LEN {
+            return false;
+        }
+        if mcs.is_ofdm() {
+            if wlen > DEFAULT_OFDM_MAX_WIRE {
+                return false;
+            }
+            let Some(ofdm_mod) = OfdmMod::from_mcs(mcs) else {
+                return false;
+            };
+            let raw_coded = ofdm_mod.code_rate().coded_len(wlen * 8);
+            let bps = ofdm_mod.bits_per_sym();
+            let n_coded = raw_coded.div_ceil(bps) * bps;
+            n_coded <= OFDM_VITERBI * 2
+        } else if mcs.is_msk() {
+            if wlen > DEFAULT_MSK_MAX_WIRE {
+                return false;
+            }
+            if matches!(mcs, Mcs::Msk1mFec) {
+                sdr_core::CodeRate::R1_2.coded_len(wlen * 8) <= MSK_VITERBI * 2
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+    }
+
+    /// Returns the maximum payload length (in bytes) this endpoint can safely transmit
+    /// and a peer with identical scratch generics can decode at `mcs`.
+    #[must_use]
+    pub const fn max_payload_for_mcs(&self, mcs: Mcs) -> usize {
+        let overhead = BASE_HDR_LEN
+            + if self.cfg.link.key.is_some() {
+                4 + MIC_LEN
+            } else {
+                0
+            }
+            + CRC_LEN;
+        let max_wire = if mcs.is_ofdm() {
+            DEFAULT_OFDM_MAX_WIRE
+        } else if mcs.is_msk() {
+            DEFAULT_MSK_MAX_WIRE
+        } else {
+            return 0;
+        };
+        let mut w = max_wire;
+        while w >= overhead {
+            if Self::wire_fits_mcs(mcs, w) {
+                return w - overhead;
+            }
+            w -= 1;
+        }
+        0
+    }
+
     fn transmit_frame_with<R: StreamingRadio, A: DspAccel>(
         &self,
         accel: A,
@@ -147,6 +210,9 @@ impl<const BURST_WORDS: usize, const MSK_VITERBI: usize, const OFDM_VITERBI: usi
         let mut wire = [0u8; MAX_WIRE_LEN];
         let wlen = encode_frame_with(accel, hdr, payload, self.cfg.link.key.as_ref(), &mut wire)
             .map_err(|_| SdrLinkEndpointError::FrameEncode)?;
+        if !Self::wire_fits_mcs(mcs, wlen) {
+            return Err(SdrLinkEndpointError::FrameEncode);
+        }
 
         if mcs.is_ofdm() {
             let mut prof = OfdmProfile::new(mcs, self.cfg.link.net_id);
@@ -254,7 +320,11 @@ impl<const BURST_WORDS: usize, const MSK_VITERBI: usize, const OFDM_VITERBI: usi
         dst: u16,
         payload: &[u8],
     ) -> Result<TxReport, SdrLinkEndpointError<R::Error>> {
-        if payload.len() > MAX_PAYLOAD {
+        let init_mcs = self.ctrl.current_mcs();
+        if !init_mcs.is_ofdm() && !init_mcs.is_msk() {
+            return Err(SdrLinkEndpointError::UnsupportedMcs);
+        }
+        if payload.len() > self.max_payload_for_mcs(init_mcs) {
             return Err(SdrLinkEndpointError::FrameEncode);
         }
         radio
@@ -272,6 +342,12 @@ impl<const BURST_WORDS: usize, const MSK_VITERBI: usize, const OFDM_VITERBI: usi
 
         for attempt in 0..attempts {
             let cur_mcs = self.ctrl.current_mcs();
+            if !cur_mcs.is_ofdm() && !cur_mcs.is_msk() {
+                return Err(SdrLinkEndpointError::UnsupportedMcs);
+            }
+            if payload.len() > self.max_payload_for_mcs(cur_mcs) {
+                return Err(SdrLinkEndpointError::FrameEncode);
+            }
             let hdr = self
                 .ctrl
                 .prepare_data_header(dst, payload.len() as u16)
@@ -578,6 +654,44 @@ mod tests {
             {
                 let _ = (captured_buf, captured_len);
             }
+        }
+    }
+
+    #[test]
+    fn send_rejects_oversized_payload_without_transmitting() {
+        for mcs in [Mcs::Msk1mFec, Mcs::Msk2m, Mcs::Ofdm16Qam, Mcs::Ofdm64Qam] {
+            let mut cfg = SdrLinkEndpointConfig::default_fast(0x1337, 0x0012, mcs, 2_475_000);
+            cfg.link.ack_mode = AckMode::None;
+            #[cfg(feature = "crypto-ccm")]
+            {
+                cfg.link.key = Some(LinkKey::new([0x42u8; 16]));
+            }
+            let mut link = std::boxed::Box::new(StandaloneLink::new(
+                LoopbackRadio::new(),
+                SdrLinkEndpoint::<8_192>::new(cfg),
+            ));
+            let max_pay = link.endpoint.max_payload_for_mcs(mcs);
+            assert!(
+                max_pay < 245,
+                "{}: expected max_pay < 245, got {max_pay}",
+                mcs.name()
+            );
+
+            // One byte over the endpoint's RX wire/Viterbi capacity must fail fast
+            // without touching the radio or advancing TX sequence counters.
+            let oversized = std::vec![0x5Au8; max_pay + 1];
+            let err = link.send(0x0000, &oversized);
+            assert_eq!(err, Err(SdrLinkEndpointError::FrameEncode));
+            assert_eq!(link.radio.rx_len, 0, "{}: must not transmit", mcs.name());
+            assert_eq!(link.radio.ticks, 0, "{}: must not touch radio", mcs.name());
+            let st = link.endpoint.endpoint_stats();
+            assert_eq!((st.tx_ok, st.tx_fail), (0, 0));
+
+            // Exact max_pay must fit and transmit cleanly.
+            let exact = std::vec![0xA5u8; max_pay];
+            link.send(0x0000, &exact)
+                .expect("exact max_payload_for_mcs must transmit");
+            assert!(link.radio.rx_len > 0);
         }
     }
 }

@@ -3,7 +3,7 @@
 //!
 //! Bridges standard OS IPv4/IPv6 networking (`tun0` on Linux, `utunN` on macOS) over
 //! `sdr-bridge`'s credit-based COBS+CRC16 stream using `sdr-core`'s dynamic-MTU
-//! [`SarFragmenter`] / [`SarReassembler`] so normal `1280..=1500 B` IP packets flow
+//! [`SarBatchBuilder`] / [`SarReassembler`] so normal `1280..=1500 B` IP packets flow
 //! seamlessly even as `sdr-link` shifts MCS tiers mid-stream.
 
 mod os;
@@ -19,7 +19,7 @@ use sdr_bridge::modem::{
     MAX_MODEM_RAW_MSG, MAX_MODEM_WIRE_FRAME, ModemConfig, ModemDevMsg, ModemHostMsg, ModemStatus,
     ModemTelemetry, decode_dev_msg, encode_host_msg,
 };
-use sdr_core::sar::{SAR_HDR_LEN, SarFragmenter, SarReassembler};
+use sdr_core::sar::{SAR_HDR_LEN, SarBatchBuilder, SarHeader, SarReassembler};
 use sdr_link::Mcs;
 
 use crate::os::{SerialPort, TunDevice, install_signal_handlers, poll_fds, stop_requested};
@@ -30,8 +30,200 @@ const DEFAULT_BENCH_KEY: [u8; 16] = [
     0x42, 0x13, 0x37, 0xA5, 0x5A, 0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD,
 ];
 
-/// Host-side TX fragment queue cap (keeps queueing bounded so `fq_codel`/BBR stay crisp).
-const HOST_TX_QUEUE_CAP: usize = 64;
+/// Host-side bulk datagram queue cap (keeps queueing bounded so `fq_codel`/BBR stay crisp).
+const HOST_TX_QUEUE_CAP: usize = 32;
+
+/// Small-packet priority threshold (bytes): TCP ACKs, ICMP pings, DNS, and interactive
+/// keystrokes bypass bulk data queues and coalesce into L2 batches via [`SarBatchBuilder`].
+const HI_PRIO_MAX_BYTES: usize = 128;
+
+/// Just-in-time dynamic-MTU SAR + L2 multi-packet batching scheduler with TCP ACK priority.
+struct TxScheduler {
+    hi_queue: VecDeque<Vec<u8>>,
+    lo_queue: VecDeque<Vec<u8>>,
+    active_frag: Option<(u16, Vec<u8>, usize)>,
+    next_msg_id: u16,
+}
+
+impl TxScheduler {
+    fn new() -> Self {
+        Self {
+            hi_queue: VecDeque::with_capacity(HOST_TX_QUEUE_CAP),
+            lo_queue: VecDeque::with_capacity(HOST_TX_QUEUE_CAP),
+            active_frag: None,
+            next_msg_id: 1,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.active_frag.is_none() && self.hi_queue.is_empty() && self.lo_queue.is_empty()
+    }
+
+    fn total_queued(&self) -> usize {
+        self.hi_queue.len() + self.lo_queue.len() + usize::from(self.active_frag.is_some())
+    }
+
+    fn enqueue(&mut self, pkt: &[u8]) -> bool {
+        if pkt.is_empty() || pkt.len() > u16::MAX as usize {
+            return false;
+        }
+        if pkt.len() <= HI_PRIO_MAX_BYTES {
+            if self.hi_queue.len() >= HOST_TX_QUEUE_CAP {
+                return false;
+            }
+            self.hi_queue.push_back(pkt.to_vec());
+            true
+        } else {
+            if self.lo_queue.len() >= HOST_TX_QUEUE_CAP {
+                return false;
+            }
+            self.lo_queue.push_back(pkt.to_vec());
+            true
+        }
+    }
+
+    /// Emits the next radio payload sized dynamically for the LIVE `max_payload`.
+    fn next_payload(&mut self, max_payload: usize, out: &mut [u8]) -> Option<usize> {
+        let cap = max_payload.min(out.len());
+        if cap <= SAR_HDR_LEN {
+            return None;
+        }
+        let max_chunk = cap - SAR_HDR_LEN;
+
+        // 1. Continue an in-progress fragmented datagram at the live `max_payload`.
+        if let Some((msg_id, dgram, mut offset)) = self.active_frag.take() {
+            let take = (dgram.len() - offset).min(max_chunk);
+            let hdr = SarHeader {
+                msg_id,
+                offset: offset as u16,
+                total_len: dgram.len() as u16,
+            };
+            hdr.encode_into(out);
+            out[SAR_HDR_LEN..SAR_HDR_LEN + take].copy_from_slice(&dgram[offset..offset + take]);
+            offset += take;
+            if offset < dgram.len() {
+                self.active_frag = Some((msg_id, dgram, offset));
+            }
+            return Some(SAR_HDR_LEN + take);
+        }
+
+        // 2. Coalesce >= 2 small queued datagrams into one L2 batch when they fit together.
+        let peek_small = self
+            .hi_queue
+            .front()
+            .or_else(|| self.lo_queue.front())
+            .map(Vec::len)?;
+        let total_ready = self.hi_queue.len() + self.lo_queue.len();
+        if total_ready >= 2
+            && peek_small + 2 + SAR_HDR_LEN <= cap
+            && let Some(mut batch) = SarBatchBuilder::new(out, cap)
+        {
+            while let Some(front) = self.hi_queue.front() {
+                if !batch.can_fit(front.len()) {
+                    break;
+                }
+                if let Some(pkt) = self.hi_queue.pop_front() {
+                    let _ = batch.try_push(&pkt);
+                }
+            }
+            while let Some(front) = self.lo_queue.front() {
+                if !batch.can_fit(front.len()) {
+                    break;
+                }
+                if let Some(pkt) = self.lo_queue.pop_front() {
+                    let _ = batch.try_push(&pkt);
+                }
+            }
+            let n = batch.finish();
+            if n > 0 {
+                return Some(n);
+            }
+        }
+
+        // 3. Emit a single datagram (1-shot if it fits, else start dynamic fragmentation).
+        let dgram = self
+            .hi_queue
+            .pop_front()
+            .or_else(|| self.lo_queue.pop_front())?;
+        let msg_id = self.next_msg_id;
+        self.next_msg_id = self.next_msg_id.wrapping_add(1);
+        let take = dgram.len().min(max_chunk);
+        let hdr = SarHeader {
+            msg_id,
+            offset: 0,
+            total_len: dgram.len() as u16,
+        };
+        hdr.encode_into(out);
+        out[SAR_HDR_LEN..SAR_HDR_LEN + take].copy_from_slice(&dgram[..take]);
+        if take < dgram.len() {
+            self.active_frag = Some((msg_id, dgram, take));
+        }
+        Some(SAR_HDR_LEN + take)
+    }
+}
+
+/// Race-free monotonic credit tracker with automatic serial-drop resync via `host_tx_accepted`.
+struct CreditTracker {
+    max_credits: u32,
+    host_frags_sent: u32,
+    modem_frags_done: u32,
+    host_dropped_errs: u32,
+    idle_mismatch_ticks: u8,
+}
+
+impl CreditTracker {
+    fn new(max_credits: u8) -> Self {
+        Self {
+            max_credits: u32::from(max_credits.max(1)),
+            host_frags_sent: 0,
+            modem_frags_done: 0,
+            host_dropped_errs: 0,
+            idle_mismatch_ticks: 0,
+        }
+    }
+
+    fn has_credit(&self) -> bool {
+        self.host_frags_sent.wrapping_sub(self.modem_frags_done) < self.max_credits
+    }
+
+    fn is_drained(&self) -> bool {
+        self.host_frags_sent == self.modem_frags_done
+    }
+
+    fn on_sent(&mut self) {
+        self.host_frags_sent = self.host_frags_sent.wrapping_add(1);
+        self.idle_mismatch_ticks = 0;
+    }
+
+    fn on_drop_error(&mut self) {
+        self.host_dropped_errs = self.host_dropped_errs.wrapping_add(1);
+        self.modem_frags_done = self.modem_frags_done.wrapping_add(1);
+    }
+
+    fn on_telemetry(&mut self, tel: ModemTelemetry, prefix: &str) {
+        self.modem_frags_done = tel
+            .tx_ok
+            .wrapping_add(tel.tx_fail)
+            .wrapping_add(self.host_dropped_errs);
+        let modem_idle = u32::from(tel.tx_credits) >= self.max_credits;
+        let expected_accepted = self.host_frags_sent.wrapping_sub(self.host_dropped_errs);
+        if modem_idle && tel.host_tx_accepted != expected_accepted {
+            self.idle_mismatch_ticks = self.idle_mismatch_ticks.saturating_add(1);
+            if self.idle_mismatch_ticks >= 2 {
+                eprintln!(
+                    "[{prefix}] credit resync: host_sent={} modem_accepted={} sdrop={}",
+                    expected_accepted, tel.host_tx_accepted, tel.serial_rx_drops
+                );
+                self.host_frags_sent = tel.host_tx_accepted;
+                self.host_dropped_errs = 0;
+                self.modem_frags_done = tel.tx_ok.wrapping_add(tel.tx_fail);
+                self.idle_mismatch_ticks = 0;
+            }
+        } else {
+            self.idle_mismatch_ticks = 0;
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RunMode {
@@ -108,7 +300,7 @@ fn parse_key_hex(s: &str) -> Result<[u8; 16], String> {
 fn parse_args() -> Result<CliArgs, String> {
     let mut a = CliArgs {
         port: String::new(),
-        baud: 921_600,
+        baud: 4_000_000,
         dev: "sdr0".to_string(),
         local_cidr: "10.77.0.1/30".to_string(),
         peer_ip: "10.77.0.2".to_string(),
@@ -130,7 +322,7 @@ fn parse_args() -> Result<CliArgs, String> {
         msk_tx_amp: 192,
         ofdm_tx_amp: 340,
         max_airtime_us: 1_600,
-        tx_burst_max: 4,
+        tx_burst_max: 8,
         csa_home_ch: 75,
         initial_epoch: default_epoch(),
         hw_crypto: true,
@@ -266,7 +458,7 @@ fn print_telemetry(prefix: &str, t: ModemTelemetry, sent_pkts: u64, recv_pkts: u
     let mcs = Mcs::from_u8(t.current_mcs);
     eprintln!(
         "[{prefix}] mcs={} ch={}({}kHz) snr={}/{}dB rf_mtu={}B cred={} \
-         rf_tx={} retx={} fail={} rf_rx={} rtt={:.2}ms shifts={} fb={} csma={} ovr={} harq={} \
+         rf_tx={} retx={} fail={} rf_rx={} rtt={:.2}ms shifts={} fb={} csma={} ovr={} harq={} sdrop={} \
          ip_tx={} ip_rx={}",
         mcs.name(),
         t.active_ch,
@@ -285,6 +477,7 @@ fn print_telemetry(prefix: &str, t: ModemTelemetry, sent_pkts: u64, recv_pkts: u
         t.csma_defers,
         t.rx_overruns,
         t.harq_combines,
+        t.serial_rx_drops,
         sent_pkts,
         recv_pkts,
     );
@@ -325,13 +518,10 @@ fn run_tun_loop(serial: &SerialPort, args: &CliArgs, init_status: ModemStatus) -
     let mut reasm_out = [0u8; 2_048];
     let mut reasm = Box::new(SarReassembler::<1_536, 8, 24>::new(2_500));
 
-    let max_credits = u32::from(init_status.tx_credits.max(1));
-    let mut host_frags_sent = 0u32;
-    let mut modem_frags_done = 0u32;
-    let mut host_dropped_errs = 0u32;
+    let mut credits = CreditTracker::new(init_status.tx_credits);
     let mut active_max_payload = usize::from(init_status.active_max_payload);
-    let mut tx_queue: VecDeque<Vec<u8>> = VecDeque::with_capacity(HOST_TX_QUEUE_CAP);
-    let mut next_msg_id = 1u16;
+    let mut sched = TxScheduler::new();
+    let mut fbuf = [0u8; MAX_MODEM_RAW_MSG];
     let mut sent_pkts = 0u64;
     let mut recv_pkts = 0u64;
     let t_start = Instant::now();
@@ -339,7 +529,7 @@ fn run_tun_loop(serial: &SerialPort, args: &CliArgs, init_status: ModemStatus) -
     let mut last_tel: Option<ModemTelemetry> = None;
 
     while !stop_requested() {
-        let (s_rdy, t_rdy) = poll_fds(serial.raw_fd(), Some(tun.raw_fd()), 5);
+        let (s_rdy, t_rdy) = poll_fds(serial.raw_fd(), Some(tun.raw_fd()), 2);
 
         if s_rdy {
             let n = serial.try_read(&mut serial_buf)?;
@@ -357,18 +547,19 @@ fn run_tun_loop(serial: &SerialPort, args: &CliArgs, init_status: ModemStatus) -
                             if mtu_rf > SAR_HDR_LEN as u16 {
                                 active_max_payload = usize::from(mtu_rf);
                             }
-                            if let Some(dlen) =
-                                reasm.push_fragment(args.peer_addr, payload, now_ms, &mut reasm_out)
-                            {
-                                let _ = tun.write_packet(&reasm_out[..dlen]);
-                                recv_pkts += 1;
-                            }
+                            let delivered = reasm.push_frame(
+                                args.peer_addr,
+                                payload,
+                                now_ms,
+                                &mut reasm_out,
+                                |dgram| {
+                                    let _ = tun.write_packet(dgram);
+                                },
+                            );
+                            recv_pkts += delivered as u64;
                         }
                         ModemDevMsg::Telemetry(tel) => {
-                            modem_frags_done = tel
-                                .tx_ok
-                                .wrapping_add(tel.tx_fail)
-                                .wrapping_add(host_dropped_errs);
+                            credits.on_telemetry(tel, "sdr-tun");
                             if tel.active_max_payload > SAR_HDR_LEN as u16 {
                                 active_max_payload = usize::from(tel.active_max_payload);
                             }
@@ -378,14 +569,12 @@ fn run_tun_loop(serial: &SerialPort, args: &CliArgs, init_status: ModemStatus) -
                             active_max_payload = usize::from(st.active_max_payload);
                         }
                         ModemDevMsg::Error(code) => {
-                            // Keep monotonic accounting synchronized if modem dropped a frame.
                             if matches!(
                                 code,
                                 sdr_bridge::modem::ModemErrCode::QueueFull
                                     | sdr_bridge::modem::ModemErrCode::PayloadTooLarge
                             ) {
-                                host_dropped_errs = host_dropped_errs.wrapping_add(1);
-                                modem_frags_done = modem_frags_done.wrapping_add(1);
+                                credits.on_drop_error();
                             }
                             eprintln!("[sdr-tun] modem error: {code:?}");
                         }
@@ -400,33 +589,19 @@ fn run_tun_loop(serial: &SerialPort, args: &CliArgs, init_status: ModemStatus) -
                 if n == 0 {
                     break;
                 }
-                if tx_queue.len() >= HOST_TX_QUEUE_CAP {
-                    // Drop tail cleanly so kernel TCP/fq_codel sees congestion instead of bufferbloat.
-                    continue;
-                }
-                let msg_id = next_msg_id;
-                next_msg_id = next_msg_id.wrapping_add(1);
-                if active_max_payload > SAR_HDR_LEN
-                    && let Some(mut frag) = SarFragmenter::new(msg_id, &tun_buf[..n])
-                {
-                    let mut fbuf = [0u8; MAX_MODEM_RAW_MSG];
-                    while let Some(flen) = frag.next_fragment(active_max_payload, &mut fbuf) {
-                        tx_queue.push_back(fbuf[..flen].to_vec());
-                    }
+                if sched.enqueue(&tun_buf[..n]) {
                     sent_pkts += 1;
                 }
             }
         }
 
-        // Race-free monotonic credit pacing: `in_flight` never exceeds `max_credits`.
-        while host_frags_sent.wrapping_sub(modem_frags_done) < max_credits {
-            let Some(frag) = tx_queue.pop_front() else {
+        // Just-in-time dynamic SAR + L2 multi-packet batching under race-free credit pacing.
+        while credits.has_credit() {
+            let Some(flen) = sched.next_payload(active_max_payload, &mut fbuf) else {
                 break;
             };
-            if frag.len() <= active_max_payload {
-                send_host_msg(serial, ModemHostMsg::TxFrame(&frag))?;
-                host_frags_sent = host_frags_sent.wrapping_add(1);
-            }
+            send_host_msg(serial, ModemHostMsg::TxFrame(&fbuf[..flen]))?;
+            credits.on_sent();
         }
 
         if last_log.elapsed() >= Duration::from_secs(2) {
@@ -449,12 +624,10 @@ fn run_selftest(serial: &SerialPort, args: &CliArgs, init_status: ModemStatus) -
     let mut reasm_out = [0u8; 2_048];
     let mut reasm = Box::new(SarReassembler::<1_536, 8, 24>::new(3_000));
 
-    let max_credits = u32::from(init_status.tx_credits.max(1));
-    let mut host_frags_sent = 0u32;
-    let mut modem_frags_done = 0u32;
-    let mut host_dropped_errs = 0u32;
+    let mut credits = CreditTracker::new(init_status.tx_credits);
     let mut active_max_payload = usize::from(init_status.active_max_payload);
-    let mut tx_queue: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut sched = TxScheduler::new();
+    let mut fbuf = [0u8; MAX_MODEM_RAW_MSG];
     let mut sent_dgrams = 0u32;
     let mut recv_dgrams = 0u32;
     let mut recv_bytes = 0u64;
@@ -476,7 +649,7 @@ fn run_selftest(serial: &SerialPort, args: &CliArgs, init_status: ModemStatus) -
         args.hw_crypto,
         Mcs::from_u8(init_status.current_mcs).name(),
         active_max_payload,
-        max_credits
+        credits.max_credits
     );
 
     while Instant::now() < deadline && !stop_requested() {
@@ -497,18 +670,19 @@ fn run_selftest(serial: &SerialPort, args: &CliArgs, init_status: ModemStatus) -
                             if mtu_rf > SAR_HDR_LEN as u16 {
                                 active_max_payload = usize::from(mtu_rf);
                             }
-                            if let Some(dlen) =
-                                reasm.push_fragment(args.peer_addr, payload, now_ms, &mut reasm_out)
-                            {
-                                recv_dgrams += 1;
-                                recv_bytes += dlen as u64;
-                            }
+                            let delivered = reasm.push_frame(
+                                args.peer_addr,
+                                payload,
+                                now_ms,
+                                &mut reasm_out,
+                                |dgram| {
+                                    recv_bytes += dgram.len() as u64;
+                                },
+                            );
+                            recv_dgrams += delivered as u32;
                         }
                         ModemDevMsg::Telemetry(tel) => {
-                            modem_frags_done = tel
-                                .tx_ok
-                                .wrapping_add(tel.tx_fail)
-                                .wrapping_add(host_dropped_errs);
+                            credits.on_telemetry(tel, "selftest");
                             if tel.active_max_payload > SAR_HDR_LEN as u16 {
                                 active_max_payload = usize::from(tel.active_max_payload);
                             }
@@ -523,8 +697,7 @@ fn run_selftest(serial: &SerialPort, args: &CliArgs, init_status: ModemStatus) -
                                 sdr_bridge::modem::ModemErrCode::QueueFull
                                     | sdr_bridge::modem::ModemErrCode::PayloadTooLarge
                             ) {
-                                host_dropped_errs = host_dropped_errs.wrapping_add(1);
-                                modem_frags_done = modem_frags_done.wrapping_add(1);
+                                credits.on_drop_error();
                             }
                             eprintln!("[selftest] modem error: {code:?}");
                         }
@@ -535,38 +708,30 @@ fn run_selftest(serial: &SerialPort, args: &CliArgs, init_status: ModemStatus) -
 
         while args.mode == RunMode::SelftestTx
             && sent_dgrams < args.selftest_count
-            && tx_queue.len() < (max_credits as usize)
+            && sched.total_queued() < 4
         {
             let mut dgram = vec![0u8; args.selftest_size.min(1_500)];
             dgram[0..4].copy_from_slice(&sent_dgrams.to_le_bytes());
             for (idx, b) in dgram[4..].iter_mut().enumerate() {
                 *b = ((idx as u8).wrapping_mul(37)) ^ (sent_dgrams as u8);
             }
-            if active_max_payload > SAR_HDR_LEN
-                && let Some(mut frag) = SarFragmenter::new((sent_dgrams & 0xFFFF) as u16, &dgram)
-            {
-                let mut fbuf = [0u8; MAX_MODEM_RAW_MSG];
-                while let Some(flen) = frag.next_fragment(active_max_payload, &mut fbuf) {
-                    tx_queue.push_back(fbuf[..flen].to_vec());
-                }
+            if sched.enqueue(&dgram) {
+                sent_dgrams += 1;
             }
-            sent_dgrams += 1;
         }
 
-        while host_frags_sent.wrapping_sub(modem_frags_done) < max_credits {
-            let Some(frag) = tx_queue.pop_front() else {
+        while credits.has_credit() {
+            let Some(flen) = sched.next_payload(active_max_payload, &mut fbuf) else {
                 break;
             };
-            if frag.len() <= active_max_payload {
-                send_host_msg(serial, ModemHostMsg::TxFrame(&frag))?;
-                host_frags_sent = host_frags_sent.wrapping_add(1);
-            }
+            send_host_msg(serial, ModemHostMsg::TxFrame(&fbuf[..flen]))?;
+            credits.on_sent();
         }
 
         if args.mode == RunMode::SelftestTx
             && sent_dgrams >= args.selftest_count
-            && tx_queue.is_empty()
-            && host_frags_sent == modem_frags_done
+            && sched.is_empty()
+            && credits.is_drained()
         {
             break;
         }
@@ -665,4 +830,138 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         RunMode::SelftestTx | RunMode::SelftestRx => run_selftest(&serial, &args, status)?,
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_tel(
+        tx_ok: u32,
+        tx_fail: u32,
+        tx_credits: u8,
+        host_tx_accepted: u32,
+    ) -> ModemTelemetry {
+        ModemTelemetry {
+            current_mcs: Mcs::Ofdm64Qam.as_u8(),
+            active_ch: 75,
+            local_snr_db: 22,
+            peer_snr_db: 22,
+            tx_credits,
+            active_max_payload: 654,
+            active_freq_khz: 2_475_000,
+            tx_ok,
+            tx_retries: 0,
+            tx_fail,
+            rx_ok: 0,
+            last_rtt_us: 10_000,
+            mcs_shifts: 0,
+            anchor_fallbacks: 0,
+            csma_defers: 0,
+            rx_overruns: 0,
+            harq_combines: 0,
+            host_tx_accepted,
+            serial_rx_drops: 1,
+        }
+    }
+
+    #[test]
+    fn tx_scheduler_handles_mid_datagram_mtu_shrink() {
+        let mut sched = TxScheduler::new();
+        let orig: Vec<u8> = (0..1_280).map(|i| ((i * 31) ^ (i >> 3)) as u8).collect();
+        assert!(sched.enqueue(&orig));
+
+        let mut reasm = SarReassembler::<1_536, 8, 24>::new(2_500);
+        let mut fbuf = [0u8; MAX_MODEM_RAW_MSG];
+        let mut out = [0u8; 2_048];
+        let mut delivered: Vec<Vec<u8>> = Vec::new();
+
+        // Emit first fragment at OFDM-64QAM MTU (654 B), then shrink mid-datagram to MSK-2M (163 B).
+        let n0 = sched.next_payload(654, &mut fbuf).expect("frag 0");
+        assert_eq!(n0, 654);
+        reasm.push_frame(0x0012, &fbuf[..n0], 10, &mut out, |d| {
+            delivered.push(d.to_vec());
+        });
+        assert_eq!(delivered.len(), 0);
+
+        while let Some(n) = sched.next_payload(163, &mut fbuf) {
+            assert!(n <= 163);
+            reasm.push_frame(0x0012, &fbuf[..n], 20, &mut out, |d| {
+                delivered.push(d.to_vec());
+            });
+        }
+        assert!(sched.is_empty());
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0], orig);
+    }
+
+    #[test]
+    fn tx_scheduler_prioritizes_small_packets_and_batches_them() {
+        let mut sched = TxScheduler::new();
+        let bulk = vec![0xABu8; 1_280];
+        let ack1 = vec![0x11u8; 52];
+        let ack2 = vec![0x22u8; 64];
+        assert!(sched.enqueue(&bulk));
+        assert!(sched.enqueue(&ack1));
+        assert!(sched.enqueue(&ack2));
+
+        let mut reasm = SarReassembler::<1_536, 8, 24>::new(2_500);
+        let mut fbuf = [0u8; MAX_MODEM_RAW_MSG];
+        let mut out = [0u8; 2_048];
+        let mut delivered: Vec<Vec<u8>> = Vec::new();
+
+        // First emitted RF payload must batch both small priority packets ahead of the bulk datagram.
+        let n0 = sched.next_payload(654, &mut fbuf).expect("batched acks");
+        assert!(n0 < 200);
+        let cnt0 = reasm.push_frame(0x0012, &fbuf[..n0], 10, &mut out, |d| {
+            delivered.push(d.to_vec());
+        });
+        assert_eq!(cnt0, 2);
+        assert_eq!(delivered[0], ack1);
+        assert_eq!(delivered[1], ack2);
+
+        // Remaining RF payloads deliver the bulk datagram cleanly.
+        while let Some(n) = sched.next_payload(654, &mut fbuf) {
+            reasm.push_frame(0x0012, &fbuf[..n], 20, &mut out, |d| {
+                delivered.push(d.to_vec());
+            });
+        }
+        assert_eq!(delivered.len(), 3);
+        assert_eq!(delivered[2], bulk);
+    }
+
+    #[test]
+    fn credit_tracker_resyncs_after_two_idle_telemetries_without_overgrant() {
+        let mut ct = CreditTracker::new(4);
+        for _ in 0..4 {
+            assert!(ct.has_credit());
+            ct.on_sent();
+        }
+        assert!(!ct.has_credit());
+
+        // Suppose 1 of the 4 serial frames was lost: modem accepted 3 and retired 3.
+        // While modem is not idle (tx_credits < 4), resync must NOT trigger.
+        ct.on_telemetry(dummy_tel(2, 0, 3, 3), "test");
+        assert_eq!(ct.host_frags_sent, 4);
+        assert_eq!(ct.modem_frags_done, 2);
+
+        // First idle telemetry tick: must wait for a second consecutive idle tick to avoid racing
+        // frames still in flight over serial.
+        ct.on_telemetry(dummy_tel(3, 0, 4, 3), "test");
+        assert_eq!(ct.host_frags_sent, 4);
+        assert!(!ct.is_drained());
+
+        // Second consecutive idle tick: resyncs cleanly to modem's accepted=3, done=3.
+        ct.on_telemetry(dummy_tel(3, 0, 4, 3), "test");
+        assert_eq!(ct.host_frags_sent, 3);
+        assert_eq!(ct.modem_frags_done, 3);
+        assert!(ct.is_drained());
+
+        // Must allow exactly max_credits (4) new frames — never over-granting.
+        for _ in 0..4 {
+            assert!(ct.has_credit());
+            ct.on_sent();
+        }
+        assert!(!ct.has_credit());
+    }
 }

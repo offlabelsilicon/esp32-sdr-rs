@@ -31,8 +31,11 @@ esp32s3 = [
 # with local RF regulations, band plans, and power limits is the operator's responsibility.
 tx = []
 
-# Optional native USB-Serial-JTAG transport for the `bridge` binary (~3-6 Mbps).
+# Optional native USB-Serial-JTAG transport for `bridge` / `link_modem` (~3-6 Mbps).
 bridge-usb-jtag = []
+
+# Optional native ESP32-S3 Full-Speed USB-OTG CDC-ACM transport for `link_modem` (12 Mbps Bulk).
+bridge-usb-otg = ["dep:embassy-usb-driver"]
 
 # Optional one-shot UART waveform telemetry dump for capturing live OTA signal plots.
 ota-dump = []
@@ -171,6 +174,7 @@ sdr-zigbee = { path = "../crates/sdr-zigbee" }
 esp-hal = { version = "1", features = ["unstable"] }
 esp-phy = { version = ">=0.1, <1" }
 esp-bootloader-esp-idf = { version = ">=0.4, <1" }
+embassy-usb-driver = { version = "0.3", optional = true }
 static_cell = "2"
 
 [lints.rust]

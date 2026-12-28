@@ -734,6 +734,7 @@ dependencies = [
 name = "esp32-sdr-fw"
 version = "0.1.0"
 dependencies = [
+ "embassy-usb-driver",
  "esp-bootloader-esp-idf",
  "esp-hal",
  "esp-phy",
