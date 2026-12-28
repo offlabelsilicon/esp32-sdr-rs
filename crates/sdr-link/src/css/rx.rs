@@ -7,10 +7,10 @@ use sdr_core::{
 
 use crate::css_common::decimator::CssDecimatorCore;
 use crate::css_common::{parabolic_offset_q8, signed_mod};
-use crate::frame::{LinkFrame, MAX_WIRE_LEN, decode_frame_with, pn9_xor_seeded};
+use crate::frame::{LinkFrame, decode_frame_with, pn9_xor_seeded};
 
 use super::encode::{unpack_header_len, unpack_wire_bytes};
-use super::{CssProfile, CssSf, DEFAULT_CSS_RING_CHIPS, MAX_CSS_SYMS};
+use super::{CssProfile, CssSf, DEFAULT_CSS_RING_CHIPS, MAX_CSS_SYMS, MAX_CSS_WIRE_LEN};
 
 /// Computes the exact Q15 reference chirp sample for `k in 0..M`, optionally
 /// including a linear CFO derotation `-cfo_q8 * k / (M * 256)` in `1/256`-turn units.
@@ -101,7 +101,7 @@ pub struct CssState<const RING_CHIPS: usize = DEFAULT_CSS_RING_CHIPS> {
     ref_buf: [Sample; 256],
     ref_tag: u64,
     pub(super) syms: [u8; MAX_CSS_SYMS],
-    wire: [u8; MAX_WIRE_LEN],
+    wire: [u8; MAX_CSS_WIRE_LEN],
 }
 
 impl<const RING_CHIPS: usize> CssState<RING_CHIPS> {
@@ -142,7 +142,7 @@ impl<const RING_CHIPS: usize> CssState<RING_CHIPS> {
             ref_buf: [Sample::ZERO; 256],
             ref_tag: u64::MAX,
             syms: [0; MAX_CSS_SYMS],
-            wire: [0; MAX_WIRE_LEN],
+            wire: [0; MAX_CSS_WIRE_LEN],
         }
     }
 

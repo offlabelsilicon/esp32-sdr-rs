@@ -250,7 +250,7 @@ fn run_sack_burst_bench(
                 if round > 0 {
                     total_retx += 1;
                 }
-                let hdr = tx_win.header_for_slot(slot, PAY_LEN as u8);
+                let hdr = tx_win.header_for_slot(slot, PAY_LEN as u16);
                 let mut pay = [0u8; PAY_LEN];
                 pay[0..4].copy_from_slice(b"SACK");
                 pay[4..8].copy_from_slice(&b.to_le_bytes());
@@ -514,7 +514,7 @@ fn main() -> ! {
 
             let cur_mcs = ctrl.current_mcs();
             let pay_len: usize = if cur_mcs.is_ofdm() { 64 } else { 8 };
-            let Ok(mut hdr) = ctrl.prepare_data_header(ROOT_ADDR, pay_len as u8) else {
+            let Ok(mut hdr) = ctrl.prepare_data_header(ROOT_ADDR, pay_len as u16) else {
                 break;
             };
             let requesting_shift =

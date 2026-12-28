@@ -73,7 +73,7 @@ fn measure_viterbi_ber(
     hard: bool,
     blocks: usize,
     rng: &mut Rng64,
-    scratch: &mut ViterbiScratch<512>,
+    scratch: &mut ViterbiScratch,
 ) -> f64 {
     const MSG_LEN: usize = 32;
     let r = rate_ratio(rate);
@@ -146,7 +146,7 @@ fn measure_uncoded_ber(ebn0_db: f64, bits: usize, rng: &mut Rng64) -> f64 {
 pub fn run_viterbi_ber_sweep() -> FecSweepOut {
     let ebn0_db: Vec<f64> = (0..19).map(|i| -1.0 + 0.5 * f64::from(i)).collect();
     let mut rng = Rng64::new(0xFEC7_0001);
-    let mut scratch: Box<ViterbiScratch<512>> = Box::new(ViterbiScratch::new());
+    let mut scratch: Box<ViterbiScratch> = Box::new(ViterbiScratch::new());
     let blocks = 1_000usize; // 256,000 information bits per Eb/N0 point
 
     let mut uncoded = Vec::with_capacity(ebn0_db.len());
@@ -230,7 +230,7 @@ fn sweep_one_css_sf(sf: CssDeepSf, snr_grid: &[f64], trials: usize) -> Result<Ve
         dst_addr: ROOT_ADDR,
         seq: 7,
         rx_snr_db: -15,
-        payload_len: payload.len() as u8,
+        payload_len: payload.len() as u16,
         csa: None,
         epoch: None,
     };
@@ -428,7 +428,7 @@ fn find_msk_threshold_db(
         dst_addr: ROOT_ADDR,
         seq: 11,
         rx_snr_db: 15,
-        payload_len: payload.len() as u8,
+        payload_len: payload.len() as u16,
         csa: None,
         epoch: None,
     };
@@ -486,7 +486,7 @@ fn find_ofdm_threshold_db(ofdm_mod: OfdmMod, snr_lo: f64, snr_hi: f64) -> Result
         dst_addr: ROOT_ADDR,
         seq: 22,
         rx_snr_db: 20,
-        payload_len: payload.len() as u8,
+        payload_len: payload.len() as u16,
         csa: None,
         epoch: None,
     };

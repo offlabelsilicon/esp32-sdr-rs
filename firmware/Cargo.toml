@@ -91,6 +91,11 @@ name = "bridge"
 path = "src/bin/bridge.rs"
 required-features = ["esp32s3"]
 
+[[bin]]
+name = "link_modem"
+path = "src/bin/link_modem.rs"
+required-features = ["esp32s3", "tx"]
+
 # --- ESP32-S3 active TX / transceiver examples (require `--features esp32s3,tx`) ---
 
 [[bin]]

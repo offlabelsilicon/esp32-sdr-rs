@@ -4,29 +4,80 @@
 use sdr_core::dsp::BurstGateConfig;
 use sdr_core::{
     BurstRxModem, CodeRate, DspAccel, FskBytesTxStream, RxMeta, Sample, ScalarDsp, TxModem,
-    ViterbiScratch, conv_encode_bytes, power_to_db_q4,
+    ViterbiScratch, power_to_db_q4,
 };
 
 use crate::frame::{
-    BASE_HDR_LEN, CRC_LEN, LinkFrame, LinkKey, MAX_WIRE_LEN, Mcs, decode_frame_with, pn9_xor_seeded,
+    BASE_HDR_LEN, CRC_LEN, LinkFrame, LinkKey, MAX_WIRE_LEN, Mcs, decode_frame_into_with,
+    pn9_xor_seeded,
 };
 
 /// Default `16 MS/s` burst buffer capacity (`12,288` words = `768 us`).
 /// Board profiles may choose smaller or larger const-generic sizes on [`MskScratch`] / [`MskModem`].
 pub const DEFAULT_MSK_BURST_WORDS: usize = 12_288;
 
-/// Maximum sliced bits supported per MSK burst (`16,384 / 4 + 8`).
+/// Default wire buffer capacity inside [`MskScratch`] (`256 B`, keeping multi-protocol apps compact).
+pub const DEFAULT_MSK_MAX_WIRE: usize = 256;
+
+/// Maximum sliced bits supported per MSK burst (`16,384 / 4 + 8` = `4,104` bits).
 const MAX_BITS: usize = 4_104;
 
-/// Maximum air-frame length in bytes (for full-MTU `MCS 2` R1/2: `4 pre + 4 sync + 3 len + 510 coded + 1 tail = 522 B`).
+/// Maximum air-frame length in bytes for legacy `<= 254 B` `MCS 2` R1/2 frames
+/// (`4 pre + 4 sync + 6 len + 510 coded + 1 tail = 525 B`; callers sending longer
+/// frames pass a proportionally larger buffer up to `4 + 4 + 6 + 2_048 + 1 = 2_063 B`).
 pub const MAX_MSK_AIR_BYTES: usize = 528;
 
-/// Default trellis steps for `MCS 2` `K=7` R1/2 (`128 B` wire frame = `1,030` bits).
-/// Larger-RAM targets can instantiate `MskScratch<16_384, 2_048>` for full `MAX_WIRE_LEN` FEC frames.
+/// Default LLR pair capacity for `MCS 2` `K=7` R1/2 (`128 B` wire frame = `1,030` bits).
+/// Larger-RAM targets can instantiate `MskScratch<12_288, 2_048, 680>` for larger FEC frames.
 pub const DEFAULT_MSK_VITERBI_BITS: usize = 1_040;
 
-/// Full-MTU coded bit count for `build_msk_air_bytes` (`(MAX_WIRE_LEN * 8 + 6) * 2`).
-const FULL_MTU_CODED_BITS: usize = (MAX_WIRE_LEN * 8 + 6) * 2;
+const CONV_G0: u8 = 0o171;
+const CONV_G1: u8 = 0o133;
+
+#[inline]
+const fn parity7(x: u8) -> u8 {
+    (x.count_ones() & 1) as u8
+}
+
+/// 6-bit CRC binding 10-bit MSK air length + MCS + `net_id` (rejects bogus lengths early).
+#[inline]
+fn msk_len_crc6(wlen: u16, mcs: Mcs, net_id: u16) -> u8 {
+    let bytes = [
+        (wlen & 0xFF) as u8,
+        (((wlen >> 8) & 3) as u8) | ((mcs.as_u8() & 7) << 2),
+        (net_id & 0xFF) as u8,
+        ((net_id >> 8) & 0xFF) as u8,
+    ];
+    let mut crc = 0x3Fu8;
+    for &b in &bytes {
+        for bit in (0..8).rev() {
+            let in_bit = (b >> bit) & 1;
+            let fb = ((crc >> 5) & 1) ^ in_bit;
+            crc = ((crc << 1) & 0x3F) ^ if fb != 0 { 0x03 } else { 0 };
+        }
+    }
+    crc & 0x3F
+}
+
+#[inline]
+fn encode_msk_len16(wlen: u16, mcs: Mcs, net_id: u16) -> [u8; 2] {
+    let crc6 = msk_len_crc6(wlen, mcs, net_id);
+    [(wlen & 0xFF) as u8, (((wlen >> 8) & 3) as u8) | (crc6 << 2)]
+}
+
+#[inline]
+fn decode_msk_len16(b0: u8, b1: u8, mcs: Mcs, net_id: u16, max_wire: usize) -> Option<usize> {
+    let wlen_u16 = u16::from(b0) | (u16::from(b1 & 3) << 8);
+    let wlen = usize::from(wlen_u16);
+    if !(BASE_HDR_LEN + CRC_LEN..=MAX_WIRE_LEN).contains(&wlen) || wlen > max_wire {
+        return None;
+    }
+    let got_crc = b1 >> 2;
+    if got_crc != msk_len_crc6(wlen_u16, mcs, net_id) {
+        return None;
+    }
+    Some(wlen)
+}
 
 /// Returns the 32-bit network-isolated PHY sync word for `net_id`.
 #[must_use]
@@ -101,20 +152,24 @@ impl MskProfile {
 
 /// Caller-owned static scratch for zero-heap [`MskModem`] demodulation.
 ///
-/// Parameterized by `MAX_FM` (burst sample capacity) and `MAX_VITERBI_BITS` (maximum
-/// `MCS 2` FEC frame size in bits) so each board profile controls its exact `.bss` footprint.
+/// Parameterized by `MAX_FM` (burst sample capacity), `MAX_VITERBI_BITS` (LLR pair
+/// capacity for `MCS 2` FEC), and `MAX_WIRE` (max wire frame bytes up to [`MAX_WIRE_LEN`])
+/// so each board profile controls its exact `.bss` footprint.
 pub struct MskScratch<
     const MAX_FM: usize = DEFAULT_MSK_BURST_WORDS,
     const MAX_VITERBI_BITS: usize = DEFAULT_MSK_VITERBI_BITS,
+    const MAX_WIRE: usize = DEFAULT_MSK_MAX_WIRE,
 > {
     fm: [i16; MAX_FM],
     bits: [u8; MAX_BITS],
     llrs: [[i8; 2]; MAX_VITERBI_BITS],
-    wire: [u8; MAX_WIRE_LEN],
-    viterbi: ViterbiScratch<MAX_VITERBI_BITS>,
+    wire: [u8; MAX_WIRE],
+    viterbi: ViterbiScratch,
 }
 
-impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize> MskScratch<MAX_FM, MAX_VITERBI_BITS> {
+impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize, const MAX_WIRE: usize>
+    MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>
+{
     /// Creates zero-initialized scratch suitable for a `static` / `ConstStaticCell` (`.bss`).
     #[must_use]
     #[allow(clippy::large_stack_arrays)] // Intended for static `.bss` placement via ConstStaticCell.
@@ -123,71 +178,95 @@ impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize> MskScratch<MAX_FM, MAX_
             fm: [0; MAX_FM],
             bits: [0; MAX_BITS],
             llrs: [[0; 2]; MAX_VITERBI_BITS],
-            wire: [0; MAX_WIRE_LEN],
+            wire: [0; MAX_WIRE],
             viterbi: ViterbiScratch::new(),
         }
     }
 }
 
-impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize> Default
-    for MskScratch<MAX_FM, MAX_VITERBI_BITS>
+impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize, const MAX_WIRE: usize> Default
+    for MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>
 {
     fn default() -> Self {
         Self::new()
     }
 }
 
-/// Builds a complete MSK air frame (`preamble + sync32 + header + whitened/FEC body + tail`)
-/// from a serialized `sdr-link` wire frame into `out`. Returns the air-byte count (`0` on error).
+/// Builds a complete MSK air frame (`preamble + sync32 + 10-bit CRC-6 len + whitened/FEC body + tail`)
+/// from a serialized `sdr-link` wire frame into `out` (zero heap, zero large stack buffers).
+/// Returns the air-byte count (`0` on error).
 pub fn build_msk_air_bytes(profile: MskProfile, wire_frame: &[u8], out: &mut [u8]) -> usize {
-    if wire_frame.len() < BASE_HDR_LEN + CRC_LEN || wire_frame.len() > MAX_WIRE_LEN {
+    let wlen = wire_frame.len();
+    if !(BASE_HDR_LEN + CRC_LEN..=MAX_WIRE_LEN).contains(&wlen) {
         return 0;
     }
 
-    let mut whitened = [0u8; MAX_WIRE_LEN];
-    let wlen = wire_frame.len();
-    whitened[..wlen].copy_from_slice(wire_frame);
-    pn9_xor_seeded(profile.net_id, &mut whitened[..wlen]);
-
     let sync = sync_word_for_net(profile.net_id).to_be_bytes();
-    if out.len() < 12 {
+    let len_hdr = encode_msk_len16(wlen as u16, profile.mcs, profile.net_id);
+    if out.len() < 16 {
         return 0;
     }
     out[0..4].fill(0xAA);
     out[4..8].copy_from_slice(&sync);
 
+    let mut lfsr: u16 = ((profile.net_id ^ 0x01FF) & 0x01FF).max(1);
     if profile.mcs == Mcs::Msk1mFec {
-        // 3-byte majority-voted length header `[len, !len, len]` + K=7 R1/2 coded bits.
-        let mut coded_bits = [0u8; FULL_MTU_CODED_BITS];
-        let n_bits = conv_encode_bytes(&whitened[..wlen], CodeRate::R1_2, &mut coded_bits);
-        if n_bits == 0 {
-            return 0;
-        }
+        // 6-byte majority-voted 10-bit CRC-6 length header `[b0, b1, !b0, !b1, b0, b1]`
+        // followed by streamed K=7 R1/2 coded bits (zero intermediate coded_bits array).
+        let n_bits = CodeRate::R1_2.coded_len(wlen * 8);
         let n_bytes = n_bits.div_ceil(8);
-        let total = 8 + 3 + n_bytes + 1;
+        let total = 8 + 6 + n_bytes + 1;
         if out.len() < total {
             return 0;
         }
-        let lb = wlen as u8;
-        out[8] = lb;
-        out[9] = !lb;
-        out[10] = lb;
-        out[11..11 + n_bytes].fill(0);
-        for (i, &bit) in coded_bits[..n_bits].iter().enumerate() {
+        out[8] = len_hdr[0];
+        out[9] = len_hdr[1];
+        out[10] = !len_hdr[0];
+        out[11] = !len_hdr[1];
+        out[12] = len_hdr[0];
+        out[13] = len_hdr[1];
+        out[14..14 + n_bytes].fill(0);
+
+        let mut conv_reg = 0u8;
+        let mut bit_out = 0usize;
+        let mut push_bit = |bit: u8, dst: &mut [u8]| {
             if bit != 0 {
-                out[11 + (i >> 3)] |= 1u8 << (7 - (i & 7));
+                dst[14 + (bit_out >> 3)] |= 1u8 << (7 - (bit_out & 7));
+            }
+            bit_out += 1;
+        };
+        for &raw in wire_frame {
+            let wb = raw ^ ((lfsr & 0xFF) as u8);
+            let lo4 = (lfsr ^ (lfsr >> 5)) & 0x0F;
+            let hi4 = ((lfsr >> 4) ^ lo4) & 0x0F;
+            lfsr = (lfsr >> 8) | (lo4 << 1) | (hi4 << 5);
+            for b in (0..8).rev() {
+                conv_reg = ((conv_reg << 1) | ((wb >> b) & 1)) & 0x7F;
+                push_bit(parity7(conv_reg & CONV_G0), out);
+                push_bit(parity7(conv_reg & CONV_G1), out);
             }
         }
-        out[11 + n_bytes] = 0x55;
+        for _ in 0..6 {
+            conv_reg = (conv_reg << 1) & 0x7F;
+            push_bit(parity7(conv_reg & CONV_G0), out);
+            push_bit(parity7(conv_reg & CONV_G1), out);
+        }
+        out[14 + n_bytes] = 0x55;
         total
     } else {
-        let total = 8 + 1 + wlen + 1;
+        let total = 8 + 2 + wlen + 1;
         if out.len() < total {
             return 0;
         }
-        out[8] = wlen as u8;
-        out[9..9 + wlen].copy_from_slice(&whitened[..wlen]);
-        out[9 + wlen] = 0x55;
+        out[8] = len_hdr[0];
+        out[9] = len_hdr[1];
+        for (dst, &raw) in out[10..10 + wlen].iter_mut().zip(wire_frame) {
+            *dst = raw ^ ((lfsr & 0xFF) as u8);
+            let lo4 = (lfsr ^ (lfsr >> 5)) & 0x0F;
+            let hi4 = ((lfsr >> 4) ^ lo4) & 0x0F;
+            lfsr = (lfsr >> 8) | (lo4 << 1) | (hi4 << 5);
+        }
+        out[10 + wlen] = 0x55;
         total
     }
 }
@@ -265,17 +344,11 @@ fn estimate_burst_snr_q4(words: &[u32], fm: &[i16], thr: i16, ph: usize) -> i16 
 }
 
 #[inline]
-fn majority_wire_len(b0: u8, b1: u8, b2: u8) -> Option<usize> {
-    let cand = if b0 == b2 || b0 == !b1 {
-        b0
-    } else if b2 == !b1 {
-        b2
-    } else {
-        return None;
-    };
-    let n = usize::from(cand);
-    if (BASE_HDR_LEN + CRC_LEN..=MAX_WIRE_LEN).contains(&n) {
-        Some(n)
+fn majority_byte(a: u8, inv_b: u8, c: u8) -> Option<u8> {
+    if a == c || a == !inv_b {
+        Some(a)
+    } else if c == !inv_b {
+        Some(c)
     } else {
         None
     }
@@ -316,6 +389,7 @@ fn rank_symbol_phases(fm: &[i16], thr: i16) -> [usize; 4] {
 pub struct MskModem<
     const MAX_FM: usize = DEFAULT_MSK_BURST_WORDS,
     const MAX_VITERBI_BITS: usize = DEFAULT_MSK_VITERBI_BITS,
+    const MAX_WIRE: usize = DEFAULT_MSK_MAX_WIRE,
 >;
 
 /// Per-phase demodulation parameters shared by `MSK-4M` and `MSK-1M/2M` helpers.
@@ -409,7 +483,9 @@ fn fm_demod_quad_lpf3_iq10(words: &[u32], decim: usize, fm_out: &mut [i16]) -> u
     fm_n
 }
 
-impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize> MskModem<MAX_FM, MAX_VITERBI_BITS> {
+impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize, const MAX_WIRE: usize>
+    MskModem<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>
+{
     /// Single-pass 3-tap matched-filter `MSK-4M` demodulator supporting back-to-back
     /// A-MPDU frame aggregation within one RF burst.
     fn demod_msk4m_phase<A: DspAccel>(
@@ -417,11 +493,11 @@ impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize> MskModem<MAX_FM, MAX_VI
         profile: MskProfile,
         words: &[u32],
         ctx: PhaseCtx,
-        scratch: &mut MskScratch<MAX_FM, MAX_VITERBI_BITS>,
+        scratch: &mut MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>,
         on_frame: &mut impl FnMut(&LinkFrame, RxMeta),
     ) -> usize {
         let nb_total = ctx.fm_n.saturating_sub(ctx.ph).div_ceil(4).min(MAX_BITS);
-        if nb_total < 48 {
+        if nb_total < 56 {
             return 0;
         }
         let thr4 = i32::from(ctx.thr) << 2;
@@ -434,28 +510,40 @@ impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize> MskModem<MAX_FM, MAX_VI
             accel.msk4m_find_sync(fm, ctx.ph, pos, scan_limit, thr4, ctx.sync)
         {
             let len_idx = ctx.ph + ((hit_pos + 32) << 2);
-            if len_idx == 0 || ctx.ph + ((hit_pos + 39) << 2) + 1 >= ctx.fm_n {
+            if len_idx == 0 || ctx.ph + ((hit_pos + 47) << 2) + 1 >= ctx.fm_n {
                 pos = hit_pos + 1;
                 continue;
             }
-            let mut len_buf = [0u8; 1];
+            let mut len_buf = [0u8; 2];
             accel.msk4m_slice_bytes(fm, len_idx, thr4, inv_mask, &mut len_buf);
-            let wlen = usize::from(len_buf[0]);
-            let body_start = hit_pos + 40;
+            let Some(wlen) = decode_msk_len16(
+                len_buf[0],
+                len_buf[1],
+                profile.mcs,
+                profile.net_id,
+                MAX_WIRE,
+            ) else {
+                pos = hit_pos + 1;
+                continue;
+            };
+            let body_start = hit_pos + 48;
             let body_end = body_start + wlen * 8;
-            if !(BASE_HDR_LEN + CRC_LEN..=MAX_WIRE_LEN).contains(&wlen)
-                || body_end > nb_total
-                || ctx.ph + ((body_end - 1) << 2) + 1 >= ctx.fm_n
-            {
+            if body_end > nb_total || ctx.ph + ((body_end - 1) << 2) + 1 >= ctx.fm_n {
                 pos = hit_pos + 1;
                 continue;
             }
             let body_idx = ctx.ph + (body_start << 2);
             accel.msk4m_slice_bytes(fm, body_idx, thr4, inv_mask, &mut scratch.wire[..wlen]);
             pn9_xor_seeded(profile.net_id, &mut scratch.wire[..wlen]);
-            if let Ok(frame) = decode_frame_with(accel, &scratch.wire[..wlen], profile.key.as_ref())
-                && frame.hdr.net_id == profile.net_id
+            let mut frame = LinkFrame::empty();
+            if let Ok((hdr, _)) = decode_frame_into_with(
+                accel,
+                &scratch.wire[..wlen],
+                profile.key.as_ref(),
+                &mut frame.payload,
+            ) && hdr.net_id == profile.net_id
             {
+                frame.hdr = hdr;
                 if found == 0 {
                     cached_snr_q4 = estimate_burst_snr_q4(words, fm, ctx.thr, ctx.ph);
                 }
@@ -483,21 +571,27 @@ impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize> MskModem<MAX_FM, MAX_VI
     /// Decodes a rate-1/2 `K=7` soft-Viterbi `MSK-1M` payload body after sync match.
     fn decode_msk1m_fec<A: DspAccel>(
         accel: A,
+        profile: MskProfile,
         ctx: PhaseCtx,
         pos: usize,
         nb_total: usize,
         inv: u8,
-        scratch: &mut MskScratch<MAX_FM, MAX_VITERBI_BITS>,
+        scratch: &mut MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>,
     ) -> Option<usize> {
-        if pos + 56 > nb_total {
+        if pos + 80 > nb_total {
             return None;
         }
-        let b0 = read_byte_msb(&scratch.bits, pos + 32, inv);
-        let b1 = read_byte_msb(&scratch.bits, pos + 40, inv);
-        let b2 = read_byte_msb(&scratch.bits, pos + 48, inv);
-        let wlen = majority_wire_len(b0, b1, b2)?;
+        let a0 = read_byte_msb(&scratch.bits, pos + 32, inv);
+        let a1 = read_byte_msb(&scratch.bits, pos + 40, inv);
+        let b0 = read_byte_msb(&scratch.bits, pos + 48, inv);
+        let b1 = read_byte_msb(&scratch.bits, pos + 56, inv);
+        let c0 = read_byte_msb(&scratch.bits, pos + 64, inv);
+        let c1 = read_byte_msb(&scratch.bits, pos + 72, inv);
+        let l0 = majority_byte(a0, b0, c0)?;
+        let l1 = majority_byte(a1, b1, c1)?;
+        let wlen = decode_msk_len16(l0, l1, profile.mcs, profile.net_id, MAX_WIRE)?;
         let coded_bits = CodeRate::R1_2.coded_len(wlen * 8);
-        let body_start = pos + 56;
+        let body_start = pos + 80;
         let llrs = scratch.llrs.as_flattened_mut();
         if body_start + coded_bits > nb_total || coded_bits > llrs.len() {
             return None;
@@ -534,7 +628,7 @@ impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize> MskModem<MAX_FM, MAX_VI
         profile: MskProfile,
         words: &[u32],
         ctx: PhaseCtx,
-        scratch: &mut MskScratch<MAX_FM, MAX_VITERBI_BITS>,
+        scratch: &mut MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>,
         on_frame: &mut impl FnMut(&LinkFrame, RxMeta),
     ) -> usize {
         let nb_total = ctx.fm_n.saturating_sub(ctx.ph).div_ceil(4).min(MAX_BITS);
@@ -584,31 +678,45 @@ impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize> MskModem<MAX_FM, MAX_VI
             };
 
             let decoded_len = if profile.mcs == Mcs::Msk1mFec {
-                let Some(wlen) = Self::decode_msk1m_fec(accel, ctx, pos, nb_total, inv, scratch)
+                let Some(wlen) =
+                    Self::decode_msk1m_fec(accel, profile, ctx, pos, nb_total, inv, scratch)
                 else {
                     pos += 1;
                     continue;
                 };
                 wlen
             } else {
-                let wlen = usize::from(read_byte_msb(&scratch.bits, pos + 32, inv));
-                if !(BASE_HDR_LEN + CRC_LEN..=MAX_WIRE_LEN).contains(&wlen)
-                    || pos + 40 + wlen * 8 > nb_total
-                {
+                if pos + 48 > nb_total {
+                    pos += 1;
+                    continue;
+                }
+                let l0 = read_byte_msb(&scratch.bits, pos + 32, inv);
+                let l1 = read_byte_msb(&scratch.bits, pos + 40, inv);
+                let Some(wlen) = decode_msk_len16(l0, l1, profile.mcs, profile.net_id, MAX_WIRE)
+                else {
+                    pos += 1;
+                    continue;
+                };
+                if pos + 48 + wlen * 8 > nb_total {
                     pos += 1;
                     continue;
                 }
                 for i in 0..wlen {
-                    scratch.wire[i] = read_byte_msb(&scratch.bits, pos + 40 + i * 8, inv);
+                    scratch.wire[i] = read_byte_msb(&scratch.bits, pos + 48 + i * 8, inv);
                 }
                 wlen
             };
 
             pn9_xor_seeded(profile.net_id, &mut scratch.wire[..decoded_len]);
-            if let Ok(frame) =
-                decode_frame_with(accel, &scratch.wire[..decoded_len], profile.key.as_ref())
-                && frame.hdr.net_id == profile.net_id
+            let mut frame = LinkFrame::empty();
+            if let Ok((hdr, _)) = decode_frame_into_with(
+                accel,
+                &scratch.wire[..decoded_len],
+                profile.key.as_ref(),
+                &mut frame.payload,
+            ) && hdr.net_id == profile.net_id
             {
+                frame.hdr = hdr;
                 let snr_db_q4 =
                     estimate_burst_snr_q4(words, &scratch.fm[..ctx.fm_n], ctx.thr, ctx.ph);
                 on_frame(
@@ -634,19 +742,47 @@ impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize> MskModem<MAX_FM, MAX_VI
         accel: A,
         profile: MskProfile,
         words: &[u32],
-        scratch: &mut MskScratch<MAX_FM, MAX_VITERBI_BITS>,
+        scratch: &mut MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>,
+        on_frame: impl FnMut(&LinkFrame, RxMeta),
+    ) -> usize {
+        Self::demod_burst_iq10_rate_with(accel, profile, words, profile.decim(), scratch, on_frame)
+    }
+
+    /// Demodulates a burst already boxcar-decimated at the symbol-tier baseband rate
+    /// (`4 MS/s` for `Msk1mFec`, `8 MS/s` for `Msk2m`, `16 MS/s` for `Msk4m`).
+    ///
+    /// Pre-decimating `Msk1mFec` (`4:1`) before buffering multiplies capture airtime by `4x`
+    /// in the same SRAM ring (enabling `160..=250 B` payloads on the `+4 dB` anchor tier).
+    #[inline]
+    pub fn demod_burst_iq10_predecimated_with<A: DspAccel>(
+        &self,
+        accel: A,
+        profile: MskProfile,
+        words: &[u32],
+        scratch: &mut MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>,
+        on_frame: impl FnMut(&LinkFrame, RxMeta),
+    ) -> usize {
+        Self::demod_burst_iq10_rate_with(accel, profile, words, 1, scratch, on_frame)
+    }
+
+    fn demod_burst_iq10_rate_with<A: DspAccel>(
+        accel: A,
+        profile: MskProfile,
+        words: &[u32],
+        decim: usize,
+        scratch: &mut MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>,
         mut on_frame: impl FnMut(&LinkFrame, RxMeta),
     ) -> usize {
         let fm_n = if profile.mcs == Mcs::Msk4m {
-            accel.fm_demod_quad_iq10(words, profile.decim(), &mut scratch.fm)
+            accel.fm_demod_quad_iq10(words, decim, &mut scratch.fm)
         } else {
-            fm_demod_quad_lpf3_iq10(words, profile.decim(), &mut scratch.fm)
+            fm_demod_quad_lpf3_iq10(words, decim, &mut scratch.fm)
         };
         if fm_n < 160 {
             return 0;
         }
-        // Skip the 1-block (256-sample) quiet pre-roll and tail added by `BurstExtractor`
-        // so out-of-burst FM noise does not skew p5/p95 thresholding on short MSK-4M bursts.
+        // Skip the 1-block (256-sample @ 16 MS/s) quiet pre-roll and tail added by `BurstExtractor`
+        // so out-of-burst FM noise does not skew p5/p95 thresholding on short bursts.
         let edge_skip = 256 / profile.decim();
         let thr_slice = if fm_n > edge_skip * 2 + 64 {
             &scratch.fm[edge_skip..fm_n - edge_skip]
@@ -691,11 +827,11 @@ impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize> MskModem<MAX_FM, MAX_VI
     }
 }
 
-impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize> BurstRxModem
-    for MskModem<MAX_FM, MAX_VITERBI_BITS>
+impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize, const MAX_WIRE: usize> BurstRxModem
+    for MskModem<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>
 {
     type Profile = MskProfile;
-    type Scratch = MskScratch<MAX_FM, MAX_VITERBI_BITS>;
+    type Scratch = MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>;
     type Frame = LinkFrame;
 
     #[inline]
@@ -715,8 +851,8 @@ impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize> BurstRxModem
     }
 }
 
-impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize> TxModem
-    for MskModem<MAX_FM, MAX_VITERBI_BITS>
+impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize, const MAX_WIRE: usize> TxModem
+    for MskModem<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>
 {
     type Profile = MskProfile;
     type TxFrame<'a> = &'a [u8];

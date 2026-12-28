@@ -22,6 +22,7 @@ pub mod frame;
 pub mod link;
 pub mod msk;
 pub mod ofdm;
+pub mod session;
 
 pub use css::{
     CssModem, CssProfile, CssRxPacing, CssSf, CssState, CssTxStream, DEFAULT_CSS_RING_CHIPS,
@@ -47,6 +48,11 @@ pub use msk::{
     MskScratch, build_msk_air_bytes, sync_word_for_net,
 };
 pub use ofdm::{
-    DEFAULT_OFDM_VITERBI_BITS, OFDM_CP, OFDM_DATA_CARRIERS, OFDM_N, OFDM_SYM, OfdmDiag, OfdmMod,
-    OfdmModem, OfdmProfile, OfdmScratch, OfdmTxStream, is_ofdm_burst_iq10,
+    DEFAULT_OFDM_MAX_WIRE, DEFAULT_OFDM_VITERBI_BITS, OFDM_CP, OFDM_DATA_CARRIERS, OFDM_N,
+    OFDM_SYM, OfdmDiag, OfdmMod, OfdmModem, OfdmProfile, OfdmScratch, OfdmTxStream,
+    is_ofdm_burst_iq10,
+};
+pub use session::{
+    DEFAULT_SESSION_MAX_WIRE, DEFAULT_SESSION_TX_SLOTS, LinkSession, LinkSessionConfig,
+    LinkTelemetry, SessionAction, SessionTxError,
 };

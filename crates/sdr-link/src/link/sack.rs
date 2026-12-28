@@ -1,6 +1,6 @@
 //! Sender and receiver 16-packet Selective ACK (`SACK`) window trackers.
 
-use crate::frame::{FrameFlags, LinkHeader, Mcs};
+use crate::frame::{CsaExt, FrameFlags, LinkHeader, Mcs};
 
 /// Sender-side 16-packet Selective ACK (`SACK`) burst window.
 ///
@@ -16,6 +16,8 @@ pub struct SackTxWindow {
     src_addr: u16,
     dst_addr: u16,
     mcs: Mcs,
+    peer_mcs_hint: Mcs,
+    csa: Option<CsaExt>,
     encrypted: bool,
     rx_snr_db: i8,
     base_seq: u16,
@@ -31,6 +33,8 @@ impl SackTxWindow {
         src_addr: u16,
         dst_addr: u16,
         mcs: Mcs,
+        peer_mcs_hint: Mcs,
+        csa: Option<CsaExt>,
         encrypted: bool,
         rx_snr_db: i8,
         base_seq: u16,
@@ -42,6 +46,8 @@ impl SackTxWindow {
             src_addr,
             dst_addr,
             mcs,
+            peer_mcs_hint,
+            csa,
             encrypted,
             rx_snr_db,
             base_seq,
@@ -101,7 +107,7 @@ impl SackTxWindow {
     /// AES-128-CCM. Callers must pass the exact same `payload_len` and payload
     /// bytes when retransmitting a slot to avoid nonce reuse.
     #[must_use]
-    pub const fn header_for_slot(&self, slot: u8, payload_len: u8) -> LinkHeader {
+    pub const fn header_for_slot(&self, slot: u8, payload_len: u16) -> LinkHeader {
         let seq = self.base_seq.wrapping_add(slot as u16);
         let epoch = if self.encrypted {
             let ep = if seq < self.base_seq {
@@ -120,17 +126,21 @@ impl SackTxWindow {
         if slot + 1 < self.len {
             flags |= FrameFlags::FRAG;
         }
+        let csa = if slot + 1 == self.len { self.csa } else { None };
+        if csa.is_some() {
+            flags |= FrameFlags::CSA;
+        }
         LinkHeader {
             net_id: self.net_id,
             flags: FrameFlags(flags),
             current_mcs: self.mcs,
-            peer_mcs_hint: self.mcs,
+            peer_mcs_hint: self.peer_mcs_hint,
             src_addr: self.src_addr,
             dst_addr: self.dst_addr,
             seq,
             rx_snr_db: self.rx_snr_db,
             payload_len,
-            csa: None,
+            csa,
             epoch,
         }
     }

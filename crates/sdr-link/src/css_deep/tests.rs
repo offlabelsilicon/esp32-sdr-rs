@@ -328,7 +328,7 @@ fn css_deep_sf5_sf6_sf7_fec_decode_in_sub_noise_awgn() {
             dst_addr: 0x0022,
             seq: 30 + idx as u16,
             rx_snr_db: 0,
-            payload_len: payload.len() as u8,
+            payload_len: payload.len() as u16,
             csa: None,
             epoch: None,
         };

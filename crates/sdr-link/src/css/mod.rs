@@ -24,6 +24,9 @@ use crate::frame::{LinkKey, Mcs};
 /// holding `16.384 ms` = `64` `SF8` symbols or `128` `SF7` symbols).
 pub const DEFAULT_CSS_RING_CHIPS: usize = 16_384;
 
+/// Maximum serialized wire frame bytes supported by CSS (`u8` length header `[len, !len]`).
+pub const MAX_CSS_WIRE_LEN: usize = 254;
+
 /// Maximum CSS symbols per frame (`ceil((254 + 2) * 8 / 7) = 293` for full-MTU `SF7`).
 pub const MAX_CSS_SYMS: usize = 296;
 

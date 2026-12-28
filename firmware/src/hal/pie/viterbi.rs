@@ -1,50 +1,70 @@
 //! 128-bit PIE SIMD `K = 7` 64-state soft-decision Viterbi decoders (`i16` 8-wide and
 //! `i8` 16-wide saturating) plus `ee.vadds.s8` Chase-Combining HARQ LLR accumulation.
 
-use sdr_core::{CodeRate, ViterbiScratch};
+use sdr_core::{CodeRate, VITERBI_TB_DEPTH, VITERBI_WIN_STEPS, ViterbiScratch};
 
 use super::tables::{
     Align16, VITERBI_I8_TABLES, VITERBI_TABLES, pie_vadds_s8_aligned, pie_viterbi_k7_i8_run,
     pie_viterbi_k7_run_s16,
 };
 
-/// 32-bit-word Viterbi traceback from terminated state `0` (avoids 64-bit shift helpers
-/// on 32-bit Xtensa by selecting the low or high `u32` half of each 64-state survivor word).
+#[inline]
+fn prev_state_32(w: u64, state: usize) -> usize {
+    let word = if state < 32 {
+        w as u32
+    } else {
+        (w >> 32) as u32
+    };
+    let prev_msb = ((word >> (state & 31)) & 1) as usize;
+    (state >> 1) | (prev_msb << 5)
+}
+
+/// 32-bit-word final Viterbi traceback from terminated state `0` across `survivors[0..hist_len]`.
 #[esp_hal::ram]
-fn viterbi_traceback(
-    survivors: &[u64],
-    data_bytes: usize,
-    total_steps: usize,
+fn viterbi_traceback_final(
+    survivors: &[u64; VITERBI_WIN_STEPS],
+    hist_len: usize,
+    hist_start: usize,
+    data_bits: usize,
     out_bytes: &mut [u8],
 ) {
-    let data_bits = data_bytes << 3;
     let mut state = 0usize;
-    for &w in survivors[data_bits..total_steps].iter().rev() {
-        let word = if state < 32 {
-            w as u32
-        } else {
-            (w >> 32) as u32
-        };
-        let prev_msb = ((word >> (state & 31)) & 1) as usize;
-        state = (state >> 1) | (prev_msb << 5);
-    }
-    let mut byte_idx = data_bytes;
-    while byte_idx > 0 {
-        byte_idx -= 1;
-        let base = byte_idx << 3;
-        let mut byte = 0u8;
-        for bit in 0..8usize {
-            let w = survivors[base + (7 - bit)];
-            byte |= ((state & 1) as u8) << bit;
-            let word = if state < 32 {
-                w as u32
-            } else {
-                (w >> 32) as u32
-            };
-            let prev_msb = ((word >> (state & 31)) & 1) as usize;
-            state = (state >> 1) | (prev_msb << 5);
+    let mut idx = hist_len;
+    while idx > 0 {
+        idx -= 1;
+        let gstep = hist_start + idx;
+        if gstep < data_bits && (state & 1) != 0 {
+            out_bytes[gstep >> 3] |= 1u8 << (7 - (gstep & 7));
         }
-        out_bytes[byte_idx] = byte;
+        state = prev_state_32(survivors[idx], state);
+    }
+}
+
+/// 32-bit-word sliding-window traceback: converges `VITERBI_TB_DEPTH` steps from `best_state`
+/// then emits the oldest `hist_len - VITERBI_TB_DEPTH` bits into `out_bytes`.
+#[esp_hal::ram]
+fn viterbi_traceback_window(
+    survivors: &[u64; VITERBI_WIN_STEPS],
+    hist_len: usize,
+    hist_start: usize,
+    data_bits: usize,
+    best_state: usize,
+    out_bytes: &mut [u8],
+) {
+    let emit_cnt = hist_len - VITERBI_TB_DEPTH;
+    let mut state = best_state;
+    let mut idx = hist_len;
+    while idx > emit_cnt {
+        idx -= 1;
+        state = prev_state_32(survivors[idx], state);
+    }
+    while idx > 0 {
+        idx -= 1;
+        let gstep = hist_start + idx;
+        if gstep < data_bits && (state & 1) != 0 {
+            out_bytes[gstep >> 3] |= 1u8 << (7 - (gstep & 7));
+        }
+        state = prev_state_32(survivors[idx], state);
     }
 }
 
@@ -143,38 +163,41 @@ fn depuncture_chunk_i8(
     }
 }
 
-/// IRAM-resident 8-wide `i16` 128-bit PIE SIMD `K = 7` soft-decision Viterbi decoder.
+/// IRAM-resident 8-wide `i16` 128-bit PIE SIMD `K = 7` sliding-window soft Viterbi decoder.
 #[esp_hal::ram]
-pub fn viterbi_decode_soft_pie_s16<const MAX_BITS: usize>(
+pub fn viterbi_decode_soft_pie_s16(
     llrs: &[i8],
     rate: CodeRate,
     data_bytes: usize,
-    scratch: &mut ViterbiScratch<MAX_BITS>,
+    scratch: &mut ViterbiScratch,
     out_bytes: &mut [u8],
 ) -> Option<usize> {
     const NEG_INF: i16 = -16_000;
     const TAIL_BITS: usize = 6;
-    const CHUNK_STEPS: usize = 256;
 
     let data_bits = data_bytes.checked_mul(8)?;
     let total_steps = data_bits.checked_add(TAIL_BITS)?;
     let expected_llrs = rate.coded_len(data_bits);
-    if total_steps > MAX_BITS || out_bytes.len() < data_bytes || llrs.len() < expected_llrs {
+    if out_bytes.len() < data_bytes || llrs.len() < expected_llrs {
         return None;
     }
+
+    out_bytes[..data_bytes].fill(0);
 
     let mut pm_buf = Align16([NEG_INF; 128]);
     pm_buf.0[0] = 0;
 
-    let mut l_pairs = [0i16; CHUNK_STEPS * 2];
+    let mut l_pairs = [0i16; VITERBI_WIN_STEPS * 2];
     let survivors = scratch.survivors_mut();
     let mut in_pos = 0usize;
-    let mut step_base = 0usize;
+    let mut hist_len = 0usize;
+    let mut hist_start = 0usize;
+    let mut next_step = 0usize;
 
-    while step_base < total_steps {
-        let chunk = (total_steps - step_base).min(CHUNK_STEPS);
+    while next_step < total_steps {
+        let chunk = (total_steps - next_step).min(VITERBI_WIN_STEPS - hist_len);
         for local in 0..chunk {
-            let step = step_base + local;
+            let step = next_step + local;
             let (l0, l1): (i16, i16) = match rate {
                 CodeRate::R1_2 => {
                     let a = i16::from(llrs[in_pos]);
@@ -218,46 +241,67 @@ pub fn viterbi_decode_soft_pie_s16<const MAX_BITS: usize>(
         }
 
         // SAFETY: `pm_buf` and `VITERBI_TABLES` are 16-byte aligned; `l_pairs` holds
-        // `chunk * 2` elements; `survivors[step_base..]` has `>= chunk` elements; every
-        // non-final `chunk` is even (256) so `cur_pm` returns to `pm_buf[0..64]`.
+        // `chunk * 2` elements; `survivors[hist_len..]` has `>= chunk` elements; every
+        // non-final `chunk` is even (`128` or `64`) so `cur_pm` returns to `pm_buf[0..64]`.
         unsafe {
             pie_viterbi_k7_run_s16(
                 l_pairs.as_ptr(),
                 chunk as u32,
-                survivors[step_base..].as_mut_ptr(),
+                survivors[hist_len..].as_mut_ptr(),
                 pm_buf.0.as_mut_ptr(),
                 VITERBI_TABLES.0.as_ptr(),
             );
         }
-        step_base += chunk;
+        hist_len += chunk;
+        next_step += chunk;
+
+        if next_step == total_steps {
+            viterbi_traceback_final(survivors, hist_len, hist_start, data_bits, out_bytes);
+        } else {
+            let mut best_state = 0usize;
+            let mut best_pm = pm_buf.0[0];
+            for (s, &pm) in pm_buf.0.iter().enumerate().skip(1) {
+                if pm > best_pm {
+                    best_pm = pm;
+                    best_state = s;
+                }
+            }
+            viterbi_traceback_window(
+                survivors, hist_len, hist_start, data_bits, best_state, out_bytes,
+            );
+            let emit_cnt = hist_len - VITERBI_TB_DEPTH;
+            survivors.copy_within(emit_cnt..hist_len, 0);
+            hist_start += emit_cnt;
+            hist_len = VITERBI_TB_DEPTH;
+        }
     }
 
-    viterbi_traceback(survivors, data_bytes, total_steps, out_bytes);
     Some(data_bytes)
 }
 
-/// 16-wide `i8` saturating `K = 7` 64-state soft-decision Viterbi decoder for `ESP32-S3` PIE.
+/// 16-wide `i8` saturating `K = 7` 64-state sliding-window soft Viterbi decoder for `ESP32-S3` PIE.
 ///
 /// Auto-ranges soft LLRs into 5-bit `[-15..+15]` (`< 0.03 dB` quantization loss vs infinite
-/// precision) and renormalizes path metrics every 4 trellis steps in registers.
+/// precision) and decodes arbitrary frame lengths in constant `1 KiB` survivor SRAM.
 #[esp_hal::ram]
-pub fn viterbi_decode_soft_pie_i8<const MAX_BITS: usize>(
+pub fn viterbi_decode_soft_pie_i8(
     llrs: &[i8],
     rate: CodeRate,
     data_bytes: usize,
-    scratch: &mut ViterbiScratch<MAX_BITS>,
+    scratch: &mut ViterbiScratch,
     out_bytes: &mut [u8],
 ) -> Option<usize> {
     const NEG_INF: i8 = -120;
     const TAIL_BITS: usize = 6;
-    const CHUNK_STEPS: usize = 256;
 
     let data_bits = data_bytes.checked_mul(8)?;
     let total_steps = data_bits.checked_add(TAIL_BITS)?;
     let expected_llrs = rate.coded_len(data_bits);
-    if total_steps > MAX_BITS || out_bytes.len() < data_bytes || llrs.len() < expected_llrs {
+    if out_bytes.len() < data_bytes || llrs.len() < expected_llrs {
         return None;
     }
+
+    out_bytes[..data_bytes].fill(0);
 
     let mut max_abs = 0u8;
     for &v in &llrs[..expected_llrs] {
@@ -278,44 +322,61 @@ pub fn viterbi_decode_soft_pie_i8<const MAX_BITS: usize>(
 
     let mut pm_buf = Align16([NEG_INF; 128]);
     pm_buf.0[0] = 0;
+    let mut l_pairs = [0i8; VITERBI_WIN_STEPS * 2];
     let survivors = scratch.survivors_mut();
+    let mut in_pos = 0usize;
+    let mut hist_len = 0usize;
+    let mut hist_start = 0usize;
+    let mut next_step = 0usize;
+    let direct_r12 = matches!(rate, CodeRate::R1_2) && sh == 0;
 
-    if matches!(rate, CodeRate::R1_2) && sh == 0 {
-        // SAFETY: `llrs` has `expected_llrs == total_steps * 2` bytes; `survivors` has
-        // `>= total_steps` elements; `pm_buf` and `VITERBI_I8_TABLES` are 16-byte aligned.
+    while next_step < total_steps {
+        let chunk = (total_steps - next_step).min(VITERBI_WIN_STEPS - hist_len);
+        let pair_ptr = if direct_r12 {
+            let p = llrs[in_pos..].as_ptr();
+            in_pos += chunk * 2;
+            p
+        } else {
+            depuncture_chunk_i8(llrs, rate, &mut in_pos, next_step, chunk, sh, &mut l_pairs);
+            l_pairs.as_ptr()
+        };
+
+        // SAFETY: `pm_buf` and `VITERBI_I8_TABLES` are 16-byte aligned; `pair_ptr` covers
+        // `chunk * 2` bytes; `survivors[hist_len..]` has `>= chunk` elements; every
+        // non-final `chunk` is even (`128` or `64`) so `cur_pm` returns to `pm_buf[0..64]`.
         unsafe {
             pie_viterbi_k7_i8_run(
-                llrs.as_ptr(),
-                total_steps as u32,
-                survivors.as_mut_ptr(),
+                pair_ptr,
+                chunk as u32,
+                survivors[hist_len..].as_mut_ptr(),
                 pm_buf.0.as_mut_ptr(),
                 VITERBI_I8_TABLES.0.as_ptr(),
             );
         }
-    } else {
-        let mut l_pairs = [0i8; CHUNK_STEPS * 2];
-        let mut in_pos = 0usize;
-        let mut step_base = 0usize;
+        hist_len += chunk;
+        next_step += chunk;
 
-        while step_base < total_steps {
-            let chunk = (total_steps - step_base).min(CHUNK_STEPS);
-            depuncture_chunk_i8(llrs, rate, &mut in_pos, step_base, chunk, sh, &mut l_pairs);
-            // SAFETY: `pm_buf` and `VITERBI_I8_TABLES` are 16-byte aligned; `chunk` is even
-            // on all non-final chunks (256) so `cur_pm` returns to `pm_buf[0..64]`.
-            unsafe {
-                pie_viterbi_k7_i8_run(
-                    l_pairs.as_ptr(),
-                    chunk as u32,
-                    survivors[step_base..].as_mut_ptr(),
-                    pm_buf.0.as_mut_ptr(),
-                    VITERBI_I8_TABLES.0.as_ptr(),
-                );
+        if next_step == total_steps {
+            viterbi_traceback_final(survivors, hist_len, hist_start, data_bits, out_bytes);
+        } else {
+            let mut best_state = 0usize;
+            let mut best_pm = pm_buf.0[0];
+            for (s, &pm) in pm_buf.0.iter().enumerate().skip(1) {
+                if pm > best_pm {
+                    best_pm = pm;
+                    best_state = s;
+                }
             }
-            step_base += chunk;
+            viterbi_traceback_window(
+                survivors, hist_len, hist_start, data_bits, best_state, out_bytes,
+            );
+            let emit_cnt = hist_len - VITERBI_TB_DEPTH;
+            survivors.copy_within(emit_cnt..hist_len, 0);
+            hist_start += emit_cnt;
+            hist_len = VITERBI_TB_DEPTH;
         }
     }
 
-    viterbi_traceback(survivors, data_bytes, total_steps, out_bytes);
     Some(data_bytes)
 }
 

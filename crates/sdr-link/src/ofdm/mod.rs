@@ -32,7 +32,7 @@ use sdr_core::{
     BurstRxModem, CodeRate, Complex32, DspAccel, RxMeta, ScalarDsp, TxModem, ViterbiScratch,
 };
 
-use crate::frame::{LinkFrame, LinkKey, MAX_WIRE_LEN, Mcs};
+use crate::frame::{LinkFrame, LinkKey, Mcs};
 
 /// OFDM FFT size (`64` subcarriers @ `8.0 MS/s` -> `125 kHz` spacing).
 pub const OFDM_N: usize = 64;
@@ -58,10 +58,14 @@ pub(crate) const PREAMBLE_SYMS: usize = NUM_STF + NUM_LTF + 1;
 /// DAC oversampling ratio (`40.0 MS/s` / `8.0 MS/s` = `5x` linear interpolation).
 pub(crate) const TX_OSR: usize = 5;
 
-/// Default Viterbi trellis capacity (`1,056` steps -> `2,112` LLRs, supports `<= 128 B`
-/// wire frames across `MCS 5/6/7` in ~`11.5 KiB` `.bss`). Larger-RAM targets can
-/// instantiate `OfdmScratch<2_048>` for full `MAX_PAYLOAD` (`226 B` payload / `254 B` wire) frames.
+/// Default OFDM LLR pair capacity (`1,056` pairs = `2,112` coded LLRs, supports `<= 128 B`
+/// wire frames across `MCS 5/6/7` in ~`5.5 KiB` `.bss`). Larger-RAM targets can instantiate
+/// `OfdmScratch<5_504, 5_504, 680>` for `680 B` frames (2 frames per `1280 B` IP packet) or
+/// `OfdmScratch<8_256, 8_256, 1_023>` for the full 10-bit wire ceiling.
 pub const DEFAULT_OFDM_VITERBI_BITS: usize = 1_056;
+
+/// Default `OfdmScratch` wire buffer capacity (`256 B`, keeping multi-protocol apps compact).
+pub const DEFAULT_OFDM_MAX_WIRE: usize = 256;
 
 /// Burst gate tuned for high-PAPR (`~10 dB`) OFDM waveforms: `stride = 4` (`64`
 /// samples/block) halves envelope-dip variance, `min_peak = 2_048` + `2.5x` (`4 dB`)
@@ -225,30 +229,40 @@ impl OfdmProfile {
 
 /// Caller-owned zero-heap static scratch for [`OfdmModem`] demodulation and
 /// soft-LLR Chase-Combining HARQ (`+3 dB` SNR gain on retry via `DspAccel::chase_combine_llrs_i8`).
-pub struct OfdmScratch<const MAX_VITERBI_BITS: usize = DEFAULT_OFDM_VITERBI_BITS> {
+///
+/// Parameterized by `MAX_VITERBI_BITS` (LLR pair count = `2 * MAX_VITERBI_BITS` coded LLRs),
+/// `HARQ_BITS` (Chase-Combining LLR pair capacity; `0` disables HARQ storage), and `MAX_WIRE`
+/// (wire buffer capacity up to [`crate::MAX_WIRE_LEN`]) so each target controls its `.bss` footprint.
+pub struct OfdmScratch<
+    const MAX_VITERBI_BITS: usize = DEFAULT_OFDM_VITERBI_BITS,
+    const HARQ_BITS: usize = MAX_VITERBI_BITS,
+    const MAX_WIRE: usize = DEFAULT_OFDM_MAX_WIRE,
+> {
     pub(crate) llrs: [[i8; 2]; MAX_VITERBI_BITS],
-    pub(crate) harq_llrs: [[i8; 2]; MAX_VITERBI_BITS],
+    pub(crate) harq_llrs: [[i8; 2]; HARQ_BITS],
     pub(crate) h: [Complex32; OFDM_N],
     pub(crate) fft: [Complex32; OFDM_N],
-    pub(crate) wire: [u8; MAX_WIRE_LEN],
-    pub(crate) viterbi: ViterbiScratch<MAX_VITERBI_BITS>,
+    pub(crate) wire: [u8; MAX_WIRE],
+    pub(crate) viterbi: ViterbiScratch,
     pub(crate) harq_wlen: u16,
     pub(crate) harq_sub_code: u8,
     pub(crate) harq_valid: bool,
     pub(crate) harq_combines: u32,
 }
 
-impl<const MAX_VITERBI_BITS: usize> OfdmScratch<MAX_VITERBI_BITS> {
+impl<const MAX_VITERBI_BITS: usize, const HARQ_BITS: usize, const MAX_WIRE: usize>
+    OfdmScratch<MAX_VITERBI_BITS, HARQ_BITS, MAX_WIRE>
+{
     /// Creates zero-initialized OFDM demodulator scratch suitable for a `static`.
     #[must_use]
     #[allow(clippy::large_stack_arrays)] // Intended for static `.bss` placement via ConstStaticCell.
     pub const fn new() -> Self {
         Self {
             llrs: [[0; 2]; MAX_VITERBI_BITS],
-            harq_llrs: [[0; 2]; MAX_VITERBI_BITS],
+            harq_llrs: [[0; 2]; HARQ_BITS],
             h: [Complex32::ZERO; OFDM_N],
             fft: [Complex32::ZERO; OFDM_N],
-            wire: [0; MAX_WIRE_LEN],
+            wire: [0; MAX_WIRE],
             viterbi: ViterbiScratch::new(),
             harq_wlen: 0,
             harq_sub_code: 0,
@@ -269,7 +283,9 @@ impl<const MAX_VITERBI_BITS: usize> OfdmScratch<MAX_VITERBI_BITS> {
     }
 }
 
-impl<const MAX_VITERBI_BITS: usize> Default for OfdmScratch<MAX_VITERBI_BITS> {
+impl<const MAX_VITERBI_BITS: usize, const HARQ_BITS: usize, const MAX_WIRE: usize> Default
+    for OfdmScratch<MAX_VITERBI_BITS, HARQ_BITS, MAX_WIRE>
+{
     fn default() -> Self {
         Self::new()
     }
@@ -293,9 +309,15 @@ pub enum OfdmDiag {
 /// Zero-sized `sdr-link` OFDM PHY modem (`MCS 5` QPSK R1/2, `MCS 6` 16-QAM R1/2,
 /// `MCS 7` 64-QAM R2/3) implementing [`BurstRxModem`] and [`TxModem`].
 #[derive(Clone, Copy, Debug, Default)]
-pub struct OfdmModem<const MAX_VITERBI_BITS: usize = DEFAULT_OFDM_VITERBI_BITS>;
+pub struct OfdmModem<
+    const MAX_VITERBI_BITS: usize = DEFAULT_OFDM_VITERBI_BITS,
+    const HARQ_BITS: usize = MAX_VITERBI_BITS,
+    const MAX_WIRE: usize = DEFAULT_OFDM_MAX_WIRE,
+>;
 
-impl<const MAX_VITERBI_BITS: usize> OfdmModem<MAX_VITERBI_BITS> {
+impl<const MAX_VITERBI_BITS: usize, const HARQ_BITS: usize, const MAX_WIRE: usize>
+    OfdmModem<MAX_VITERBI_BITS, HARQ_BITS, MAX_WIRE>
+{
     /// Hardware-accelerated streaming TX generator using `accel`.
     #[inline]
     pub fn begin_tx_with<A: DspAccel>(
@@ -315,7 +337,7 @@ impl<const MAX_VITERBI_BITS: usize> OfdmModem<MAX_VITERBI_BITS> {
         accel: A,
         profile: OfdmProfile,
         words: &[u32],
-        scratch: &mut OfdmScratch<MAX_VITERBI_BITS>,
+        scratch: &mut OfdmScratch<MAX_VITERBI_BITS, HARQ_BITS, MAX_WIRE>,
         on_frame: impl FnMut(&LinkFrame, RxMeta),
     ) -> usize {
         usize::from(
@@ -331,7 +353,7 @@ impl<const MAX_VITERBI_BITS: usize> OfdmModem<MAX_VITERBI_BITS> {
         &self,
         profile: OfdmProfile,
         words: &[u32],
-        scratch: &mut OfdmScratch<MAX_VITERBI_BITS>,
+        scratch: &mut OfdmScratch<MAX_VITERBI_BITS, HARQ_BITS, MAX_WIRE>,
         on_frame: impl FnMut(&LinkFrame, RxMeta),
     ) -> OfdmDiag {
         self.demod_burst_iq10_diag_with(ScalarDsp, profile, words, scratch, on_frame)
@@ -344,7 +366,7 @@ impl<const MAX_VITERBI_BITS: usize> OfdmModem<MAX_VITERBI_BITS> {
         accel: A,
         profile: OfdmProfile,
         words: &[u32],
-        scratch: &mut OfdmScratch<MAX_VITERBI_BITS>,
+        scratch: &mut OfdmScratch<MAX_VITERBI_BITS, HARQ_BITS, MAX_WIRE>,
         on_frame: impl FnMut(&LinkFrame, RxMeta),
     ) -> OfdmDiag {
         let _ = self;
@@ -359,7 +381,7 @@ impl<const MAX_VITERBI_BITS: usize> OfdmModem<MAX_VITERBI_BITS> {
         accel: A,
         profile: OfdmProfile,
         words: &[u32],
-        scratch: &mut OfdmScratch<MAX_VITERBI_BITS>,
+        scratch: &mut OfdmScratch<MAX_VITERBI_BITS, HARQ_BITS, MAX_WIRE>,
         on_frame: impl FnMut(&LinkFrame, RxMeta),
         on_eq_sym: impl FnMut(&[Complex32; OFDM_DATA_CARRIERS]),
     ) -> OfdmDiag {
@@ -371,7 +393,7 @@ impl<const MAX_VITERBI_BITS: usize> OfdmModem<MAX_VITERBI_BITS> {
         accel: A,
         profile: OfdmProfile,
         words: &[u32],
-        scratch: &mut OfdmScratch<MAX_VITERBI_BITS>,
+        scratch: &mut OfdmScratch<MAX_VITERBI_BITS, HARQ_BITS, MAX_WIRE>,
         mut on_frame: impl FnMut(&LinkFrame, RxMeta),
         mut on_eq_sym: impl FnMut(&[Complex32; OFDM_DATA_CARRIERS]),
     ) -> OfdmDiag {
@@ -390,6 +412,7 @@ impl<const MAX_VITERBI_BITS: usize> OfdmModem<MAX_VITERBI_BITS> {
             return OfdmDiag::SigFail;
         };
 
+        let mut frame = LinkFrame::empty();
         let mut saw_sig = false;
         for off in 0..NUM_LTF {
             let ltf_idx = (best_ltf_idx + off) % NUM_LTF;
@@ -413,13 +436,14 @@ impl<const MAX_VITERBI_BITS: usize> OfdmModem<MAX_VITERBI_BITS> {
                     words,
                     lock,
                     scratch,
+                    &mut frame,
                     &mut on_eq_sym,
                 )
             } else {
-                eq_rx::try_decode_at_ltf0(accel, profile, words, lock, scratch)
+                eq_rx::try_decode_at_ltf0(accel, profile, words, lock, scratch, &mut frame)
             };
             match res {
-                Ok((frame, meta)) => {
+                Ok(meta) => {
                     on_frame(&frame, meta);
                     return OfdmDiag::Ok;
                 }
@@ -435,9 +459,11 @@ impl<const MAX_VITERBI_BITS: usize> OfdmModem<MAX_VITERBI_BITS> {
     }
 }
 
-impl<const MAX_VITERBI_BITS: usize> BurstRxModem for OfdmModem<MAX_VITERBI_BITS> {
+impl<const MAX_VITERBI_BITS: usize, const HARQ_BITS: usize, const MAX_WIRE: usize> BurstRxModem
+    for OfdmModem<MAX_VITERBI_BITS, HARQ_BITS, MAX_WIRE>
+{
     type Profile = OfdmProfile;
-    type Scratch = OfdmScratch<MAX_VITERBI_BITS>;
+    type Scratch = OfdmScratch<MAX_VITERBI_BITS, HARQ_BITS, MAX_WIRE>;
     type Frame = LinkFrame;
 
     #[inline]
@@ -457,7 +483,9 @@ impl<const MAX_VITERBI_BITS: usize> BurstRxModem for OfdmModem<MAX_VITERBI_BITS>
     }
 }
 
-impl<const MAX_VITERBI_BITS: usize> TxModem for OfdmModem<MAX_VITERBI_BITS> {
+impl<const MAX_VITERBI_BITS: usize, const HARQ_BITS: usize, const MAX_WIRE: usize> TxModem
+    for OfdmModem<MAX_VITERBI_BITS, HARQ_BITS, MAX_WIRE>
+{
     type Profile = OfdmProfile;
     type TxFrame<'a> = &'a [u8];
     type Stream<'a> = OfdmTxStream;

@@ -114,7 +114,7 @@ fn run_ofdm_64qam_demo() -> Result<OfdmDemoOut, String> {
             dst_addr: ROOT_ADDR,
             seq: 100 + frame_idx,
             rx_snr_db: 22,
-            payload_len: payload.len() as u8,
+            payload_len: payload.len() as u16,
             csa: None,
             epoch: Some(7),
         };
@@ -225,7 +225,7 @@ fn run_css_sf10_demo() -> Result<CssDemoOut, String> {
         dst_addr: ROOT_ADDR,
         seq: 42,
         rx_snr_db: -15,
-        payload_len: payload.len() as u8,
+        payload_len: payload.len() as u16,
         csa: None,
         epoch: None,
     };
@@ -767,7 +767,7 @@ fn run_adaptive_link_demo() -> Result<AdaptiveLinkDemoOut, String> {
         ch.push(node.active_ch());
 
         let hdr = node
-            .prepare_data_header(ROOT_ADDR, payload.len() as u8)
+            .prepare_data_header(ROOT_ADDR, payload.len() as u16)
             .map_err(|e| format!("adaptive node prepare_data_header failed: {e:?}"))?;
         let wlen = encode_frame(&hdr, payload, Some(&DEMO_KEY), &mut wire)
             .map_err(|e| format!("adaptive DATA encode failed: {e:?}"))?;

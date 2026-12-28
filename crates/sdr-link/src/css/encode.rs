@@ -1,20 +1,20 @@
 //! Bit-packing and Gray coding for `SF7` / `SF8` CSS frames.
 
 use crate::css_common::{gray_decode16, gray_encode16};
-use crate::frame::{BASE_HDR_LEN, CRC_LEN, MAX_WIRE_LEN, pn9_xor_seeded};
+use crate::frame::{BASE_HDR_LEN, CRC_LEN, pn9_xor_seeded};
 
-use super::{CssProfile, CssSf};
+use super::{CssProfile, CssSf, MAX_CSS_WIRE_LEN};
 
 /// Packs a serialized `sdr-link` wire frame (`[len, !len, pn9(wire)]`) into Gray-coded
 /// CSS payload symbols (`7` bits/sym for `SF7`, `8` bits/sym for `SF8`).
 ///
 /// Returns the number of payload symbols written to `out_syms` (`0` on invalid length).
 pub fn encode_css_symbols(profile: CssProfile, wire_frame: &[u8], out_syms: &mut [u8]) -> usize {
-    if wire_frame.len() < BASE_HDR_LEN + CRC_LEN || wire_frame.len() > MAX_WIRE_LEN {
+    if wire_frame.len() < BASE_HDR_LEN + CRC_LEN || wire_frame.len() > MAX_CSS_WIRE_LEN {
         return 0;
     }
     let wlen = wire_frame.len();
-    let mut framed = [0u8; MAX_WIRE_LEN + 2];
+    let mut framed = [0u8; MAX_CSS_WIRE_LEN + 2];
     framed[0] = wlen as u8;
     framed[1] = !(wlen as u8);
     framed[2..2 + wlen].copy_from_slice(wire_frame);
@@ -85,7 +85,7 @@ pub(crate) fn unpack_header_len(sf: CssSf, syms: &[u8]) -> Option<usize> {
         return None;
     }
     let wlen = usize::from(b0);
-    if (BASE_HDR_LEN + CRC_LEN..=MAX_WIRE_LEN).contains(&wlen) {
+    if (BASE_HDR_LEN + CRC_LEN..=MAX_CSS_WIRE_LEN).contains(&wlen) {
         Some(wlen)
     } else {
         None

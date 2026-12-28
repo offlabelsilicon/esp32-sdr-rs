@@ -45,14 +45,14 @@ pub trait DspAccel: Copy {
         ifft_bfp_unscaled(buf)
     }
 
-    /// Soft-decision `K = 7` Viterbi decoder (`G0 = 0o171, G1 = 0o133`).
+    /// Soft-decision `K = 7` sliding-window Viterbi decoder (`G0 = 0o171, G1 = 0o133`).
     #[inline]
-    fn viterbi_decode_soft<const MAX_BITS: usize>(
+    fn viterbi_decode_soft(
         self,
         llrs: &[i8],
         rate: CodeRate,
         data_bytes: usize,
-        scratch: &mut ViterbiScratch<MAX_BITS>,
+        scratch: &mut ViterbiScratch,
         out_bytes: &mut [u8],
     ) -> Option<usize> {
         viterbi_decode_soft(llrs, rate, data_bytes, scratch, out_bytes)

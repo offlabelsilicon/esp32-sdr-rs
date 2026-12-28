@@ -11,6 +11,8 @@ mod rf_pll;
 mod rx_dma;
 #[cfg(feature = "tx")]
 mod tx_dma;
+/// IRAM-resident hardware-interrupt-backed `UART0` RX ring buffer.
+pub mod uart_rx;
 
 #[cfg(feature = "tx")]
 pub use rf_ctrl::TxIqCal;

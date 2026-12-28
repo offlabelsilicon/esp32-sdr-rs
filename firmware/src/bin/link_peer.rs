@@ -283,9 +283,13 @@ fn main() -> ! {
             } else if in_sack_burst {
                 let _ = sack_rx.record_rx(frame.hdr.seq);
                 in_sack_burst = false;
-                if let Ok((sack_hdr, sack_pay)) =
-                    ctrl.prepare_sack_for(frame.hdr.src_addr, &sack_rx, meta)
-                {
+                if let Ok((sack_hdr, sack_pay, _)) = ctrl.prepare_sack_for(
+                    frame.hdr.src_addr,
+                    &sack_rx,
+                    meta,
+                    None,
+                    frame.hdr.rx_snr_db,
+                ) {
                     let _ = tx_link_frame(&mut ctx.radio, cur_mcs, &sack_hdr, &sack_pay, rx_amp);
                     sack_count = sack_count.wrapping_add(1);
                 }
@@ -328,9 +332,13 @@ fn main() -> ! {
             }
         } else if in_sack_burst {
             in_sack_burst = false;
-            if let Ok((sack_hdr, sack_pay)) =
-                ctrl.prepare_sack_for(sack_peer_addr, &sack_rx, sack_last_meta)
-            {
+            if let Ok((sack_hdr, sack_pay, _)) = ctrl.prepare_sack_for(
+                sack_peer_addr,
+                &sack_rx,
+                sack_last_meta,
+                None,
+                sdr_link::SNR_UNKNOWN,
+            ) {
                 let _ = tx_link_frame(&mut ctx.radio, cur_mcs, &sack_hdr, &sack_pay, rx_amp);
                 sack_count = sack_count.wrapping_add(1);
             }

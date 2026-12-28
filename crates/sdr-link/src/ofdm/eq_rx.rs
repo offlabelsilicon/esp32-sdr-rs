@@ -4,7 +4,7 @@
 use sdr_core::{CodeRate, Complex32, DspAccel, RxMeta, ViterbiScratch, power_to_db_q4};
 
 use crate::frame::{
-    BASE_HDR_LEN, CRC_LEN, LinkFrame, MAX_WIRE_LEN, decode_frame_with, pn9_xor_seeded,
+    BASE_HDR_LEN, CRC_LEN, LinkFrame, MAX_WIRE_LEN, decode_frame_into_with, pn9_xor_seeded,
 };
 
 use super::math::{atan2_u32, mod_inv, pick_interleave_stride, sig_crc6, sincos_q15};
@@ -157,11 +157,16 @@ fn equalize_symbol_with_pilots<A: DspAccel>(
 
 /// Refines CFO across a 2-symbol LTF lag (`160` samples) and coherently averages
 /// all 4 LTF symbols in the time domain before running one 64-pt FFT to obtain `H[k]`.
-fn estimate_fine_cfo_and_channel<const MAX_VITERBI_BITS: usize, A: DspAccel>(
+fn estimate_fine_cfo_and_channel<
+    const MAX_VITERBI_BITS: usize,
+    const HARQ_BITS: usize,
+    const MAX_WIRE: usize,
+    A: DspAccel,
+>(
     accel: A,
     words: &[u32],
     lock: SyncLock,
-    scratch: &mut OfdmScratch<MAX_VITERBI_BITS>,
+    scratch: &mut OfdmScratch<MAX_VITERBI_BITS, HARQ_BITS, MAX_WIRE>,
 ) -> (i32, u8, PrecomputedEq) {
     let mut pf_re = 0i32;
     let mut pf_im = 0i32;
@@ -228,14 +233,20 @@ struct ChannelEst {
     eq: PrecomputedEq,
 }
 
-/// Equalizes and Viterbi-decodes the BPSK `SIG` symbol, verifying `net_id`-bound CRC-6.
-fn decode_sig<const MAX_VITERBI_BITS: usize, A: DspAccel>(
+/// Equalizes and Viterbi-decodes the 18-bit BPSK `SIG` symbol (48 coded subcarriers),
+/// verifying `net_id`-bound CRC-6 and the 6 terminating zero tail bits.
+fn decode_sig<
+    const MAX_VITERBI_BITS: usize,
+    const HARQ_BITS: usize,
+    const MAX_WIRE: usize,
+    A: DspAccel,
+>(
     accel: A,
     net_id: u16,
     words: &[u32],
     lock: SyncLock,
     ch: &ChannelEst,
-    scratch: &mut OfdmScratch<MAX_VITERBI_BITS>,
+    scratch: &mut OfdmScratch<MAX_VITERBI_BITS, HARQ_BITS, MAX_WIRE>,
 ) -> Option<(usize, u8, OfdmMod)> {
     let sig_start = lock.ltf0_start + NUM_LTF * OFDM_SYM;
     let exp_sig = accel.ofdm_derotate_and_fft64(
@@ -257,32 +268,33 @@ fn decode_sig<const MAX_VITERBI_BITS: usize, A: DspAccel>(
         &mut eq_data,
     );
 
-    let mut sig_llrs = [0i8; 44];
-    for i in 0..44 {
-        let mut raw = eq_data[i].re;
-        if i < 4 {
-            // Combine repeated diversity copies at subcarriers 44..48 (+3 dB header gain).
-            raw = (raw + eq_data[44 + i].re) >> 1;
-        }
-        sig_llrs[i] = scale_csi_llr_fast(raw, ch.eq.csi_q8[i], 6);
+    // 48 received BPSK LLRs + 12 known-zero tail continuation LLRs (state 0 -> 00) so standard
+    // 3-byte `viterbi_decode_soft` decodes the exact 18 info bits + 6 tail zeros on PIE SIMD.
+    let mut sig_llrs = [-120i8; 60];
+    for i in 0..OFDM_DATA_CARRIERS {
+        sig_llrs[i] = scale_csi_llr_fast(eq_data[i].re, ch.eq.csi_q8[i], 6);
     }
 
-    let mut sig_out = [0u8; 2];
+    let mut sig_out = [0u8; 3];
     accel.viterbi_decode_soft(
         &sig_llrs,
         CodeRate::R1_2,
-        2,
+        3,
         &mut scratch.viterbi,
         &mut sig_out,
     )?;
-    let wlen = usize::from(sig_out[0]);
+    if (sig_out[2] & 0x3F) != 0 {
+        return None;
+    }
+    let wlen_u16 = u16::from(sig_out[0]) | (u16::from(sig_out[2] >> 6) << 8);
+    let wlen = usize::from(wlen_u16);
     let sub_code = sig_out[1] >> 6;
     let got_crc6 = sig_out[1] & 0x3F;
-    if !(BASE_HDR_LEN + CRC_LEN..=MAX_WIRE_LEN).contains(&wlen) {
+    if !(BASE_HDR_LEN + CRC_LEN..=MAX_WIRE_LEN).contains(&wlen) || wlen > MAX_WIRE {
         return None;
     }
     let ofdm_mod = OfdmMod::from_sig(sub_code)?;
-    if got_crc6 != sig_crc6(sig_out[0], sub_code, net_id) {
+    if got_crc6 != sig_crc6(wlen_u16, sub_code, net_id) {
         return None;
     }
     Some((wlen, sub_code, ofdm_mod))
@@ -375,25 +387,47 @@ fn demap_sym0_with_mer(
     (sig_sq_acc, err_sq_acc)
 }
 
-/// Runs Viterbi decode + CRC/CCM verification, falling back to soft-LLR Chase-Combining
-/// HARQ across retries of the same `(wlen, sub_code)`.
-fn decode_with_chase_harq<const MAX_VITERBI_BITS: usize, A: DspAccel>(
+/// Runs Viterbi decode + CRC/CCM verification directly into `frame_out`, falling back
+/// to soft-LLR Chase-Combining HARQ across retries of the same `(wlen, sub_code)` when
+/// `HARQ_BITS * 2 >= raw_coded`.
+#[allow(clippy::too_many_arguments)]
+fn decode_with_chase_harq<
+    const MAX_VITERBI_BITS: usize,
+    const HARQ_BITS: usize,
+    const MAX_WIRE: usize,
+    A: DspAccel,
+>(
     accel: A,
     profile: OfdmProfile,
     rate: CodeRate,
     wlen: usize,
     sub_code: u8,
     raw_coded: usize,
-    scratch: &mut OfdmScratch<MAX_VITERBI_BITS>,
-) -> Option<LinkFrame> {
+    scratch: &mut OfdmScratch<MAX_VITERBI_BITS, HARQ_BITS, MAX_WIRE>,
+    frame_out: &mut LinkFrame,
+) -> bool {
     let try_viterbi_and_auth = |llrs: &[i8],
-                                viterbi: &mut ViterbiScratch<MAX_VITERBI_BITS>,
-                                wire: &mut [u8; MAX_WIRE_LEN]|
-     -> Option<LinkFrame> {
-        accel.viterbi_decode_soft(llrs, rate, wlen, viterbi, &mut wire[..wlen])?;
+                                viterbi: &mut ViterbiScratch,
+                                wire: &mut [u8; MAX_WIRE],
+                                out: &mut LinkFrame|
+     -> bool {
+        if accel
+            .viterbi_decode_soft(llrs, rate, wlen, viterbi, &mut wire[..wlen])
+            .is_none()
+        {
+            return false;
+        }
         pn9_xor_seeded(profile.net_id, &mut wire[..wlen]);
-        let f = decode_frame_with(accel, &wire[..wlen], profile.key.as_ref()).ok()?;
-        (f.hdr.net_id == profile.net_id).then_some(f)
+        let Ok((hdr, _)) =
+            decode_frame_into_with(accel, &wire[..wlen], profile.key.as_ref(), &mut out.payload)
+        else {
+            return false;
+        };
+        if hdr.net_id != profile.net_id {
+            return false;
+        }
+        out.hdr = hdr;
+        true
     };
 
     let decoded = {
@@ -402,10 +436,15 @@ fn decode_with_chase_harq<const MAX_VITERBI_BITS: usize, A: DspAccel>(
             &llrs_flat[..raw_coded],
             &mut scratch.viterbi,
             &mut scratch.wire,
+            frame_out,
         )
     };
-    if let Some(f) = decoded {
-        return Some(f);
+    if decoded {
+        return true;
+    }
+
+    if raw_coded > HARQ_BITS * 2 {
+        return false;
     }
 
     if scratch.harq_valid
@@ -416,16 +455,17 @@ fn decode_with_chase_harq<const MAX_VITERBI_BITS: usize, A: DspAccel>(
         let acc = scratch.harq_llrs.as_flattened_mut();
         accel.chase_combine_llrs_i8(&mut acc[..raw_coded], &inc[..raw_coded]);
         let combined = scratch.harq_llrs.as_flattened();
-        if let Some(f) = try_viterbi_and_auth(
+        if try_viterbi_and_auth(
             &combined[..raw_coded],
             &mut scratch.viterbi,
             &mut scratch.wire,
+            frame_out,
         ) {
             scratch.harq_valid = false;
             scratch.harq_combines = scratch.harq_combines.wrapping_add(1);
-            return Some(f);
+            return true;
         }
-        return None;
+        return false;
     }
 
     let inc = scratch.llrs.as_flattened();
@@ -434,51 +474,71 @@ fn decode_with_chase_harq<const MAX_VITERBI_BITS: usize, A: DspAccel>(
     scratch.harq_wlen = wlen as u16;
     scratch.harq_sub_code = sub_code;
     scratch.harq_valid = true;
-    None
+    false
 }
 
-/// Attempts to decode an OFDM burst given a candidate `SyncLock`.
+/// Attempts to decode an OFDM burst directly into `frame_out` given a candidate `SyncLock`.
 /// Returns `Err(true)` if `SIG` passed CRC-6 but data Viterbi/CRC-16/CCM failed.
-pub(crate) fn try_decode_at_ltf0<const MAX_VITERBI_BITS: usize, A: DspAccel>(
+pub(crate) fn try_decode_at_ltf0<
+    const MAX_VITERBI_BITS: usize,
+    const HARQ_BITS: usize,
+    const MAX_WIRE: usize,
+    A: DspAccel,
+>(
     accel: A,
     profile: OfdmProfile,
     words: &[u32],
     lock: SyncLock,
-    scratch: &mut OfdmScratch<MAX_VITERBI_BITS>,
-) -> Result<(LinkFrame, RxMeta), bool> {
-    try_decode_at_ltf0_inner::<MAX_VITERBI_BITS, A, false>(
+    scratch: &mut OfdmScratch<MAX_VITERBI_BITS, HARQ_BITS, MAX_WIRE>,
+    frame_out: &mut LinkFrame,
+) -> Result<RxMeta, bool> {
+    try_decode_at_ltf0_inner::<MAX_VITERBI_BITS, HARQ_BITS, MAX_WIRE, A, false>(
         accel,
         profile,
         words,
         lock,
         scratch,
+        frame_out,
         |_| {},
     )
 }
 
 /// Diagnostic variant of [`try_decode_at_ltf0`] that invokes `on_eq_sym` with each
 /// equalized 48-subcarrier data symbol (Q12 complex coordinates) for constellation analysis.
-pub(crate) fn try_decode_at_ltf0_observe<const MAX_VITERBI_BITS: usize, A: DspAccel>(
+pub(crate) fn try_decode_at_ltf0_observe<
+    const MAX_VITERBI_BITS: usize,
+    const HARQ_BITS: usize,
+    const MAX_WIRE: usize,
+    A: DspAccel,
+>(
     accel: A,
     profile: OfdmProfile,
     words: &[u32],
     lock: SyncLock,
-    scratch: &mut OfdmScratch<MAX_VITERBI_BITS>,
+    scratch: &mut OfdmScratch<MAX_VITERBI_BITS, HARQ_BITS, MAX_WIRE>,
+    frame_out: &mut LinkFrame,
     on_eq_sym: impl FnMut(&[Complex32; OFDM_DATA_CARRIERS]),
-) -> Result<(LinkFrame, RxMeta), bool> {
-    try_decode_at_ltf0_inner::<MAX_VITERBI_BITS, A, true>(
-        accel, profile, words, lock, scratch, on_eq_sym,
+) -> Result<RxMeta, bool> {
+    try_decode_at_ltf0_inner::<MAX_VITERBI_BITS, HARQ_BITS, MAX_WIRE, A, true>(
+        accel, profile, words, lock, scratch, frame_out, on_eq_sym,
     )
 }
 
-fn try_decode_at_ltf0_inner<const MAX_VITERBI_BITS: usize, A: DspAccel, const OBSERVE: bool>(
+fn try_decode_at_ltf0_inner<
+    const MAX_VITERBI_BITS: usize,
+    const HARQ_BITS: usize,
+    const MAX_WIRE: usize,
+    A: DspAccel,
+    const OBSERVE: bool,
+>(
     accel: A,
     profile: OfdmProfile,
     words: &[u32],
     lock: SyncLock,
-    scratch: &mut OfdmScratch<MAX_VITERBI_BITS>,
+    scratch: &mut OfdmScratch<MAX_VITERBI_BITS, HARQ_BITS, MAX_WIRE>,
+    frame_out: &mut LinkFrame,
     mut on_eq_sym: impl FnMut(&[Complex32; OFDM_DATA_CARRIERS]),
-) -> Result<(LinkFrame, RxMeta), bool> {
+) -> Result<RxMeta, bool> {
     let n8 = words.len() / 2;
     if lock.ltf0_start + 5 * OFDM_SYM + OFDM_N > n8 {
         return Err(false);
@@ -500,7 +560,7 @@ fn try_decode_at_ltf0_inner<const MAX_VITERBI_BITS: usize, A: DspAccel, const OB
     let n_data_syms = raw_coded.div_ceil(bps);
     let n_coded = n_data_syms * bps;
     let data_base = lock.ltf0_start + (NUM_LTF + 1) * OFDM_SYM;
-    if wlen * 8 + 6 > MAX_VITERBI_BITS
+    if wlen > MAX_WIRE
         || n_coded > MAX_VITERBI_BITS * 2
         || data_base + (n_data_syms - 1) * OFDM_SYM + OFDM_N > n8
     {
@@ -567,19 +627,19 @@ fn try_decode_at_ltf0_inner<const MAX_VITERBI_BITS: usize, A: DspAccel, const OB
         }
     }
 
-    let frame = decode_with_chase_harq(accel, profile, rate, wlen, sub_code, raw_coded, scratch)
-        .ok_or(true)?;
+    if !decode_with_chase_harq(
+        accel, profile, rate, wlen, sub_code, raw_coded, scratch, frame_out,
+    ) {
+        return Err(true);
+    }
 
     let mer_q4 = (power_to_db_q4(sig_sq_acc.max(1), 0) - power_to_db_q4(err_sq_acc.max(1), 0))
         .clamp(-160, 800);
     let cfo_khz = ((i64::from(cfo_total) * 8_000) >> 32) as i16;
-    Ok((
-        frame,
-        RxMeta {
-            rssi_dbm: 0,
-            snr_db_q4: mer_q4,
-            cfo_khz,
-            timestamp: sdr_core::SampleTime(0),
-        },
-    ))
+    Ok(RxMeta {
+        rssi_dbm: 0,
+        snr_db_q4: mer_q4,
+        cfo_khz,
+        timestamp: sdr_core::SampleTime(0),
+    })
 }

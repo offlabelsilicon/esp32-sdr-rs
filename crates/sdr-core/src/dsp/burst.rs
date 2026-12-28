@@ -137,6 +137,7 @@ pub fn find_burst_window_iq10(words: &[u32], cfg: BurstGateConfig) -> Option<(us
 /// without duplicate detections.
 pub struct BurstExtractor<const MAX_WORDS: usize> {
     noise_ema: u32,
+    last_pwr: u32,
     dc_i: i32,
     dc_q: i32,
     seeded: bool,
@@ -159,6 +160,7 @@ impl<const MAX_WORDS: usize> BurstExtractor<MAX_WORDS> {
     pub const fn new() -> Self {
         Self {
             noise_ema: 0,
+            last_pwr: 0,
             dc_i: 0,
             dc_q: 0,
             seeded: false,
@@ -178,6 +180,28 @@ impl<const MAX_WORDS: usize> BurstExtractor<MAX_WORDS> {
     #[inline]
     pub const fn in_burst(&self) -> bool {
         self.in_burst
+    }
+
+    /// Clear-Channel Assessment (CCA): returns `true` when the RF channel is currently
+    /// busy (active burst capture or most recent block exceeded the idle noise floor).
+    #[must_use]
+    #[inline]
+    pub const fn is_channel_busy(&self) -> bool {
+        self.in_burst || (self.seeded && self.last_pwr > self.noise_ema.saturating_mul(2))
+    }
+
+    /// Returns the tracked quiet idle noise-floor EMA (AC power per block).
+    #[must_use]
+    #[inline]
+    pub const fn noise_floor(&self) -> u32 {
+        self.noise_ema
+    }
+
+    /// Returns the most recent 256-sample block's DC-removed AC power.
+    #[must_use]
+    #[inline]
+    pub const fn last_block_power(&self) -> u32 {
+        self.last_pwr
     }
 
     /// Clears in-flight burst and unaligned tail state across half-duplex TX<->RX
@@ -272,6 +296,7 @@ impl<const MAX_WORDS: usize> BurstExtractor<MAX_WORDS> {
             pwr = pwr.saturating_add((re * re + im * im) as u32);
         }
 
+        self.last_pwr = pwr;
         if !self.seeded {
             self.noise_ema = pwr.max(64);
             self.seeded = true;

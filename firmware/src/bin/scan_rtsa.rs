@@ -28,7 +28,7 @@ const BAR_CHARS: &[u8; 10] = b" .:-=+*#%@";
 const SCAN_LO_HZ: u32 = 2_441_000_000;
 const SCAN_LO_KHZ: u32 = SCAN_LO_HZ / 1_000;
 
-static VITERBI_SCRATCH: ConstStaticCell<ViterbiScratch<512>> =
+static VITERBI_SCRATCH: ConstStaticCell<ViterbiScratch> =
     ConstStaticCell::new(ViterbiScratch::new());
 static CORE1_STACK: ConstStaticCell<Stack<8_192>> = ConstStaticCell::new(Stack::new());
 

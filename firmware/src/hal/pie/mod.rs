@@ -38,12 +38,12 @@ impl DspAccel for Esp32S3Pie {
     }
 
     #[inline]
-    fn viterbi_decode_soft<const MAX_BITS: usize>(
+    fn viterbi_decode_soft(
         self,
         llrs: &[i8],
         rate: CodeRate,
         data_bytes: usize,
-        scratch: &mut ViterbiScratch<MAX_BITS>,
+        scratch: &mut ViterbiScratch,
         out_bytes: &mut [u8],
     ) -> Option<usize> {
         viterbi::viterbi_decode_soft_pie_i8(llrs, rate, data_bytes, scratch, out_bytes)

@@ -161,14 +161,20 @@ fn sack_16_packet_window_recovers_selective_drops_with_ccm_safety() {
         snr_db_q4: 24 * 16,
         ..RxMeta::default()
     };
-    let (sack_hdr, sack_pay) = node_b
-        .prepare_sack_for(0x0012, &rx_win, meta)
+    let (sack_hdr, sack_pay, _) = node_b
+        .prepare_sack_for(
+            0x0012,
+            &rx_win,
+            meta,
+            None,
+            sdr_core::RxMeta::default().snr_db_q4 as i8,
+        )
         .expect("sack");
     assert!(sack_hdr.flags.has(FrameFlags::SACK));
     assert_eq!(sack_hdr.seq, 0);
     let ns = encode_frame(&sack_hdr, &sack_pay, key_opt.as_ref(), &mut wire).expect("enc sack");
     let dec_sack = decode_frame(&wire[..ns], key_opt.as_ref()).expect("dec sack");
-    let newly = node_a.on_sack_received(&dec_sack, meta, &mut tx_win, 1_400);
+    let (newly, _, _) = node_a.on_sack_received(&dec_sack, meta, &mut tx_win, 1_400);
     assert_eq!(newly, 6);
     assert_eq!(tx_win.missing_mask(), (1 << 2) | (1 << 5));
     assert!(!tx_win.is_complete());
@@ -188,14 +194,16 @@ fn sack_16_packet_window_recovers_selective_drops_with_ccm_safety() {
 
     assert_eq!(rx_win.base_seq(), 8);
     assert_eq!(rx_win.bitmap(), 0);
-    let (final_hdr, final_pay) = node_b
-        .prepare_sack_for(0x0012, &rx_win, meta)
+    let (final_hdr, final_pay, _) = node_b
+        .prepare_sack_for(0x0012, &rx_win, meta, None, crate::frame::SNR_UNKNOWN)
         .expect("sack2");
     assert_eq!(final_hdr.seq, 1);
     let ns2 = encode_frame(&final_hdr, &final_pay, key_opt.as_ref(), &mut wire).expect("sack2");
     let dec_final = decode_frame(&wire[..ns2], key_opt.as_ref()).expect("dec sack2");
     assert_eq!(
-        node_a.on_sack_received(&dec_final, meta, &mut tx_win, 900),
+        node_a
+            .on_sack_received(&dec_final, meta, &mut tx_win, 900)
+            .0,
         2
     );
     assert!(tx_win.is_complete());
@@ -296,4 +304,40 @@ fn adaptive_channel_manager_ewma_timed_cooldown_and_coordinated_csa() {
     assert_eq!(node_a.rescue_home_channel(), Some(75));
     assert_eq!(node_b.rescue_home_channel(), Some(75));
     assert_eq!(node_a.active_freq_khz(), 2_475_000);
+}
+
+#[test]
+fn q4_snr_ema_does_not_drift_under_symmetric_jitter_and_fast_attacks_fades() {
+    let cfg = LinkConfig::auto_adaptive(0x1337, 0x0012);
+    let mut ctrl = LinkController::new(cfg, Mcs::Msk4m, 0);
+
+    // Seed at 22 dB, then feed 40 frames of symmetric ±2 dB jitter around 22 dB.
+    ctrl.record_rx_data(RxMeta {
+        snr_db_q4: 22 * 16,
+        ..RxMeta::default()
+    });
+    for i in 0..40 {
+        let sample_db = if i % 2 == 0 { 20 } else { 24 };
+        ctrl.record_rx_data(RxMeta {
+            snr_db_q4: sample_db * 16,
+            ..RxMeta::default()
+        });
+        assert!(
+            (21..=23).contains(&ctrl.last_rx_snr_db()),
+            "symmetric jitter drifted SNR to {}",
+            ctrl.last_rx_snr_db()
+        );
+    }
+    assert_eq!(ctrl.last_rx_snr_db(), 22);
+
+    // Genuine >= 8 dB sudden fade (22 dB -> 10 dB) must trigger fast-attack in one frame.
+    ctrl.record_rx_data(RxMeta {
+        snr_db_q4: 10 * 16,
+        ..RxMeta::default()
+    });
+    assert!(
+        ctrl.last_rx_snr_db() < Mcs::Msk4m.min_snr_db(),
+        "fast-attack fade should drop below floor, got {}",
+        ctrl.last_rx_snr_db()
+    );
 }

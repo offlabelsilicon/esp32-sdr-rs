@@ -72,7 +72,7 @@ pub struct CssDeepState<
     // Extra 20 LLR slots hold symbol `-1` (`[0..bps]`) and `+1` (`[bps + n_syms*bps..]`)
     // so `-M` and `+M` boundary retries reuse all interior symbol FFTs (1 FFT instead of 90).
     llrs: [i8; MAX_DEEP_CODED_BITS + 20],
-    viterbi: ViterbiScratch<MAX_VITERBI_BITS>,
+    viterbi: ViterbiScratch,
     decoded_block: [u8; MAX_DEEP_BLOCK_WIRE_BYTES + 1],
     /// Live RX diagnostics `(pre_locks, sfd_locks, block_tries, last_cfo_q8, last_wlen)`.
     pub diag: (u32, u32, u32, i32, u8),

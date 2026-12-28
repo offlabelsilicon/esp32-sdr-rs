@@ -5,10 +5,13 @@
 //! ## Wire Layout
 //! Every frame across CSS, MSK, and OFDM shares one byte layout:
 //! ```text
-//! [base header: 12 B][optional CSA: 2 B][optional epoch: 4 B][payload: 0..=226 B][optional MIC: 8 B][CRC-16: 2 B]
+//! [base header: 12 B][optional CSA: 2 B][optional epoch: 4 B][payload: 0..=995 B][optional MIC: 8 B][CRC-16: 2 B]
 //! ```
-//! The maximum serialized length is `12 + 2 + 4 + 226 + 8 + 2 = 254` bytes, which fits
-//! cleanly inside the 1-byte wire-length field carried by MSK, CSS, and OFDM `SIG` headers.
+//! The protocol ceiling is `1,023` wire bytes (`10`-bit PHY length field carried in OFDM
+//! `SIG` and 2-byte MSK air headers; CSS tiers cap at `254 B`). The 10-bit `payload_len`
+//! fits inside the existing 12-byte base header (low 8 bits in byte 11, high 2 bits in
+//! `mcs_ctrl` byte 3 bits `1..0`). Higher layers control active per-MCS frame sizes via
+//! compile-time capacity and runtime air-time budgets ([`Mcs::max_payload_for_budget`]).
 //! When `FrameFlags::ENC` is set, the entire cleartext header (including any CSA and epoch
 //! extensions) is authenticated as RFC 3610 AES-128-CCM Additional Authenticated Data (AAD),
 //! while the payload is encrypted in place and protected by an 8-byte MIC.
@@ -22,21 +25,21 @@ pub const WIRE_VERSION: u8 = 0b01;
 /// Base cleartext header size in bytes (without optional CSA/epoch extensions).
 pub const BASE_HDR_LEN: usize = 12;
 
-/// Maximum user payload length in bytes per frame (`226 B` -> `254 B` max wire, fits `u8` length).
-pub const MAX_PAYLOAD: usize = 226;
-
 /// Optional AES-128-CCM MIC length in bytes (64-bit forgery resistance).
 pub const MIC_LEN: usize = 8;
 
 /// Trailing CRC-16-CCITT length in bytes (Little-Endian).
 pub const CRC_LEN: usize = 2;
 
-/// Maximum serialized wire frame length (`12 base + 2 CSA + 4 epoch + 226 payload + 8 MIC + 2 CRC = 254 B`).
-pub const MAX_WIRE_LEN: usize = BASE_HDR_LEN + 2 + 4 + MAX_PAYLOAD + MIC_LEN + CRC_LEN;
+/// Maximum serialized wire frame length (`10`-bit PHY ceiling = `1,023 B`).
+pub const MAX_WIRE_LEN: usize = 1_023;
+
+/// Maximum user payload length in bytes per frame (`1,023 - (12 base + 2 CSA + 4 epoch + 8 MIC + 2 CRC) = 995 B`).
+pub const MAX_PAYLOAD: usize = MAX_WIRE_LEN - (BASE_HDR_LEN + 2 + 4 + MIC_LEN + CRC_LEN);
 
 const _: () = assert!(
-    MAX_WIRE_LEN <= u8::MAX as usize,
-    "MAX_WIRE_LEN must fit in u8 PHY length headers"
+    MAX_WIRE_LEN < (1 << 10),
+    "MAX_WIRE_LEN must fit in 10-bit PHY length headers"
 );
 
 /// Broadcast destination address (`0xFFFF`).
@@ -157,7 +160,7 @@ impl Mcs {
             Self::Msk4m => 14,
             Self::OfdmQpsk => 12,
             Self::Ofdm16Qam => 16,
-            Self::Ofdm64Qam => 21,
+            Self::Ofdm64Qam => 18,
         }
     }
 
@@ -230,13 +233,15 @@ impl Mcs {
         let data_wire = BASE_HDR_LEN + 6 + payload_len + MIC_LEN + CRC_LEN;
         let ack_wire = BASE_HDR_LEN + 4 + 2 + MIC_LEN + CRC_LEN;
         let air_us = self.frame_airtime_us(data_wire) + self.frame_airtime_us(ack_wire);
-        // Demod + AES-CCM + ACK modulate turnaround budget on single-core MCU.
+        // Demod + Viterbi + AES-CCM + ACK modulate turnaround budget scaled by payload length.
+        let p = payload_len as u32;
         let turn_us: u32 = match self {
-            Self::CssSf8 => 6_000,
-            Self::CssSf7 => 4_000,
-            Self::Msk1mFec => 3_500,
-            Self::OfdmQpsk | Self::Ofdm16Qam | Self::Ofdm64Qam => 4_500,
-            Self::Msk2m | Self::Msk4m => 2_000,
+            Self::CssSf8 => 6_000 + p.saturating_mul(16),
+            Self::CssSf7 => 4_000 + p.saturating_mul(12),
+            Self::Msk1mFec => 3_500 + p.saturating_mul(18),
+            Self::OfdmQpsk | Self::Ofdm16Qam | Self::Ofdm64Qam => 4_500 + p.saturating_mul(12),
+            Self::Msk2m => 2_500 + p.saturating_mul(12),
+            Self::Msk4m => 2_000 + p.saturating_mul(6),
         };
         let total_ms = (air_us + turn_us).saturating_mul(2).div_ceil(1_000);
         if total_ms < 6 { 6 } else { total_ms }
@@ -262,6 +267,92 @@ impl Mcs {
     #[must_use]
     pub const fn sack_timeout_ms(self, payload_len: usize) -> u32 {
         self.ack_timeout_ms(payload_len).saturating_mul(2)
+    }
+
+    /// Native RX decimation ratio from `16.0 MS/s` baseband for this MCS tier.
+    #[must_use]
+    #[inline]
+    pub const fn rx_decim(self) -> usize {
+        match self {
+            Self::CssSf8 | Self::CssSf7 => 16,
+            Self::Msk1mFec => 4,
+            Self::Msk2m | Self::OfdmQpsk | Self::Ofdm16Qam | Self::Ofdm64Qam => 2,
+            Self::Msk4m => 1,
+        }
+    }
+
+    /// Maximum wire frame length (in bytes) whose physical on-air duration fits within
+    /// `max_airtime_us` microseconds (exact inverse of [`Self::frame_airtime_us`], bounded
+    /// by the PHY's wire ceiling).
+    #[must_use]
+    pub const fn max_wire_for_airtime(self, max_airtime_us: u32) -> usize {
+        let phy_cap = if self.is_css() { 254 } else { MAX_WIRE_LEN };
+        let raw = match self {
+            Self::CssSf8 => {
+                let syms = (max_airtime_us / 256) as usize;
+                syms.saturating_sub(12)
+            }
+            Self::CssSf7 => {
+                let syms = (max_airtime_us / 128) as usize;
+                let data_syms = syms.saturating_sub(10);
+                ((data_syms * 7) / 8).saturating_sub(2)
+            }
+            Self::Msk1mFec => {
+                let air_bytes = (max_airtime_us / 8) as usize;
+                air_bytes.saturating_sub(16) / 2
+            }
+            Self::Msk2m => {
+                let air_bytes = (max_airtime_us / 4) as usize;
+                air_bytes.saturating_sub(11)
+            }
+            Self::Msk4m => {
+                let air_bytes = (max_airtime_us / 2) as usize;
+                air_bytes.saturating_sub(11)
+            }
+            Self::OfdmQpsk => {
+                let data_syms = (max_airtime_us.saturating_sub(70) / 10) as usize;
+                (data_syms * 48).saturating_sub(22) / 8
+            }
+            Self::Ofdm16Qam => {
+                let data_syms = (max_airtime_us.saturating_sub(70) / 10) as usize;
+                (data_syms * 96).saturating_sub(22) / 8
+            }
+            Self::Ofdm64Qam => {
+                let data_syms = (max_airtime_us.saturating_sub(70) / 10) as usize;
+                (data_syms * 192).saturating_sub(22) / 8
+            }
+        };
+        if raw > phy_cap { phy_cap } else { raw }
+    }
+
+    /// Derives the maximum safe user payload length (bytes) for this MCS given a runtime
+    /// `max_airtime_us` budget (`0` = uncapped by airtime), a static/caller `max_wire_cap`,
+    /// and header/crypto flags (`encrypted`, `with_csa`).
+    #[must_use]
+    pub const fn max_payload_for_budget(
+        self,
+        max_airtime_us: u32,
+        max_wire_cap: usize,
+        encrypted: bool,
+        with_csa: bool,
+    ) -> usize {
+        let phy_cap = if self.is_css() { 254 } else { MAX_WIRE_LEN };
+        let cap = if max_wire_cap < phy_cap {
+            max_wire_cap
+        } else {
+            phy_cap
+        };
+        let wire_lim = if max_airtime_us == 0 {
+            cap
+        } else {
+            let by_air = self.max_wire_for_airtime(max_airtime_us);
+            if by_air < cap { by_air } else { cap }
+        };
+        let overhead = BASE_HDR_LEN
+            + if with_csa { 2 } else { 0 }
+            + if encrypted { 4 + MIC_LEN } else { 0 }
+            + CRC_LEN;
+        wire_lim.saturating_sub(overhead)
     }
 }
 
@@ -333,7 +424,7 @@ pub struct LinkHeader {
     /// Sender's last measured SNR from peer in dB (`SNR_UNKNOWN` if unavailable).
     pub rx_snr_db: i8,
     /// Payload length in bytes (`0..=MAX_PAYLOAD`, excluding extensions, MIC, and CRC).
-    pub payload_len: u8,
+    pub payload_len: u16,
     /// Optional 2-byte CSA extension (`Some` iff `flags.CSA` is set).
     pub csa: Option<CsaExt>,
     /// Optional 4-byte monotonic session/reboot epoch (`Some` iff `flags.ENC` is set).
@@ -381,6 +472,28 @@ pub struct LinkFrame {
 }
 
 impl LinkFrame {
+    /// Creates a zero-initialized placeholder frame suitable for in-place decoding
+    /// via [`decode_frame_into_with`] without returning a `1 KiB` frame by value.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            hdr: LinkHeader {
+                net_id: 0,
+                flags: FrameFlags(0),
+                current_mcs: Mcs::CssSf8,
+                peer_mcs_hint: Mcs::CssSf8,
+                src_addr: 0,
+                dst_addr: 0,
+                seq: 0,
+                rx_snr_db: SNR_UNKNOWN,
+                payload_len: 0,
+                csa: None,
+                epoch: None,
+            },
+            payload: [0; MAX_PAYLOAD],
+        }
+    }
+
     /// Returns the valid payload slice.
     #[must_use]
     pub fn payload_bytes(&self) -> &[u8] {
@@ -478,14 +591,17 @@ pub fn encode_frame_with<A: DspAccel>(
         return Err(FrameError::BufferTooSmall);
     }
 
+    let plen_u16 = payload.len() as u16;
     out[0..2].copy_from_slice(&hdr.net_id.to_le_bytes());
     out[2] = (WIRE_VERSION << 6) | flags;
-    out[3] = ((hdr.current_mcs.as_u8() & 7) << 5) | ((hdr.peer_mcs_hint.as_u8() & 7) << 2);
+    out[3] = ((hdr.current_mcs.as_u8() & 7) << 5)
+        | ((hdr.peer_mcs_hint.as_u8() & 7) << 2)
+        | (((plen_u16 >> 8) as u8) & 0x03);
     out[4..6].copy_from_slice(&hdr.src_addr.to_le_bytes());
     out[6..8].copy_from_slice(&hdr.dst_addr.to_le_bytes());
     out[8..10].copy_from_slice(&hdr.seq.to_le_bytes());
     out[10] = hdr.rx_snr_db as u8;
-    out[11] = payload.len() as u8;
+    out[11] = (plen_u16 & 0xFF) as u8;
 
     let mut pos = BASE_HDR_LEN;
     if let Some(csa) = hdr.csa {
@@ -506,7 +622,7 @@ pub fn encode_frame_with<A: DspAccel>(
             let k = key.ok_or(FrameError::AuthFailed)?;
             let mut hdr_copy = *hdr;
             hdr_copy.flags = FrameFlags(flags);
-            hdr_copy.payload_len = payload.len() as u8;
+            hdr_copy.payload_len = plen_u16;
             let nonce = hdr_copy.ccm_nonce();
             let (aad_slice, body_and_mic) = out[..total_len - CRC_LEN].split_at_mut(aad_len);
             let (ct, mic) = body_and_mic.split_at_mut(payload.len());
@@ -551,15 +667,20 @@ pub fn encode_frame(
     encode_frame_with(ScalarDsp, hdr, payload, key, out)
 }
 
-/// Parses and validates a raw wire frame using hardware-accelerated AES-128-CCM via `accel`.
+/// Zero-copy wire frame parser writing decrypted plaintext directly into `payload_out`.
+///
+/// Preferred on tight-stack embedded targets so callers can size their own receive
+/// buffers without allocating a full [`MAX_PAYLOAD`]-byte [`LinkFrame`] on the stack.
 ///
 /// # Errors
-/// Returns [`FrameError`] on truncation, CRC mismatch, bad version, or CCM auth failure.
-pub fn decode_frame_with<A: DspAccel>(
+/// Returns [`FrameError`] on truncation, buffer overflow, CRC mismatch, bad version,
+/// or CCM auth failure.
+pub fn decode_frame_into_with<A: DspAccel>(
     accel: A,
     wire: &[u8],
     key: Option<&LinkKey>,
-) -> Result<LinkFrame, FrameError> {
+    payload_out: &mut [u8],
+) -> Result<(LinkHeader, usize), FrameError> {
     if wire.len() < BASE_HDR_LEN + CRC_LEN || wire.len() > MAX_WIRE_LEN {
         return Err(FrameError::Truncated);
     }
@@ -577,16 +698,19 @@ pub fn decode_frame_with<A: DspAccel>(
     }
     let flags = FrameFlags(wire[2] & 0x3F);
     let mcs_ctrl = wire[3];
-    let payload_len = wire[11];
-    if usize::from(payload_len) > MAX_PAYLOAD {
+    let payload_len = (u16::from(mcs_ctrl & 0x03) << 8) | u16::from(wire[11]);
+    let plen = usize::from(payload_len);
+    if plen > MAX_PAYLOAD {
         return Err(FrameError::Truncated);
+    }
+    if plen > payload_out.len() {
+        return Err(FrameError::BufferTooSmall);
     }
 
     let has_csa = flags.has(FrameFlags::CSA);
     let has_enc = flags.has(FrameFlags::ENC);
     let aad_len = BASE_HDR_LEN + if has_csa { 2 } else { 0 } + if has_enc { 4 } else { 0 };
-    let expected_len =
-        aad_len + usize::from(payload_len) + if has_enc { MIC_LEN } else { 0 } + CRC_LEN;
+    let expected_len = aad_len + plen + if has_enc { MIC_LEN } else { 0 } + CRC_LEN;
     if wire.len() != expected_len {
         return Err(FrameError::Truncated);
     }
@@ -624,9 +748,7 @@ pub fn decode_frame_with<A: DspAccel>(
         epoch,
     };
 
-    let mut payload = [0u8; MAX_PAYLOAD];
-    let plen = usize::from(payload_len);
-    payload[..plen].copy_from_slice(&wire[pos..pos + plen]);
+    payload_out[..plen].copy_from_slice(&wire[pos..pos + plen]);
 
     if has_enc {
         #[cfg(feature = "crypto-ccm")]
@@ -641,7 +763,7 @@ pub fn decode_frame_with<A: DspAccel>(
                 k.as_bytes(),
                 &nonce,
                 &wire[..aad_len],
-                &mut payload[..plen],
+                &mut payload_out[..plen],
                 &tag,
             ) {
                 return Err(FrameError::AuthFailed);
@@ -654,6 +776,20 @@ pub fn decode_frame_with<A: DspAccel>(
         }
     }
 
+    Ok((hdr, plen))
+}
+
+/// Parses and validates a raw wire frame using hardware-accelerated AES-128-CCM via `accel`.
+///
+/// # Errors
+/// Returns [`FrameError`] on truncation, CRC mismatch, bad version, or CCM auth failure.
+pub fn decode_frame_with<A: DspAccel>(
+    accel: A,
+    wire: &[u8],
+    key: Option<&LinkKey>,
+) -> Result<LinkFrame, FrameError> {
+    let mut payload = [0u8; MAX_PAYLOAD];
+    let (hdr, _) = decode_frame_into_with(accel, wire, key, &mut payload)?;
     Ok(LinkFrame { hdr, payload })
 }
 
@@ -682,9 +818,9 @@ mod tests {
     }
 
     #[test]
-    fn max_payload_wire_len_fits_u8_and_aad_len_matches_encoder() {
-        assert_eq!(MAX_PAYLOAD, 226);
-        assert_eq!(MAX_WIRE_LEN, 254);
+    fn max_payload_wire_len_fits_10bit_and_aad_len_matches_encoder() {
+        assert_eq!(MAX_PAYLOAD, 995);
+        assert_eq!(MAX_WIRE_LEN, 1_023);
 
         // `epoch = Some(_)` without `FrameFlags::ENC` must NOT count epoch in `aad_len`.
         let hdr = LinkHeader {

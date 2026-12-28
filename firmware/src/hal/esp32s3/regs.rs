@@ -73,6 +73,7 @@ unsafe extern "C" {
     #[cfg(feature = "tx")]
     pub(crate) static g_phyFuns: *const [usize; 133];
     fn pie_read_ccount() -> u32;
+    fn pie_flip_mem_and_read_idx(mem_reg: *mut u32, next_mem: u32, idx_reg: *const u32) -> u32;
     fn pie_trigger_at_ccount(
         wait_en: u32,
         target_cc: u32,
@@ -268,8 +269,16 @@ pub(crate) fn poll_and_flip_ring_ccount_iram(
                 cur2 = (peek(WRITE_INDEX) as usize) & RING_MASK;
                 edge_guard = edge_guard.wrapping_add(1);
             }
-            poke(MEMORY_USE, next_mem);
-            let cur_after = (peek(WRITE_INDEX) as usize) & RING_MASK;
+            // SAFETY: IRAM helper atomically writes `MEMORY_USE` and reads `WRITE_INDEX`
+            // with interrupts masked (~40 ns) so UART/timer ISRs never tear a burst.
+            let cur_after = (unsafe {
+                pie_flip_mem_and_read_idx(
+                    MEMORY_USE as *mut u32,
+                    next_mem,
+                    WRITE_INDEX as *const u32,
+                )
+            } as usize)
+                & RING_MASK;
             let cc_edge = now_ccount();
             let slip = cur_after.wrapping_sub(cur2) & RING_MASK;
             let flip_idx = cur2.wrapping_add(slip >> 1) & RING_MASK;
@@ -285,7 +294,8 @@ pub(crate) fn poll_and_flip_ring_ccount_iram(
 }
 
 /// Polls hardware `DUMP_WRITE_INDEX` (32-bit IQ word index) in IRAM until at least
-/// `min_words` have been written, then flips `MEMORY_USE` atomically.
+/// `min_words` have been written, then flips `MEMORY_USE` atomically with interrupts
+/// masked so concurrent UART/timer ISRs never tear a burst mid-flip.
 #[esp_hal::ram]
 pub(crate) fn poll_and_flip_ring_iram(
     expected_start: usize,
@@ -297,9 +307,19 @@ pub(crate) fn poll_and_flip_ring_iram(
         let cur = (peek(WRITE_INDEX) as usize) & RING_MASK;
         let delta = cur.wrapping_sub(expected_start) & RING_MASK;
         if delta >= min_words {
-            poke(MEMORY_USE, next_mem);
-            let overrun = delta > (RING_WORDS - 1_024);
-            return (delta, overrun);
+            // SAFETY: IRAM helper atomically writes `MEMORY_USE` and reads `WRITE_INDEX`
+            // with interrupts masked (~40 ns) so UART/timer ISRs never tear a burst.
+            let cur_after = (unsafe {
+                pie_flip_mem_and_read_idx(
+                    MEMORY_USE as *mut u32,
+                    next_mem,
+                    WRITE_INDEX as *const u32,
+                )
+            } as usize)
+                & RING_MASK;
+            let delta2 = cur_after.wrapping_sub(expected_start) & RING_MASK;
+            let overrun = delta2 > (RING_WORDS - 1_024);
+            return (delta2, overrun);
         }
         guard = guard.wrapping_add(1);
         if guard > 400_000 {

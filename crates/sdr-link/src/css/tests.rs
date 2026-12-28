@@ -269,9 +269,9 @@ fn css_sf7_decodes_cleanly_across_u32_ring_counter_wrap() {
 #[test]
 fn css_sf7_full_mtu_fits_max_css_syms() {
     let profile = CssProfile::new(CssSf::Sf7, 0x1337);
-    let wire = [0xA5u8; MAX_WIRE_LEN];
+    let wire = [0xA5u8; super::MAX_CSS_WIRE_LEN];
     let mut syms = [0u8; MAX_CSS_SYMS];
     let n = encode_css_symbols(profile, &wire, &mut syms);
-    assert_eq!(n, ((MAX_WIRE_LEN + 2) * 8).div_ceil(7));
+    assert_eq!(n, ((super::MAX_CSS_WIRE_LEN + 2) * 8).div_ceil(7));
     assert!(n <= MAX_CSS_SYMS);
 }

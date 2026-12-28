@@ -152,41 +152,49 @@ pub fn conv_encode_bytes(input: &[u8], rate: CodeRate, out_bits: &mut [u8]) -> u
     out_pos
 }
 
-/// Caller-owned zero-heap Viterbi traceback scratch (`8 * MAX_BITS` bytes).
+/// Sliding-window Viterbi traceback depth (`64` steps = `9.1x` constraint length `K = 7`,
+/// guaranteeing full path-merge convergence even on punctured `R = 2/3` and `R = 3/4` codes).
+pub const VITERBI_TB_DEPTH: usize = 64;
+
+/// Sliding-window survivor ring size (`128` steps = `64` emit + `64` traceback = `1 KiB` flat).
+pub const VITERBI_WIN_STEPS: usize = VITERBI_TB_DEPTH * 2;
+
+/// Caller-owned zero-heap sliding-window Viterbi traceback scratch (`1,024` bytes flat).
 ///
-/// For up to `200`-byte payloads (`1,600 + 6 = 1,606` bits), `ViterbiScratch<1_632>`
-/// uses only `13 KiB` of `.bss` SRAM.
-pub struct ViterbiScratch<const MAX_BITS: usize> {
+/// Decodes arbitrarily long frames (`1..=65,535` bytes) in constant `1 KiB` SRAM using a
+/// 64-step sliding traceback window (`> 9 * K`) with zero coding-gain loss versus full-packet
+/// traceback.
+pub struct ViterbiScratch {
     /// Bit `s` of `survivors[t]` stores which predecessor (`0` = `s >> 1`, `1` = `(s >> 1) | 32`)
-    /// won the ACS comparison for state `s` at trellis step `t`.
-    survivors: [u64; MAX_BITS],
+    /// won the ACS comparison for state `s` at window slot `t`.
+    survivors: [u64; VITERBI_WIN_STEPS],
 }
 
-impl<const MAX_BITS: usize> ViterbiScratch<MAX_BITS> {
-    /// Creates zero-initialized Viterbi scratch suitable for a `static`.
+impl ViterbiScratch {
+    /// Creates zero-initialized sliding-window Viterbi scratch suitable for a `static`.
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            survivors: [0; MAX_BITS],
+            survivors: [0; VITERBI_WIN_STEPS],
         }
     }
 
-    /// Mutable access to bit-packed `u64` survivor rows for hardware [`crate::DspAccel`] backends.
+    /// Mutable access to the 128-entry survivor window for hardware [`crate::DspAccel`] backends.
     #[must_use]
     #[inline]
-    pub fn survivors_mut(&mut self) -> &mut [u64; MAX_BITS] {
+    pub fn survivors_mut(&mut self) -> &mut [u64; VITERBI_WIN_STEPS] {
         &mut self.survivors
     }
 
-    /// Read-only access to bit-packed `u64` survivor rows for hardware [`crate::DspAccel`] backends.
+    /// Read-only access to the 128-entry survivor window for hardware [`crate::DspAccel`] backends.
     #[must_use]
     #[inline]
-    pub fn survivors(&self) -> &[u64; MAX_BITS] {
+    pub fn survivors(&self) -> &[u64; VITERBI_WIN_STEPS] {
         &self.survivors
     }
 }
 
-impl<const MAX_BITS: usize> Default for ViterbiScratch<MAX_BITS> {
+impl Default for ViterbiScratch {
     fn default() -> Self {
         Self::new()
     }
@@ -272,15 +280,16 @@ const BUTTERFLY_SYM_HI: [u8; 16] = [
 /// - **Zero (`0`):** erasure / punctured bit (neutral branch metric).
 ///
 /// Decodes `data_bytes` payload bytes (expecting `rate.coded_len(data_bytes * 8)`
-/// LLRs in `llrs`, terminated with 6 zero tail bits) into `out_bytes[..data_bytes]`.
-/// Returns `Some(data_bytes)` on success or `None` if input lengths exceed `MAX_BITS`
-/// or `out_bytes` / `llrs` are too short.
+/// LLRs in `llrs`, terminated with 6 zero tail bits) into `out_bytes[..data_bytes]`
+/// using a constant `1 KiB` sliding traceback window (`VITERBI_TB_DEPTH = 64`).
+/// Returns `Some(data_bytes)` on success or `None` if `out_bytes` / `llrs` are too short.
+#[allow(clippy::too_many_lines)]
 #[inline(never)]
-pub fn viterbi_decode_soft<const MAX_BITS: usize>(
+pub fn viterbi_decode_soft(
     llrs: &[i8],
     rate: CodeRate,
     data_bytes: usize,
-    scratch: &mut ViterbiScratch<MAX_BITS>,
+    scratch: &mut ViterbiScratch,
     out_bytes: &mut [u8],
 ) -> Option<usize> {
     const NEG_INF: i16 = -16_000;
@@ -288,12 +297,13 @@ pub fn viterbi_decode_soft<const MAX_BITS: usize>(
     let data_bits = data_bytes.checked_mul(8)?;
     let total_steps = data_bits.checked_add(TAIL_BITS)?;
     let expected_llrs = rate.coded_len(data_bits);
-    if total_steps > MAX_BITS || out_bytes.len() < data_bytes || llrs.len() < expected_llrs {
+    if out_bytes.len() < data_bytes || llrs.len() < expected_llrs {
         return None;
     }
 
+    out_bytes[..data_bytes].fill(0);
+
     // Maximize correlation path metric in `i16` (128 B hot working set; renormalized every 16 steps).
-    // Swap `&mut` references (1 register swap) instead of copying `128 B x 3` per bit!
     let mut pm_a = [NEG_INF; NUM_STATES];
     let mut pm_b = [NEG_INF; NUM_STATES];
     pm_a[0] = 0;
@@ -301,93 +311,133 @@ pub fn viterbi_decode_soft<const MAX_BITS: usize>(
     let mut nxt: &mut [i16; NUM_STATES] = &mut pm_b;
 
     let mut in_pos = 0usize;
-    for (step, surv_slot) in scratch.survivors[..total_steps].iter_mut().enumerate() {
-        let (l0, l1): (i16, i16) = match rate {
-            CodeRate::R1_2 => {
-                let a = i16::from(llrs[in_pos]);
-                let b = i16::from(llrs[in_pos + 1]);
-                in_pos += 2;
-                (a, b)
-            }
-            CodeRate::R2_3 => {
-                let a = i16::from(llrs[in_pos]);
-                in_pos += 1;
-                let b = if (step & 1) == 0 {
-                    let v = i16::from(llrs[in_pos]);
-                    in_pos += 1;
-                    v
-                } else {
-                    0
-                };
-                (a, b)
-            }
-            CodeRate::R3_4 => match step % 3 {
-                0 => {
+    let mut hist_len = 0usize;
+    let mut hist_start = 0usize;
+    let mut next_step = 0usize;
+
+    while next_step < total_steps {
+        let avail = VITERBI_WIN_STEPS - hist_len;
+        let chunk = (total_steps - next_step).min(avail);
+
+        for local in 0..chunk {
+            let step = next_step + local;
+            let (l0, l1): (i16, i16) = match rate {
+                CodeRate::R1_2 => {
                     let a = i16::from(llrs[in_pos]);
                     let b = i16::from(llrs[in_pos + 1]);
                     in_pos += 2;
                     (a, b)
                 }
-                1 => {
+                CodeRate::R2_3 => {
                     let a = i16::from(llrs[in_pos]);
                     in_pos += 1;
-                    (a, 0)
+                    let b = if (step & 1) == 0 {
+                        let v = i16::from(llrs[in_pos]);
+                        in_pos += 1;
+                        v
+                    } else {
+                        0
+                    };
+                    (a, b)
                 }
-                _ => {
-                    let b = i16::from(llrs[in_pos]);
-                    in_pos += 1;
-                    (0, b)
+                CodeRate::R3_4 => match step % 3 {
+                    0 => {
+                        let a = i16::from(llrs[in_pos]);
+                        let b = i16::from(llrs[in_pos + 1]);
+                        in_pos += 2;
+                        (a, b)
+                    }
+                    1 => {
+                        let a = i16::from(llrs[in_pos]);
+                        in_pos += 1;
+                        (a, 0)
+                    }
+                    _ => {
+                        let b = i16::from(llrs[in_pos]);
+                        in_pos += 1;
+                        (0, b)
+                    }
+                },
+            };
+
+            let bm_lut = [-l0 - l1, -l0 + l1, l0 - l1, l0 + l1];
+
+            let pm0: &[i16; 16] = cur[0..16].try_into().ok()?;
+            let pm1: &[i16; 16] = cur[16..32].try_into().ok()?;
+            let pm2: &[i16; 16] = cur[32..48].try_into().ok()?;
+            let pm3: &[i16; 16] = cur[48..64].try_into().ok()?;
+            let (out_lo_s, out_hi_s) = nxt.split_at_mut(32);
+            let out_lo: &mut [i16; 32] = out_lo_s.try_into().ok()?;
+            let out_hi: &mut [i16; 32] = out_hi_s.try_into().ok()?;
+
+            let surv_lo = acs_16(&BUTTERFLY_SYM_LO, pm0, pm2, out_lo, bm_lut);
+            let surv_hi = acs_16(&BUTTERFLY_SYM_HI, pm1, pm3, out_hi, bm_lut);
+            scratch.survivors[hist_len + local] = u64::from(surv_lo) | (u64::from(surv_hi) << 32);
+            (cur, nxt) = (nxt, cur);
+
+            // Renormalize every 16 steps (max growth 16*254 = 4,064 << i16::MAX) to stay overflow-free.
+            if (step & 15) == 15 {
+                let base = cur[0];
+                for v in cur.iter_mut() {
+                    *v = v.saturating_sub(base);
                 }
-            },
-        };
-
-        // Branch correlation for 2-bit output `sym`:
-        // 0b00 -> -l0 - l1, 0b01 -> -l0 + l1, 0b10 -> +l0 - l1, 0b11 -> +l0 + l1.
-        let bm_lut = [-l0 - l1, -l0 + l1, l0 - l1, l0 + l1];
-
-        let pm0: &[i16; 16] = cur[0..16].try_into().ok()?;
-        let pm1: &[i16; 16] = cur[16..32].try_into().ok()?;
-        let pm2: &[i16; 16] = cur[32..48].try_into().ok()?;
-        let pm3: &[i16; 16] = cur[48..64].try_into().ok()?;
-        let (out_lo_s, out_hi_s) = nxt.split_at_mut(32);
-        let out_lo: &mut [i16; 32] = out_lo_s.try_into().ok()?;
-        let out_hi: &mut [i16; 32] = out_hi_s.try_into().ok()?;
-
-        let surv_lo = acs_16(&BUTTERFLY_SYM_LO, pm0, pm2, out_lo, bm_lut);
-        let surv_hi = acs_16(&BUTTERFLY_SYM_HI, pm1, pm3, out_hi, bm_lut);
-        *surv_slot = u64::from(surv_lo) | (u64::from(surv_hi) << 32);
-        (cur, nxt) = (nxt, cur);
-
-        // Renormalize every 16 steps (max growth 16*254 = 4,064 << i16::MAX) to stay overflow-free.
-        if (step & 15) == 15 {
-            let base = cur[0];
-            for v in cur.iter_mut() {
-                *v = v.saturating_sub(base);
             }
         }
-    }
 
-    // Traceback from terminated state `0`.
-    out_bytes[..data_bytes].fill(0);
-    let mut state = 0usize;
-    for step in (0..total_steps).rev() {
-        let decoded_bit = (state & 1) as u8;
-        if step < data_bits && decoded_bit != 0 {
-            out_bytes[step >> 3] |= 1u8 << (7 - (step & 7));
+        hist_len += chunk;
+        next_step += chunk;
+
+        if next_step == total_steps {
+            // Final terminated traceback from state `0` across all remaining steps in window.
+            let mut state = 0usize;
+            for idx in (0..hist_len).rev() {
+                let gstep = hist_start + idx;
+                if gstep < data_bits && (state & 1) != 0 {
+                    out_bytes[gstep >> 3] |= 1u8 << (7 - (gstep & 7));
+                }
+                let prev_msb = ((scratch.survivors[idx] >> state) & 1) as usize;
+                state = (state >> 1) | (prev_msb << 5);
+            }
+        } else {
+            // Sliding-window emit: pick best ending state, trace back `VITERBI_TB_DEPTH` steps
+            // for path-merge convergence, then emit the oldest `emit_cnt` bits.
+            let mut best_state = 0usize;
+            let mut best_pm = cur[0];
+            for (s, &pm) in cur.iter().enumerate().skip(1) {
+                if pm > best_pm {
+                    best_pm = pm;
+                    best_state = s;
+                }
+            }
+            let emit_cnt = hist_len - VITERBI_TB_DEPTH;
+            let mut state = best_state;
+            for idx in (emit_cnt..hist_len).rev() {
+                let prev_msb = ((scratch.survivors[idx] >> state) & 1) as usize;
+                state = (state >> 1) | (prev_msb << 5);
+            }
+            for idx in (0..emit_cnt).rev() {
+                let gstep = hist_start + idx;
+                if gstep < data_bits && (state & 1) != 0 {
+                    out_bytes[gstep >> 3] |= 1u8 << (7 - (gstep & 7));
+                }
+                let prev_msb = ((scratch.survivors[idx] >> state) & 1) as usize;
+                state = (state >> 1) | (prev_msb << 5);
+            }
+            scratch.survivors.copy_within(emit_cnt..hist_len, 0);
+            hist_start += emit_cnt;
+            hist_len = VITERBI_TB_DEPTH;
         }
-        let prev_msb = ((scratch.survivors[step] >> state) & 1) as usize;
-        state = (state >> 1) | (prev_msb << 5);
     }
 
     Some(data_bytes)
 }
 
 /// Hard-decision convenience wrapper mapping unpacked `0`/`1` bits to `±64` LLRs.
-pub fn viterbi_decode_hard<const MAX_BITS: usize>(
+pub fn viterbi_decode_hard(
     coded_bits: &[u8],
     rate: CodeRate,
     data_bytes: usize,
-    scratch: &mut ViterbiScratch<MAX_BITS>,
+    scratch: &mut ViterbiScratch,
     llr_buf: &mut [i8],
     out_bytes: &mut [u8],
 ) -> Option<usize> {
@@ -411,7 +461,7 @@ mod tests {
         let mut coded = [0u8; 1024];
         let mut llrs = [0i8; 1024];
         let mut out = [0u8; 64];
-        let mut scratch = ViterbiScratch::<512>::new();
+        let mut scratch = ViterbiScratch::new();
 
         for rate in [CodeRate::R1_2, CodeRate::R2_3, CodeRate::R3_4] {
             let n = conv_encode_bytes(payload, rate, &mut coded);
@@ -435,7 +485,7 @@ mod tests {
         let mut coded = [0u8; 256];
         let mut llrs = [0i8; 256];
         let mut out = [0u8; 16];
-        let mut scratch = ViterbiScratch::<128>::new();
+        let mut scratch = ViterbiScratch::new();
 
         let n = conv_encode_bytes(&payload, CodeRate::R1_2, &mut coded);
         // Flip 4 coded bits within a 14-bit window (d_free = 10 -> guaranteed 4-error correction).
@@ -488,7 +538,7 @@ mod tests {
             "expected >=24 raw channel bit errors, got {hard_errs}"
         );
 
-        let mut scratch = ViterbiScratch::<256>::new();
+        let mut scratch = ViterbiScratch::new();
         let mut out_soft = [0u8; 16];
         let mut out_hard = [0u8; 16];
         let dec_soft = viterbi_decode_soft(
@@ -514,5 +564,40 @@ mod tests {
         );
         // At ~10% raw BER, hard-decision Viterbi loses ~2 dB coding gain and fails where soft succeeds.
         assert_ne!(&out_hard[..payload.len()], &payload);
+    }
+
+    #[test]
+    #[allow(clippy::large_stack_arrays)]
+    fn sliding_window_viterbi_decodes_1023_byte_frames_with_noise_across_all_rates() {
+        let mut payload = [0u8; 1_023];
+        let mut rng = 0x1234_5678u32;
+        for b in &mut payload {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *b = (rng >> 24) as u8;
+        }
+        let mut coded = [0u8; 16_400];
+        let mut llrs = [0i8; 16_400];
+        let mut out = [0u8; 1_023];
+        let mut scratch = ViterbiScratch::new();
+
+        for (rate, noise_shift) in [
+            (CodeRate::R1_2, 1),
+            (CodeRate::R2_3, 2),
+            (CodeRate::R3_4, 2),
+        ] {
+            let n = conv_encode_bytes(&payload, rate, &mut coded);
+            for i in 0..n {
+                let sig = if coded[i] != 0 { 28i32 } else { -28i32 };
+                let mut noise = 0i32;
+                for _ in 0..4 {
+                    rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    noise += ((rng >> 26) as i32) - 32;
+                }
+                llrs[i] = (sig + (noise >> noise_shift)).clamp(-127, 127) as i8;
+            }
+            let dec = viterbi_decode_soft(&llrs[..n], rate, payload.len(), &mut scratch, &mut out);
+            assert_eq!(dec, Some(payload.len()), "rate={rate:?}");
+            assert_eq!(out, payload, "sliding-window mismatch for rate={rate:?}");
+        }
     }
 }

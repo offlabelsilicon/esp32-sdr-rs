@@ -274,7 +274,7 @@ impl<const BURST_WORDS: usize, const MSK_VITERBI: usize, const OFDM_VITERBI: usi
             let cur_mcs = self.ctrl.current_mcs();
             let hdr = self
                 .ctrl
-                .prepare_data_header(dst, payload.len() as u8)
+                .prepare_data_header(dst, payload.len() as u16)
                 .map_err(SdrLinkEndpointError::Nonce)?;
             let t0 = radio.now();
             self.transmit_frame_with(accel, radio, cur_mcs, &hdr, payload)?;

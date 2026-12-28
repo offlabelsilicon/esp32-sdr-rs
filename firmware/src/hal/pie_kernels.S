@@ -1235,6 +1235,25 @@ pie_read_ccount:
     .size   pie_read_ccount, .-pie_read_ccount
 
 /*
+ * u32 pie_flip_mem_and_read_idx(volatile u32 *mem_reg, u32 next_mem, const volatile u32 *idx_reg)
+ * Atomically flips `MEMORY_USE` and reads `DUMP_WRITE_INDEX` with interrupts masked (`~40 ns`)
+ * so concurrent UART/timer ISRs can never preempt mid-flip and drop IQ samples.
+ */
+    .align 4
+    .global pie_flip_mem_and_read_idx
+    .type   pie_flip_mem_and_read_idx,@function
+pie_flip_mem_and_read_idx:
+    entry         a1, 32
+    rsil          a5, 15
+    s32i.n        a3, a2, 0
+    memw
+    l32i.n        a2, a4, 0
+    wsr.ps        a5
+    rsync
+    retw.n
+    .size   pie_flip_mem_and_read_idx, .-pie_flip_mem_and_read_idx
+
+/*
  * u32 pie_trigger_at_ccount(u32 wait_en, u32 target_cc, volatile u32 *reg, u32 go, u32 go_trig)
  * Cycle-exact IRAM hardware trigger: arms `reg = go`, spins in a 3-cycle CCOUNT loop if
  * `wait_en != 0`, captures exact `CCOUNT`, strobes `go_trig`, and clears back to `go`.

@@ -135,12 +135,12 @@ pub(crate) const fn mod_inv(st: usize, m: usize) -> usize {
     t as usize
 }
 
-/// 6-bit CRC (poly `x^6 + x + 1` = `0x03`) binding `SIG` header fields to `net_id`.
+/// 6-bit CRC (poly `x^6 + x + 1` = `0x03`) binding 10-bit `wlen` and `sub_mcs` to `net_id`.
 #[inline]
-pub(crate) fn sig_crc6(wlen: u8, sub_mcs: u8, net_id: u16) -> u8 {
+pub(crate) fn sig_crc6(wlen: u16, sub_mcs: u8, net_id: u16) -> u8 {
     let bytes = [
-        wlen,
-        sub_mcs & 3,
+        (wlen & 0xFF) as u8,
+        (((wlen >> 8) & 3) as u8) | ((sub_mcs & 3) << 2),
         (net_id & 0xFF) as u8,
         ((net_id >> 8) & 0xFF) as u8,
     ];

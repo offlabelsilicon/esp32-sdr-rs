@@ -31,6 +31,8 @@ pub struct LinkController {
     reserved_epoch: u32,
     /// Set once `tx_seq` has wrapped from `0xFFFF` and the next TX must enter `tx_epoch + 1`.
     epoch_wrap_pending: bool,
+    snr_local_q4: i16,
+    snr_peer_q4: i16,
     last_rx_snr_db: i8,
     last_peer_snr_db: i8,
     up_streak: u8,
@@ -77,6 +79,8 @@ impl LinkController {
             tx_epoch: initial_epoch,
             reserved_epoch: initial_epoch,
             epoch_wrap_pending: false,
+            snr_local_q4: i16::MIN,
+            snr_peer_q4: i16::MIN,
             last_rx_snr_db: SNR_UNKNOWN,
             last_peer_snr_db: SNR_UNKNOWN,
             up_streak: 0,
@@ -200,6 +204,36 @@ impl LinkController {
         self.last_rx_snr_db
     }
 
+    /// Returns the last SNR reported by the remote peer in whole dB (`SNR_UNKNOWN` if none).
+    #[must_use]
+    pub const fn last_peer_snr_db(&self) -> i8 {
+        self.last_peer_snr_db
+    }
+
+    /// Derived keepalive probe cadence in milliseconds when operating above anchor MCS
+    /// or off the home channel, scaled from the active tier's SACK timeout (`>= 400 ms`).
+    #[must_use]
+    pub const fn keepalive_interval_ms(&self, active_payload: usize) -> u32 {
+        let base = self
+            .current_mcs
+            .sack_timeout_ms(active_payload)
+            .saturating_mul(16);
+        if base < 400 { 400 } else { base }
+    }
+
+    /// Derived silence deadline (`T_lost`) in milliseconds after which an unresponsive
+    /// peer falls back to `(min_mcs, home_ch)` to guarantee bilateral convergence.
+    #[must_use]
+    pub const fn silence_fallback_ms(&self, active_payload: usize) -> u32 {
+        let ka = self.keepalive_interval_ms(active_payload);
+        let retries = if self.cfg.max_retries < 2 {
+            2u32
+        } else {
+            self.cfg.max_retries as u32
+        };
+        ka.saturating_mul(retries + 1)
+    }
+
     /// Returns the current TX epoch counter.
     #[must_use]
     pub const fn tx_epoch(&self) -> u32 {
@@ -273,7 +307,65 @@ impl LinkController {
         Ok((epoch, seq))
     }
 
-    /// Computes the desired next MCS based on bidirectional SNR (local + peer) and policy.
+    /// Symmetric-rounded integer divide by 4 (zero downward truncation bias).
+    #[inline]
+    const fn div_round_4(v: i32) -> i32 {
+        if v >= 0 { (v + 2) / 4 } else { (v - 2) / 4 }
+    }
+
+    /// Rounds a Q4 (`1/16 dB`) SNR value symmetrically to whole dB.
+    #[inline]
+    fn q4_to_db(q4: i16) -> i8 {
+        let v = i32::from(q4);
+        let db = if v >= 0 {
+            (v + 8) >> 4
+        } else {
+            -((-v + 8) >> 4)
+        };
+        if db < -40 {
+            -40
+        } else if db > 60 {
+            60
+        } else {
+            db as i8
+        }
+    }
+
+    /// Smooths an incoming Q4 (`1/16 dB`) SNR measurement (`alpha = 1/4` for normal
+    /// per-packet jitter, fast-attack `alpha = 3/4` on genuine `>= 8 dB` fades) with
+    /// symmetric rounding so zero-mean jitter never ratchets the estimate low.
+    #[inline]
+    fn smooth_snr_q4(prev_q4: i16, sample_q4: i16) -> i16 {
+        let clamped = sample_q4.clamp(-640, 960);
+        if prev_q4 == i16::MIN {
+            return clamped;
+        }
+        let p = i32::from(prev_q4);
+        let s = i32::from(clamped);
+        let next = if p - s >= 128 {
+            Self::div_round_4(p + s * 3)
+        } else {
+            Self::div_round_4(p * 3 + s)
+        };
+        next.clamp(-640, 960) as i16
+    }
+
+    #[inline]
+    fn update_local_snr_q4(&mut self, snr_db_q4: i16) {
+        self.snr_local_q4 = Self::smooth_snr_q4(self.snr_local_q4, snr_db_q4);
+        self.last_rx_snr_db = Self::q4_to_db(self.snr_local_q4);
+    }
+
+    #[inline]
+    fn update_peer_snr(&mut self, peer_snr_db: i8) {
+        if peer_snr_db != SNR_UNKNOWN {
+            let sample_q4 = i16::from(peer_snr_db.clamp(-40, 60)) * 16;
+            self.snr_peer_q4 = Self::smooth_snr_q4(self.snr_peer_q4, sample_q4);
+            self.last_peer_snr_db = Self::q4_to_db(self.snr_peer_q4);
+        }
+    }
+
+    /// Computes the desired next MCS based on smoothed bidirectional SNR and policy.
     #[must_use]
     pub fn desired_mcs(&self) -> Mcs {
         let (min_m, max_m) = self.cfg.mcs_bounds();
@@ -287,19 +379,35 @@ impl LinkController {
             (a, b) => a.min(b),
         };
 
-        // Fast step-down if effective SNR falls within 2 dB of current MCS floor.
-        if eff_snr < self.current_mcs.min_snr_db().saturating_add(2)
-            && let Some(lower) = self.current_mcs.step_down(min_m)
+        // Fast step-down if smoothed effective SNR drops below current MCS floor.
+        // When stepping down from coded `OfdmQpsk` (12 dB floor), skip uncoded `Msk4m`
+        // (14 dB floor) straight to `Msk2m` (9 dB floor) if `Msk2m` is allowed.
+        if eff_snr < self.current_mcs.min_snr_db()
+            && let Some(mut lower) = self.current_mcs.step_down(min_m)
         {
+            if lower == Mcs::Msk4m
+                && self.current_mcs == Mcs::OfdmQpsk
+                && (min_m as u8) <= (Mcs::Msk2m as u8)
+            {
+                lower = Mcs::Msk2m;
+            }
             return lower;
         }
 
-        // Conservative step-up: require `up_streak` clean ACKs + `>= 5 dB` margin above next tier.
+        // Conservative step-up: require `up_streak` clean ACKs + `>= 3 dB` hysteresis above
+        // next tier's operational floor (3 dB deadband prevents tier oscillation).
+        // When OFDM tiers are enabled (`max_m >= OfdmQpsk`), step from `Msk2m` directly into
+        // coded `OfdmQpsk` (4.8 Mbps + K=7 R1/2 + HARQ, 12 dB floor) rather than stopping on
+        // uncoded `Msk4m` (4.0 Mbps, 14 dB floor).
         if self.up_streak >= self.cfg.up_streak_threshold
-            && let Some(higher) = self.current_mcs.step_up(max_m)
-            && eff_snr >= higher.min_snr_db().saturating_add(5)
+            && let Some(mut higher) = self.current_mcs.step_up(max_m)
         {
-            return higher;
+            if higher == Mcs::Msk4m && (max_m as u8) >= (Mcs::OfdmQpsk as u8) {
+                higher = Mcs::OfdmQpsk;
+            }
+            if eff_snr >= higher.min_snr_db().saturating_add(3) {
+                return higher;
+            }
         }
 
         self.current_mcs
@@ -313,7 +421,7 @@ impl LinkController {
     pub fn prepare_data_header(
         &mut self,
         dst_addr: u16,
-        payload_len: u8,
+        payload_len: u16,
     ) -> Result<LinkHeader, LinkNonceError> {
         let (epoch, seq) = self.next_tx_nonce_seq()?;
         let mut flags = 0u8;
@@ -322,7 +430,7 @@ impl LinkController {
         }
         let hint = self.desired_mcs();
         let csa = self.pending_csa;
-        if let Some(ref mut ext) = self.pending_csa {
+        if let Some(ext) = &mut self.pending_csa {
             flags |= FrameFlags::CSA;
             if ext.csa_count <= 1 {
                 self.pending_csa_commit = Some((seq, ext.ch_next));
@@ -363,11 +471,9 @@ impl LinkController {
     ) -> Result<(LinkHeader, [u8; 2], Option<Mcs>), LinkNonceError> {
         let (epoch, seq) = self.next_tx_nonce_seq()?;
 
-        let snr_db = (rx_meta.snr_db_q4 >> 4).clamp(-40, 60) as i8;
-        self.last_rx_snr_db = snr_db;
-        if rx_frame.hdr.rx_snr_db != SNR_UNKNOWN {
-            self.last_peer_snr_db = rx_frame.hdr.rx_snr_db;
-        }
+        self.update_local_snr_q4(rx_meta.snr_db_q4);
+        self.update_peer_snr(rx_frame.hdr.rx_snr_db);
+        let snr_db = self.last_rx_snr_db;
         self.stats.rx_ok = self.stats.rx_ok.wrapping_add(1);
         self.stats.last_meta = rx_meta;
 
@@ -411,6 +517,32 @@ impl LinkController {
         self.stats.tx_ok = self.stats.tx_ok.wrapping_add(1);
     }
 
+    /// Records a TX retransmission attempt without altering `tx_fail` or MCS state.
+    pub fn record_tx_retry(&mut self) {
+        self.stats.tx_retries = self.stats.tx_retries.wrapping_add(1);
+        self.up_streak = 0;
+    }
+
+    /// Records `count` permanently failed/dropped user TX frames in [`LinkStats`].
+    pub fn record_tx_fail(&mut self, count: u32) {
+        self.stats.tx_fail = self.stats.tx_fail.wrapping_add(count);
+        self.up_streak = 0;
+        self.fail_streak = 0;
+    }
+
+    /// Reverts one `tx_ok` increment for an internal 0-byte keepalive probe so
+    /// `tx_ok + tx_fail` strictly equals retired user frames for monotonic flow control.
+    pub fn undo_internal_tx_ok(&mut self) {
+        self.stats.tx_ok = self.stats.tx_ok.wrapping_sub(1);
+    }
+
+    /// Records one valid received DATA frame in [`LinkStats`] (used for SACK burst RX).
+    pub fn record_rx_data(&mut self, rx_meta: RxMeta) {
+        self.stats.rx_ok = self.stats.rx_ok.wrapping_add(1);
+        self.stats.last_meta = rx_meta;
+        self.update_local_snr_q4(rx_meta.snr_db_q4);
+    }
+
     /// Commits a negotiated MCS transition (called immediately after transmitting the
     /// agreeing ACK or receiving an `MCS_COMMIT` ACK from the peer).
     pub fn apply_committed_mcs(&mut self, next: Mcs) {
@@ -439,10 +571,8 @@ impl LinkController {
         self.stats.last_rtt_us = rtt_us;
         self.stats.last_meta = ack_meta;
 
-        self.last_rx_snr_db = (ack_meta.snr_db_q4 >> 4).clamp(-40, 60) as i8;
-        if ack_frame.hdr.rx_snr_db != SNR_UNKNOWN {
-            self.last_peer_snr_db = ack_frame.hdr.rx_snr_db;
-        }
+        self.update_local_snr_q4(ack_meta.snr_db_q4);
+        self.update_peer_snr(ack_frame.hdr.rx_snr_db);
         self.fail_streak = 0;
         self.up_streak = self.up_streak.saturating_add(1);
 
@@ -569,11 +699,24 @@ impl LinkController {
                 self.epoch_wrap_pending = true;
             }
         }
+        let hint = self.desired_mcs();
+        let last_seq = base_seq.wrapping_add(u16::from(len - 1));
+        let csa = self.pending_csa;
+        if let Some(ext) = &mut self.pending_csa {
+            if ext.csa_count <= 1 {
+                self.pending_csa_commit = Some((last_seq, ext.ch_next));
+                self.pending_csa = None;
+            } else {
+                ext.csa_count -= 1;
+            }
+        }
         Ok(SackTxWindow::new(
             self.cfg.net_id,
             self.cfg.node_addr,
             dst_addr,
             self.current_mcs,
+            hint,
+            csa,
             self.cfg.key.is_some(),
             self.last_rx_snr_db,
             base_seq,
@@ -584,7 +727,11 @@ impl LinkController {
 
     /// Builds a Selective ACK (`SACK`) response frame from `rx_win`, carrying the
     /// responder's own strictly monotonic TX sequence number in the header (for RFC 3610
-    /// AES-CCM nonce safety) and `[base_seq: u16 LE, bitmap: u16 LE]` in the 4-byte payload.
+    /// AES-CCM nonce safety), `[base_seq: u16 LE, bitmap: u16 LE]` in the 4-byte payload,
+    /// and echoing `MCS_COMMIT` when `peer_mcs_hint` requests a valid rate shift.
+    ///
+    /// Returns `(sack_header, sack_payload_4b, commit_mcs_after_tx)`. Transmit the SACK
+    /// on `self.current_mcs` first, then call [`Self::apply_committed_mcs`] if `Some`.
     ///
     /// # Errors
     /// Returns [`LinkNonceError`] if an encrypted link would wrap into an unreserved
@@ -594,13 +741,30 @@ impl LinkController {
         dst_addr: u16,
         rx_win: &SackRxWindow,
         rx_meta: RxMeta,
-    ) -> Result<(LinkHeader, [u8; 4]), LinkNonceError> {
+        peer_mcs_hint: Option<Mcs>,
+        peer_snr_db: i8,
+    ) -> Result<(LinkHeader, [u8; 4], Option<Mcs>), LinkNonceError> {
         let (epoch, seq) = self.next_tx_nonce_seq()?;
-        let snr_db = (rx_meta.snr_db_q4 >> 4).clamp(-40, 60) as i8;
-        self.last_rx_snr_db = snr_db;
+        self.update_local_snr_q4(rx_meta.snr_db_q4);
+        self.update_peer_snr(peer_snr_db);
+        let snr_db = self.last_rx_snr_db;
         self.stats.last_meta = rx_meta;
 
+        let (min_m, max_m) = self.cfg.mcs_bounds();
         let mut flags = FrameFlags::ACK | FrameFlags::SACK;
+        let mut commit_next = None;
+        let reply_hint = if let Some(req) = peer_mcs_hint
+            && req != self.current_mcs
+            && (req as u8) >= (min_m as u8)
+            && (req as u8) <= (max_m as u8)
+        {
+            flags |= FrameFlags::MCS_COMMIT;
+            commit_next = Some(req);
+            req
+        } else {
+            self.current_mcs
+        };
+
         if epoch.is_some() {
             flags |= FrameFlags::ENC;
         }
@@ -608,7 +772,7 @@ impl LinkController {
             net_id: self.cfg.net_id,
             flags: FrameFlags(flags),
             current_mcs: self.current_mcs,
-            peer_mcs_hint: self.current_mcs,
+            peer_mcs_hint: reply_hint,
             src_addr: self.cfg.node_addr,
             dst_addr,
             seq,
@@ -617,34 +781,55 @@ impl LinkController {
             csa: None,
             epoch,
         };
-        Ok((hdr, rx_win.encode_payload()))
+        Ok((hdr, rx_win.encode_payload(), commit_next))
     }
 
     /// Processes a received `SACK` frame against an active [`SackTxWindow`], updating
-    /// `tx_win` and link stats. Returns the number of newly acknowledged slots.
+    /// `tx_win`, SNR telemetry, negotiated MCS, and pending CSA state.
+    ///
+    /// Returns `(newly_acked_slots, committed_mcs, committed_csa_ch)`.
     pub fn on_sack_received(
         &mut self,
         sack_frame: &LinkFrame,
         sack_meta: RxMeta,
         tx_win: &mut SackTxWindow,
         rtt_us: u32,
-    ) -> u8 {
+    ) -> (u8, Option<Mcs>, Option<u8>) {
         let Some((sack_base, sack_bitmap)) = sack_frame.sack_window() else {
-            return 0;
+            return (0, None, None);
         };
         let newly_acked = tx_win.apply_sack(sack_base, sack_bitmap);
         self.stats.tx_ok = self.stats.tx_ok.wrapping_add(u32::from(newly_acked));
         self.stats.last_rtt_us = rtt_us;
         self.stats.last_meta = sack_meta;
-        self.last_rx_snr_db = (sack_meta.snr_db_q4 >> 4).clamp(-40, 60) as i8;
-        if sack_frame.hdr.rx_snr_db != SNR_UNKNOWN {
-            self.last_peer_snr_db = sack_frame.hdr.rx_snr_db;
-        }
+        self.update_local_snr_q4(sack_meta.snr_db_q4);
+        self.update_peer_snr(sack_frame.hdr.rx_snr_db);
         if newly_acked > 0 {
             self.fail_streak = 0;
             self.up_streak = self.up_streak.saturating_add(1);
         }
-        newly_acked
+
+        let mut committed_csa = None;
+        if let Some((final_seq, ch_next)) = self.pending_csa_commit {
+            let slot_off = final_seq.wrapping_sub(tx_win.base_seq());
+            if usize::from(slot_off) < usize::from(tx_win.len())
+                && (tx_win.acked_mask() & (1u16 << slot_off)) != 0
+            {
+                self.pending_csa_commit = None;
+                self.active_ch = ch_next;
+                committed_csa = Some(ch_next);
+            }
+        }
+
+        let mut committed_mcs = None;
+        if sack_frame.hdr.flags.has(FrameFlags::MCS_COMMIT) {
+            let next = sack_frame.hdr.peer_mcs_hint;
+            if next != self.current_mcs {
+                self.apply_committed_mcs(next);
+                committed_mcs = Some(next);
+            }
+        }
+        (newly_acked, committed_mcs, committed_csa)
     }
 
     #[cfg(test)]

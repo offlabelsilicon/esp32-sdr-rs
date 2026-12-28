@@ -163,6 +163,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sdr-tun"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "sdr-bridge",
+ "sdr-core",
+ "sdr-link",
+]
+
+[[package]]
 name = "sdr-zigbee"
 version = "0.1.0"
 dependencies = [

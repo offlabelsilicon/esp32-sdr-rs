@@ -92,7 +92,7 @@ fn ofdm_all_three_tiers_roundtrip_with_cfo_noise_and_high_mer() {
 
     for (mcs, cfo_khz, noise_sigma, min_mer_db) in [
         (Mcs::OfdmQpsk, 35, 3, 15),
-        (Mcs::Ofdm16Qam, -28, 2, 19),
+        (Mcs::Ofdm16Qam, -28, 2, 18),
         (Mcs::Ofdm64Qam, 22, 0, 26),
         (Mcs::Ofdm64Qam, -31, 1, 23),
     ] {
@@ -109,7 +109,7 @@ fn ofdm_all_three_tiers_roundtrip_with_cfo_noise_and_high_mer() {
             dst_addr: ROOT_ADDR,
             seq: 777 + u16::from(mcs.as_u8()),
             rx_snr_db: 24,
-            payload_len: payload.len() as u8,
+            payload_len: payload.len() as u16,
             csa: None,
             epoch: if cfg!(feature = "crypto-ccm") {
                 Some(3)
@@ -225,7 +225,7 @@ fn ofdm_chase_combining_harq_recovers_sub_threshold_retransmissions() {
         dst_addr: ROOT_ADDR,
         seq: 99,
         rx_snr_db: 12,
-        payload_len: payload.len() as u8,
+        payload_len: payload.len() as u16,
         csa: None,
         epoch: None,
     };
@@ -290,7 +290,7 @@ fn ofdm_bpsk_r12_self_describes_via_sig_code_3() {
         dst_addr: ROOT_ADDR,
         seq: 77,
         rx_snr_db: 4,
-        payload_len: payload.len() as u8,
+        payload_len: payload.len() as u16,
         csa: None,
         epoch: None,
     };

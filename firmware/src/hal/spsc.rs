@@ -14,6 +14,180 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use sdr_core::Sample;
 use sdr_core::dsp::BurstGateConfig;
 
+/// Generic lock-free power-of-two single-producer single-consumer (SPSC) ring channel
+/// for passing typed commands/events between Core 0 and Core 1 with zero heap allocation.
+pub struct SpscChannel<T, const SLOTS: usize> {
+    split_taken: AtomicBool,
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    slots: [UnsafeCell<core::mem::MaybeUninit<T>>; SLOTS],
+}
+
+// SAFETY: `SpscChannel` hands out at most one `!Sync` producer and one `!Sync` consumer
+// via `split()`. Producer writes `slots[head & MASK]` before `Release`-storing `head`;
+// consumer reads `slots[tail & MASK]` after `Acquire`-loading `head` and before `Release`-storing `tail`.
+unsafe impl<T: Send, const SLOTS: usize> Sync for SpscChannel<T, SLOTS> {}
+
+impl<T, const SLOTS: usize> Default for SpscChannel<T, SLOTS> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T, const SLOTS: usize> SpscChannel<T, SLOTS> {
+    const MASK: usize = SLOTS - 1;
+
+    /// Creates an empty SPSC channel suitable for a `static`.
+    #[must_use]
+    pub const fn new() -> Self {
+        const {
+            assert!(
+                SLOTS.is_power_of_two() && SLOTS >= 2,
+                "SpscChannel SLOTS must be a power of two >= 2"
+            );
+        }
+        Self {
+            split_taken: AtomicBool::new(false),
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            slots: [const { UnsafeCell::new(core::mem::MaybeUninit::uninit()) }; SLOTS],
+        }
+    }
+
+    /// Splits the channel into its unique `(producer, consumer)` pair.
+    ///
+    /// # Panics
+    /// Panics if called more than once on the same [`SpscChannel`].
+    #[must_use]
+    pub fn split(&self) -> (SpscProducer<'_, T, SLOTS>, SpscConsumer<'_, T, SLOTS>) {
+        assert!(
+            !self.split_taken.swap(true, Ordering::AcqRel),
+            "SpscChannel::split() may only be called once"
+        );
+        (
+            SpscProducer {
+                ch: self,
+                _not_sync: PhantomData,
+            },
+            SpscConsumer {
+                ch: self,
+                _not_sync: PhantomData,
+            },
+        )
+    }
+}
+
+/// Exclusive producer endpoint for [`SpscChannel`] (`Send`, `!Sync`).
+pub struct SpscProducer<'a, T, const SLOTS: usize> {
+    ch: &'a SpscChannel<T, SLOTS>,
+    _not_sync: PhantomData<*const ()>,
+}
+
+// SAFETY: Exclusive single-producer ownership can move across cores (`Send`).
+unsafe impl<T: Send, const SLOTS: usize> Send for SpscProducer<'_, T, SLOTS> {}
+
+impl<T, const SLOTS: usize> SpscProducer<'_, T, SLOTS> {
+    /// Returns `true` when at least one slot is free.
+    #[must_use]
+    #[inline]
+    pub fn has_space(&self) -> bool {
+        let head = self.ch.head.load(Ordering::Relaxed);
+        let tail = self.ch.tail.load(Ordering::Acquire);
+        head.wrapping_sub(tail) < SLOTS
+    }
+
+    /// Attempts to push `val` without blocking. Returns `Err(val)` if full.
+    ///
+    /// # Errors
+    /// Returns `Err(val)` when all `SLOTS` are currently occupied.
+    pub fn try_push(&mut self, val: T) -> Result<(), T> {
+        let head = self.ch.head.load(Ordering::Relaxed);
+        let tail = self.ch.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= SLOTS {
+            return Err(val);
+        }
+        let mask = SpscChannel::<T, SLOTS>::MASK;
+        // SAFETY: `&mut self` guarantees exclusive producer ownership of `slots[head & mask]`.
+        unsafe {
+            (*self.ch.slots[head & mask].get()).write(val);
+        }
+        self.ch.head.store(head.wrapping_add(1), Ordering::Release);
+        Ok(())
+    }
+
+    /// Zero-copy in-place push: passes a mutable pointer-backed `MaybeUninit<T>` slot
+    /// directly inside the static ring so large messages never live on the caller's stack.
+    /// Returns `true` if `init` wrote the slot and it was published, `false` if full.
+    pub fn try_push_with(&mut self, init: impl FnOnce(&mut core::mem::MaybeUninit<T>)) -> bool {
+        let head = self.ch.head.load(Ordering::Relaxed);
+        let tail = self.ch.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= SLOTS {
+            return false;
+        }
+        let mask = SpscChannel::<T, SLOTS>::MASK;
+        // SAFETY: `&mut self` guarantees exclusive producer ownership of `slots[head & mask]`.
+        let slot = unsafe { &mut *self.ch.slots[head & mask].get() };
+        init(slot);
+        self.ch.head.store(head.wrapping_add(1), Ordering::Release);
+        true
+    }
+}
+
+/// Exclusive consumer endpoint for [`SpscChannel`] (`Send`, `!Sync`).
+pub struct SpscConsumer<'a, T, const SLOTS: usize> {
+    ch: &'a SpscChannel<T, SLOTS>,
+    _not_sync: PhantomData<*const ()>,
+}
+
+// SAFETY: Exclusive single-consumer ownership can move across cores (`Send`).
+unsafe impl<T: Send, const SLOTS: usize> Send for SpscConsumer<'_, T, SLOTS> {}
+
+impl<T, const SLOTS: usize> SpscConsumer<'_, T, SLOTS> {
+    /// Returns `true` when at least one element is ready to pop.
+    #[must_use]
+    #[inline]
+    pub fn is_ready(&self) -> bool {
+        self.ch.tail.load(Ordering::Relaxed) != self.ch.head.load(Ordering::Acquire)
+    }
+
+    /// Attempts to pop the oldest queued element without blocking.
+    pub fn try_pop(&mut self) -> Option<T> {
+        let tail = self.ch.tail.load(Ordering::Relaxed);
+        let head = self.ch.head.load(Ordering::Acquire);
+        if tail == head {
+            return None;
+        }
+        let mask = SpscChannel::<T, SLOTS>::MASK;
+        // SAFETY: `head != tail` after `Acquire` load guarantees `slots[tail & mask]` is initialized.
+        let val = unsafe { (*self.ch.slots[tail & mask].get()).assume_init_read() };
+        self.ch.tail.store(tail.wrapping_add(1), Ordering::Release);
+        Some(val)
+    }
+
+    /// Zero-copy in-place consume: borrows the oldest queued element directly from
+    /// the static ring without copying it onto the consumer's stack, then drops and
+    /// releases the slot. Returns `true` if an element was consumed.
+    pub fn try_consume(&mut self, f: impl FnOnce(&T)) -> bool {
+        let tail = self.ch.tail.load(Ordering::Relaxed);
+        let head = self.ch.head.load(Ordering::Acquire);
+        if tail == head {
+            return false;
+        }
+        let mask = SpscChannel::<T, SLOTS>::MASK;
+        // SAFETY: `head != tail` after `Acquire` load guarantees `slots[tail & mask]` is initialized.
+        let slot = unsafe { &mut *self.ch.slots[tail & mask].get() };
+        // SAFETY: `slot` was initialized by the producer before `Release`-storing `head`.
+        let val_ref = unsafe { slot.assume_init_ref() };
+        f(val_ref);
+        // SAFETY: `val_ref` borrow ended; dropping once before releasing slot to producer.
+        unsafe {
+            slot.assume_init_drop();
+        }
+        self.ch.tail.store(tail.wrapping_add(1), Ordering::Release);
+        true
+    }
+}
+
 struct BurstSlot<const MAX_WORDS: usize> {
     len: usize,
     win_lo: usize,
@@ -454,6 +628,7 @@ pub struct RingGateState<
     dc_i: i32,
     dc_q: i32,
     noise_ema: u32,
+    last_pwr: u32,
     seeded: bool,
     hang_left: u8,
     has_preroll: bool,
@@ -491,6 +666,7 @@ impl<
             dc_i: 0,
             dc_q: 0,
             noise_ema: 1_000,
+            last_pwr: 0,
             seeded: false,
             hang_left: 0,
             has_preroll: false,
@@ -502,6 +678,15 @@ impl<
         }
     }
 
+    /// Clear-Channel Assessment (CCA): returns `true` when the channel is currently busy.
+    #[must_use]
+    #[inline]
+    pub const fn is_channel_busy(&self) -> bool {
+        self.writer.is_some()
+            || self.dropped
+            || (self.seeded && self.last_pwr > self.noise_ema.saturating_mul(2))
+    }
+
     /// Aborts any in-progress burst while keeping the learned DC and noise-floor EMA.
     pub fn reset_burst(&mut self) {
         self.writer = None;
@@ -509,6 +694,14 @@ impl<
         self.hang_left = 0;
         self.tail_len = 0;
         self.has_preroll = false;
+    }
+
+    /// Resets burst state AND clears the learned DC/noise EMA (call when `BurstGateConfig::stride`
+    /// or RX gain changes so `noise_ema` re-seeds immediately at the new scale).
+    pub fn reset_all(&mut self) {
+        self.reset_burst();
+        self.seeded = false;
+        self.last_pwr = 0;
     }
 
     /// Feeds an arbitrary-length chunk of `16 MS/s` packed `iq10` words into the gate.
@@ -575,6 +768,7 @@ impl<
             let im = i32::from(s.im) - mq;
             pwr = pwr.saturating_add((re * re + im * im) as u32);
         }
+        self.last_pwr = pwr;
         if !self.seeded {
             self.noise_ema = pwr.max(64);
             self.seeded = true;
@@ -637,7 +831,12 @@ impl<
         } else {
             self.dc_i += (bi - self.dc_i) >> 4;
             self.dc_q += (bq - self.dc_q) >> 4;
-            let delta = (i64::from(pwr) - i64::from(self.noise_ema)) >> 4;
+            let shift = if pwr.saturating_mul(8) < self.noise_ema {
+                1
+            } else {
+                4
+            };
+            let delta = (i64::from(pwr) - i64::from(self.noise_ema)) >> shift;
             self.noise_ema = (i64::from(self.noise_ema) + delta).max(64) as u32;
             self.preroll.copy_from_slice(blk);
             self.has_preroll = true;

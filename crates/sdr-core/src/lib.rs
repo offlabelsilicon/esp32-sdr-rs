@@ -11,13 +11,15 @@ pub mod lo_plan;
 pub mod modem;
 pub mod radio;
 pub mod sample;
+pub mod sar;
 pub mod spectrum;
 
 pub use accel::{DspAccel, OFDM_DATA_CARRIERS_64, ScalarDsp};
 pub use channelizer::{DdcChannel, channel_band_peak_64, spectral_router_64};
 pub use endpoint::{LinkStats, PacketEndpoint, RadioMux, StandaloneLink, TxReport};
 pub use fec::{
-    CodeRate, ViterbiScratch, conv_encode_bytes, viterbi_decode_hard, viterbi_decode_soft,
+    CodeRate, VITERBI_TB_DEPTH, VITERBI_WIN_STEPS, ViterbiScratch, conv_encode_bytes,
+    viterbi_decode_hard, viterbi_decode_soft,
 };
 pub use fft::{
     Complex32, SIN256_Q15, apply_hann_window, fft_bfp, ifft_bfp, ifft_bfp_unscaled, power_to_db_q4,
@@ -33,4 +35,5 @@ pub use modem::{
 };
 pub use radio::{DEFAULT_RX_GAIN_PCT, Radio, RadioCaps, StreamingRadio};
 pub use sample::{Sample, SampleTime};
+pub use sar::{SAR_HDR_LEN, SarFragmenter, SarHeader, SarReassembler};
 pub use spectrum::{ISM_BASE_KHZ, ISM_BINS, ISM_SCAN_HOPS_KHZ, Spectrum83};

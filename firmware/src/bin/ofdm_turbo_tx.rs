@@ -132,7 +132,7 @@ fn main() -> ! {
                         dst_addr: ROOT_ADDR,
                         seq,
                         rx_snr_db: 20,
-                        payload_len: pay_len as u8,
+                        payload_len: pay_len as u16,
                         csa: None,
                         epoch: Some(ep),
                     };
@@ -344,7 +344,7 @@ fn main() -> ! {
                             dst_addr: ROOT_ADDR,
                             seq,
                             rx_snr_db: 20,
-                            payload_len: pay_len as u8,
+                            payload_len: pay_len as u16,
                             csa: None,
                             epoch: Some(ep),
                         };

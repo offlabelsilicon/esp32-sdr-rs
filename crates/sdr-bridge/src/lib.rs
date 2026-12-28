@@ -8,9 +8,16 @@
 #![no_std]
 
 pub mod cobs;
+pub mod modem;
 pub mod protocol;
 pub mod router;
 pub mod transport;
+
+pub use modem::{
+    MAX_MODEM_RAW_MSG, MAX_MODEM_WIRE_FRAME, ModemConfig, ModemDevMsg, ModemErrCode, ModemHostMsg,
+    ModemMsgKind, ModemStatus, ModemTelemetry, decode_dev_msg, decode_framed_dev_msg,
+    decode_host_msg, encode_dev_msg, encode_host_msg,
+};
 
 pub use cobs::{
     CobsError, CobsStreamDecoder, cobs_decode, cobs_encode, decode_framed_packet,

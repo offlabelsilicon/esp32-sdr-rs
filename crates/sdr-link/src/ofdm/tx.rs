@@ -1,10 +1,8 @@
 //! Streaming `40.0 MS/s` OFDM DAC modulator (`5x` linearly interpolated from `8.0 MS/s` IFFT).
 
-use sdr_core::{
-    CodeRate, Complex32, DspAccel, Sample, ScalarDsp, TxChunk, TxStream, conv_encode_bytes,
-};
+use sdr_core::{CodeRate, Complex32, DspAccel, Sample, ScalarDsp, TxChunk, TxStream};
 
-use crate::frame::{BASE_HDR_LEN, CRC_LEN, MAX_WIRE_LEN, pn9_xor_seeded};
+use crate::frame::{BASE_HDR_LEN, CRC_LEN, MAX_WIRE_LEN};
 
 use super::math::{pick_interleave_stride, sig_crc6};
 use super::pilots_ltf::{DATA_CARRIERS, PILOT_BINS, PILOT_SIGNS, fill_ltf_freq, fill_stf_freq};
@@ -14,8 +12,20 @@ use super::{
     PREAMBLE_SYMS, TX_OSR,
 };
 
-/// Full-MTU coded-bit upper bound for [`OfdmTxStream`] (`ceil((254*8 + 6) * 2 / 96) * 96`).
-const MAX_TX_CODED_BITS: usize = 4_224;
+/// Full 10-bit wire ceiling coded-bit upper bound (`ceil((1023*8 + 6) * 2 / 288) * 288 = 16,416` bits).
+const MAX_TX_CODED_BITS: usize = 16_416;
+
+/// Bit-packed storage for `MAX_TX_CODED_BITS` (`2,052` bytes — 8x smaller than unpacked `u8`).
+const MAX_TX_CODED_BYTES: usize = MAX_TX_CODED_BITS / 8;
+
+/// `K = 7` convolutional generator polynomials (`G0 = 0o171`, `G1 = 0o133`, matching `sdr_core::fec`).
+const CONV_G0: u8 = 0o171;
+const CONV_G1: u8 = 0o133;
+
+#[inline]
+const fn parity7(x: u8) -> u8 {
+    (x.count_ones() & 1) as u8
+}
 
 /// Converts one `8 MS/s` symbol from `ifft_bfp_unscaled` (`buf`, `exp`) into `80`
 /// `Sample` values (16-sample CP + 64-sample body) with constant gain across all symbols.
@@ -45,7 +55,7 @@ pub struct OfdmTxStream<A: DspAccel = ScalarDsp> {
     ofdm_mod: OfdmMod,
     amp: i16,
     n_data_syms: usize,
-    inter_bits: [u8; MAX_TX_CODED_BITS],
+    inter_bits: [u8; MAX_TX_CODED_BYTES],
     sig_bits: [u8; OFDM_DATA_CARRIERS],
     sym_idx: usize,
     cur_sym: [Sample; OFDM_SYM],
@@ -69,13 +79,14 @@ impl OfdmTxStream<ScalarDsp> {
 impl<A: DspAccel> OfdmTxStream<A> {
     /// Creates a hardware-accelerated streaming `40.0 MS/s` OFDM DAC generator using `accel`.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn new_with(accel: A, profile: OfdmProfile, wire_frame: &[u8], amp: i16) -> Self {
         let mut st = Self {
             accel,
             ofdm_mod: profile.effective_mod().unwrap_or(OfdmMod::QpskR1_2),
             amp,
             n_data_syms: 0,
-            inter_bits: [0; MAX_TX_CODED_BITS],
+            inter_bits: [0; MAX_TX_CODED_BYTES],
             sig_bits: [0; OFDM_DATA_CARRIERS],
             sym_idx: 0,
             cur_sym: [Sample::ZERO; OFDM_SYM],
@@ -96,51 +107,129 @@ impl<A: DspAccel> OfdmTxStream<A> {
         }
         st.ofdm_mod = ofdm_mod;
 
-        // 1. Build 16-bit SIG payload `[wlen, (sub_mcs << 6) | crc6]` -> K=7 R1/2 -> 44 bits,
-        //    repeating bits 0..4 into 44..48 for extra header diversity.
-        let wlen = wire_frame.len() as u8;
+        // 1. Build 18-bit SIG payload + 6 zero tail bits = 24 info bits -> K=7 R1/2 -> 48 coded bits
+        //    filling all 48 BPSK data subcarriers:
+        //      byte 0 = wlen[7:0]
+        //      byte 1 = (sub_mcs << 6) | crc6
+        //      byte 2 = (wlen[9:8] << 6) | 0b00_0000 (6 terminating tail zeros)
+        let wlen = wire_frame.len() as u16;
         let sub_code = ofdm_mod as u8;
         let crc6 = sig_crc6(wlen, sub_code, profile.net_id);
-        let sig_bytes = [wlen, (sub_code << 6) | crc6];
-        let mut sig_coded = [0u8; 48];
-        let sig_n = conv_encode_bytes(&sig_bytes, CodeRate::R1_2, &mut sig_coded);
-        debug_assert_eq!(sig_n, 44);
-        st.sig_bits[..44].copy_from_slice(&sig_coded[..44]);
-        st.sig_bits[44..48].copy_from_slice(&sig_coded[..4]);
-
-        // 2. Whiten wire frame with net_id-seeded PN9, K=7 encode, pad to OFDM symbol boundary,
-        //    and apply coprime frequency/symbol interleaving.
-        let mut whitened = [0u8; MAX_WIRE_LEN];
-        whitened[..wire_frame.len()].copy_from_slice(wire_frame);
-        pn9_xor_seeded(profile.net_id, &mut whitened[..wire_frame.len()]);
-
-        let mut coded = [0u8; MAX_TX_CODED_BITS];
-        let raw_bits = conv_encode_bytes(
-            &whitened[..wire_frame.len()],
-            ofdm_mod.code_rate(),
-            &mut coded,
-        );
-        if raw_bits == 0 {
-            return st;
+        let sig_bytes = [
+            (wlen & 0xFF) as u8,
+            ((sub_code & 3) << 6) | (crc6 & 0x3F),
+            (((wlen >> 8) & 3) as u8) << 6,
+        ];
+        let mut sig_reg = 0u8;
+        let mut sig_pos = 0usize;
+        for &b in &sig_bytes {
+            for bit in (0..8).rev() {
+                sig_reg = ((sig_reg << 1) | ((b >> bit) & 1)) & 0x7F;
+                st.sig_bits[sig_pos] = parity7(sig_reg & CONV_G0);
+                st.sig_bits[sig_pos + 1] = parity7(sig_reg & CONV_G1);
+                sig_pos += 2;
+            }
         }
+        debug_assert_eq!(sig_pos, OFDM_DATA_CARRIERS);
+
+        // 2. Stream PN9 whitening + K=7 convolutional encoding + coprime interleaving directly
+        //    into bit-packed `st.inter_bits` (zero intermediate 16 KiB stack buffer!).
+        let rate = ofdm_mod.code_rate();
+        let data_bits = wire_frame.len() * 8;
+        let raw_bits = rate.coded_len(data_bits);
         let bps = ofdm_mod.bits_per_sym();
         let n_data_syms = raw_bits.div_ceil(bps);
         let n_coded = n_data_syms * bps;
-        if n_coded > MAX_TX_CODED_BITS {
+        if n_coded == 0 || n_coded > MAX_TX_CODED_BITS {
             return st;
         }
-        for (i, slot) in coded[raw_bits..n_coded].iter_mut().enumerate() {
-            *slot = ((i ^ (i >> 2) ^ 1) & 1) as u8;
-        }
-
         let stride = pick_interleave_stride(n_coded);
-        for (i, &bit) in coded[..n_coded].iter().enumerate() {
-            st.inter_bits[(i * stride) % n_coded] = bit;
+        let mut dst_pos = 0usize;
+        let mut emit_coded = |bit: u8, inter_bits: &mut [u8; MAX_TX_CODED_BYTES]| {
+            if bit != 0 {
+                inter_bits[dst_pos >> 3] |= 1u8 << (dst_pos & 7);
+            }
+            dst_pos += stride;
+            if dst_pos >= n_coded {
+                dst_pos -= n_coded;
+            }
+        };
+
+        let mut lfsr: u16 = ((profile.net_id ^ 0x01FF) & 0x01FF).max(1);
+        let mut conv_reg = 0u8;
+        let mut step = 0usize;
+        for &raw_byte in wire_frame {
+            let wb = raw_byte ^ ((lfsr & 0xFF) as u8);
+            let lo4 = (lfsr ^ (lfsr >> 5)) & 0x0F;
+            let hi4 = ((lfsr >> 4) ^ lo4) & 0x0F;
+            lfsr = (lfsr >> 8) | (lo4 << 1) | (hi4 << 5);
+
+            for bit in (0..8).rev() {
+                conv_reg = ((conv_reg << 1) | ((wb >> bit) & 1)) & 0x7F;
+                let c0 = parity7(conv_reg & CONV_G0);
+                let c1 = parity7(conv_reg & CONV_G1);
+                match rate {
+                    CodeRate::R1_2 => {
+                        emit_coded(c0, &mut st.inter_bits);
+                        emit_coded(c1, &mut st.inter_bits);
+                    }
+                    CodeRate::R2_3 => {
+                        emit_coded(c0, &mut st.inter_bits);
+                        if (step & 1) == 0 {
+                            emit_coded(c1, &mut st.inter_bits);
+                        }
+                    }
+                    CodeRate::R3_4 => match step % 3 {
+                        0 => {
+                            emit_coded(c0, &mut st.inter_bits);
+                            emit_coded(c1, &mut st.inter_bits);
+                        }
+                        1 => emit_coded(c0, &mut st.inter_bits),
+                        _ => emit_coded(c1, &mut st.inter_bits),
+                    },
+                }
+                step += 1;
+            }
+        }
+        // 6 zero tail bits.
+        for _ in 0..6 {
+            conv_reg = (conv_reg << 1) & 0x7F;
+            let c0 = parity7(conv_reg & CONV_G0);
+            let c1 = parity7(conv_reg & CONV_G1);
+            match rate {
+                CodeRate::R1_2 => {
+                    emit_coded(c0, &mut st.inter_bits);
+                    emit_coded(c1, &mut st.inter_bits);
+                }
+                CodeRate::R2_3 => {
+                    emit_coded(c0, &mut st.inter_bits);
+                    if (step & 1) == 0 {
+                        emit_coded(c1, &mut st.inter_bits);
+                    }
+                }
+                CodeRate::R3_4 => match step % 3 {
+                    0 => {
+                        emit_coded(c0, &mut st.inter_bits);
+                        emit_coded(c1, &mut st.inter_bits);
+                    }
+                    1 => emit_coded(c0, &mut st.inter_bits),
+                    _ => emit_coded(c1, &mut st.inter_bits),
+                },
+            }
+            step += 1;
+        }
+        for i in 0..(n_coded - raw_bits) {
+            emit_coded(((i ^ (i >> 2) ^ 1) & 1) as u8, &mut st.inter_bits);
         }
 
         st.n_data_syms = n_data_syms;
         st.invalid = false;
         st
+    }
+
+    #[inline]
+    fn inter_bit(&self, idx: usize) -> u8 {
+        (self.inter_bits[idx >> 3] >> (idx & 7)) & 1
     }
 
     /// Renders symbol `self.sym_idx` into `self.cur_sym` (reusing repeated STF/LTF renders).
@@ -170,33 +259,33 @@ impl<A: DspAccel> OfdmTxStream<A> {
             for (sc_idx, &(_, bin)) in DATA_CARRIERS.iter().enumerate() {
                 let off = base + sc_idx * bpsc;
                 let (re, im) = match self.ofdm_mod {
-                    OfdmMod::BpskR1_2 => (if self.inter_bits[off] != 0 { Q12 } else { -Q12 }, 0),
+                    OfdmMod::BpskR1_2 => (if self.inter_bit(off) != 0 { Q12 } else { -Q12 }, 0),
                     OfdmMod::QpskR1_2 => (
-                        if self.inter_bits[off] != 0 {
+                        if self.inter_bit(off) != 0 {
                             QPSK_A
                         } else {
                             -QPSK_A
                         },
-                        if self.inter_bits[off + 1] != 0 {
+                        if self.inter_bit(off + 1) != 0 {
                             QPSK_A
                         } else {
                             -QPSK_A
                         },
                     ),
                     OfdmMod::Qam16R1_2 => (
-                        map_pam4(self.inter_bits[off], self.inter_bits[off + 1]),
-                        map_pam4(self.inter_bits[off + 2], self.inter_bits[off + 3]),
+                        map_pam4(self.inter_bit(off), self.inter_bit(off + 1)),
+                        map_pam4(self.inter_bit(off + 2), self.inter_bit(off + 3)),
                     ),
                     OfdmMod::Qam64R2_3 => (
                         map_pam8(
-                            self.inter_bits[off],
-                            self.inter_bits[off + 1],
-                            self.inter_bits[off + 2],
+                            self.inter_bit(off),
+                            self.inter_bit(off + 1),
+                            self.inter_bit(off + 2),
                         ),
                         map_pam8(
-                            self.inter_bits[off + 3],
-                            self.inter_bits[off + 4],
-                            self.inter_bits[off + 5],
+                            self.inter_bit(off + 3),
+                            self.inter_bit(off + 4),
+                            self.inter_bit(off + 5),
                         ),
                     ),
                 };
