@@ -9,8 +9,8 @@ Human-facing overview and quickstart live in `README.md`; hardware register note
 - `xtask/` — Host task runner (`list`, `test`, `demo [--plot]`, `clippy`, `build`, `flash`).
 - `firmware/` — **Excluded** from the root workspace; cross-compiled with the Espressif `+esp` toolchain (`xtensa-esp32-none-elf`, `xtensa-esp32s3-none-elf`).
   - `firmware/src/hal/` — Layer 2 bare-metal SoC HAL (`esp32`, `esp32s3`, `pie/`, `pie_kernels.S`, `spsc.rs`).
-  - `firmware/src/bin/` — Layer 3 standalone firmware binaries (22 apps).
-- `tools/` — Python 3 host bridge client and plotting scripts managed with `uv` (`sdr_bridge.py`, `plot_demo.py`, `tests/`).
+  - `firmware/src/bin/` — Layer 3 standalone firmware binaries (23 apps, including `link_modem`).
+- `tools/` — Native Rust Layer-3 TUN daemon (`tools/sdr-tun/`, member of the root workspace; `unsafe` confined strictly to `tools/sdr-tun/src/os.rs`) plus Python 3 host bridge client and plotting scripts managed with `uv` (`sdr_bridge.py`, `plot_demo.py`, `tests/`).
 - `docs/` — `BENCHMARKS.md`, `ota_silicon_data.json`, `HARDWARE_NOTES.md`, `EXTENDING.md`, and generated figures in `docs/plots/`.
 
 ## Hard Invariants
@@ -63,6 +63,7 @@ cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-featur
 cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx --bins -- -D warnings
 cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,ota-dump --bins -- -D warnings
 cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-jtag --bin bridge -- -D warnings
+cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-otg --bin link_modem -- -D warnings
 ```
 
 ### Release ELF memory & HW-AES audit (ESP32-S3)

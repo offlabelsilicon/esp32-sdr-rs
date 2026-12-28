@@ -618,6 +618,17 @@ impl LinkController {
         }
     }
 
+    /// Returns the highest accepted 48-bit `(epoch << 16) | seq` counter from the peer,
+    /// or `None` before the first data frame is received.
+    #[must_use]
+    pub const fn rx_max_counter(&self) -> Option<u64> {
+        if self.rx_replay_init {
+            Some(self.rx_max_counter)
+        } else {
+            None
+        }
+    }
+
     /// Checks and updates the 64-entry sliding `(epoch, seq)` anti-replay window.
     ///
     /// Accepts strictly newer frames and unseen out-of-order frames within the last

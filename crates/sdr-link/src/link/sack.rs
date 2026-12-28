@@ -160,6 +160,14 @@ impl SackTxWindow {
     /// Applies an incoming `(sack_base, sack_bitmap)` SACK report to this window.
     /// Returns the number of newly acknowledged slots.
     pub fn apply_sack(&mut self, sack_base: u16, sack_bitmap: u16) -> u8 {
+        // Stop-and-wait TXOP windows never transmit past `base_seq + len - 1`, so a
+        // peer's cumulative `sack_base` cannot legitimately exceed `base_seq + len`.
+        // Reject impossible future bases (e.g. a stale pre-reboot SACK) rather than
+        // falsely acknowledging unreceived slots.
+        let advance = sack_base.wrapping_sub(self.base_seq) as i16;
+        if advance > i16::from(self.len) {
+            return 0;
+        }
         let prev = self.acked_mask;
         for slot in 0..self.len {
             let seq = self.base_seq.wrapping_add(u16::from(slot));

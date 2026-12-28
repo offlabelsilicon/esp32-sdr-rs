@@ -4,7 +4,7 @@ A **modular, bare-metal `#![no_std]` Rust software-defined radio (SDR) framework
 
 - **Portable, safe DSP & protocol crates (`crates/*`)** — 9 `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap, fixed-point crates sharing static-dispatch traits (`StreamingRxModem`, `BurstRxModem`, `TxModem`, `PacketEndpoint`, `RadioMux`, `DspAccel`). Develop and test any PHY/MAC on your host with `cargo test`, multiplex protocols on one radio, and run the exact same code on silicon.
 - **Pluggable SoC & board HAL (`firmware/src/hal/`)** — Isolates all MMIO, IQ DMA, RF PLL, analog filter, 128-bit PIE SIMD, hardware AES-128, and `unsafe` code behind `Radio`, `StreamingRadio`, and `DspAccel` (see [docs/EXTENDING.md](docs/EXTENDING.md) to add boards or SoCs).
-- **22 bare-metal apps & Python host bridge (`firmware/src/bin/`, `tools/`)** — Standalone binaries covering standard 2.4 GHz / DECT protocols, a custom adaptive encrypted link (`sdr-link`), simultaneous 4-protocol FDM, active radar, wideband RTSA, and a COBS+CRC16 host RPC bridge.
+- **23 bare-metal apps, native L3 TUN daemon & Python host bridge (`firmware/src/bin/`, `tools/`)** — Standalone binaries covering standard 2.4 GHz / DECT protocols, a dual-core IPv4/IPv6 encrypted packet-radio NIC (`link_modem` + `sdr-tun`), simultaneous 4-protocol FDM, active radar, wideband RTSA, and a COBS+CRC16 host RPC bridge.
 
 > **Transparency & Provenance**
 > Built iteratively with AI assistance on top of published community reverse-engineering of the ESP32/ESP32-S3 radio front-end (see [Credits](#credits--upstream-research)). Every DSP crate is unit-tested on host, and live figures in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) come from physical ESP32-S3 and ESP32 silicon—including single-core variance and compile-only paths.
@@ -27,6 +27,7 @@ A **modular, bare-metal `#![no_std]` Rust software-defined radio (SDR) framework
 | **4-Protocol Fixed-LO FDM** | `multich-rx/tx` | ESP32-S3 (RX/TX) | Zero-hop simultaneous decode of CC2510 + `sdr-link` CCM + Zigbee + BLE (**`96.9–100%`** across all 4, `0` steady ovr) |
 | **Active Radar & Ranging** | [`sdr-radar`](crates/sdr-radar) | ESP32-S3 (RX/TX) | `80 MS/s` Zadoff-Chu CIR, two-way ToF (**`1.14 kHz` PRF**, **`0.04–0.18 ns`** std), micro-Doppler (`±34.4 m/s`) |
 | **Wideband RTSA** | `scan-rtsa` | ESP32-S3 (RX) | `80 MS/s` dual-core FFT spectrum analyzer (**`15,004–15,008 sweeps/s`**, `±35 MHz` span, zero hops) |
+| **Encrypted Packet-Radio NIC** | [`sdr-link`](crates/sdr-link), [`sdr-bridge`](crates/sdr-bridge) | ESP32-S3 (RX/TX) | Dual-core `link_modem` + native Rust `sdr-tun` L3 IPv4/IPv6 TUN (`MTU 1280`, HW AES-CCM, `246–288 kbps` TCP BBR, `318 kbps` lossless UDP, `9.7 ms` min ping, `0` ovr) |
 | **Host RPC Bridge** | [`sdr-bridge`](crates/sdr-bridge) | ESP32-S3 (RX/TX) | Tri-port COBS+CRC16 bridge + `tools/sdr_bridge.py` (`921.6k` UART0: `17.6 ms` 83-bin scan; USB-JTAG compile-checked) |
 
 ---
@@ -35,7 +36,8 @@ A **modular, bare-metal `#![no_std]` Rust software-defined radio (SDR) framework
 
 Beyond standard radios, `esp32-sdr-rs` ships **`sdr-link`** — a custom PHY + MAC + crypto stack in pure `#![no_std]` Rust:
 
-- **13 PHY tiers (`37 dB` SNR span), 8 auto-negotiated (`MCS 0–7`):** `LinkController` negotiates across `CSS-SF8/SF7`, `MSK 1M-FEC / 2M / 4M`, and 64-pt `OFDM QPSK / 16-QAM / 64-QAM` (up to **`345–394 kbps`** dual-core goodput at `98.6–100%` ACK), while standalone `css-deep` (`SF10..SF5`, live decode to **`-17.2 dB`** on `SF10`) and `OFDM-BPSK` extend the static PHY envelope.
+- **13 PHY tiers (`37 dB` SNR span), 8 auto-negotiated (`MCS 0–7`):** `LinkController` / `LinkSession` negotiates across `CSS-SF8/SF7`, `MSK 1M-FEC / 2M / 4M`, and 64-pt `OFDM QPSK / 16-QAM / 64-QAM` (up to **`444 kbps`** `ofdm_turbo` / **`359 kbps`** encrypted `1,280 B` SAR goodput at `100%` delivery; **`636 kbps`** `MSK-4M` `ofdm_turbo` / **`389 kbps`** SAR at `1.9 ms` RTT), while standalone `css-deep` (`SF10..SF5`, live decode to **`-17.2 dB`** on `SF10`) and `OFDM-BPSK` extend the static PHY envelope.
+- **Variable-length 10-bit wire framing (up to `1,023 B` PHY ceiling):** OFDM `SIG` carries an 18-bit `net_id`-bound CRC-6 header (`10-bit` wire length + `2-bit` `sub_mcs`) and MSK carries a 10-bit CRC-6 length header (6-byte majority-voted on `MSK-1M-FEC`), paired with `#![no_std]` dynamic-MTU SAR (`sdr-core::sar`) and L2 small-packet batching so `1,280 B` IPv4/IPv6 datagrams cross `OFDM-64QAM` in 2 radio frames (`654 B` encrypted payload each). *(Note: this wire-format bump is not interoperable with older 8-bit `SIG`/MSK builds; flash both peers from the same revision.)*
 - **Hardware-backed encryption:** **RFC 3610 AES-128-CCM** (RustCrypto `ccm 0.5`, 8-byte MIC, 64-bit sliding replay window) running on the ESP32-S3 AES peripheral (`0` software AES tables linked).
 - **SACK, HARQ & CSA:** 16-packet Selective ACK bursts, `3.0 us` PIE Chase-combining HARQ, and encrypted 3-frame Channel Switch Announcements driven by an `11 ms` 83-bin ISM scan.
 
@@ -67,8 +69,8 @@ esp32-sdr-rs/
 ├── firmware/               # Cross-compiled bare-metal firmware (+esp)
 │   ├── src/hal/            # Layer 2: SoC HALs (esp32, esp32s3, PIE SIMD ASM, SPSC, HW AES)
 │   ├── src/boot.rs         #   Shared clock, UART, .bss-vs-DMA bounds check, and TX warning banner
-│   └── src/bin/            # Layer 3: 22 standalone firmware apps
-├── tools/                  # Python 3 host bridge client & figure generator (uv + ruff + mypy + pytest)
+│   └── src/bin/            # Layer 3: 23 standalone firmware apps (incl. `link_modem` NIC)
+├── tools/                  # Native Rust `sdr-tun` L3 TUN daemon + Python host bridge & plot scripts
 ├── xtask/                  # Workspace CLI (`list`, `test`, `demo`, `clippy`, `build`, `flash`)
 └── docs/                   # BENCHMARKS.md, HARDWARE_NOTES.md, EXTENDING.md, plots, and capture JSON
 ```
@@ -122,12 +124,29 @@ cargo install espup espflash
 espup install
 source ~/export-esp.sh
 
-cargo xtask list                                # list all 22 apps & TX requirements
+cargo xtask list                                # list all 23 apps & TX requirements
 cargo xtask build scan-rtsa                     # RX-only build
 cargo xtask flash scan-rtsa /dev/ttyUSB0
-cargo xtask build ofdm-turbo-tx --tx            # TX requires explicit --tx opt-in
-cargo xtask flash ofdm-turbo-tx /dev/ttyUSB0 --tx
+cargo xtask build link-modem --tx               # dual-core encrypted NIC (UART @ 4 Mbaud)
+cargo xtask build link-modem --tx --usb-otg     # optional native USB-OTG CDC-ACM transport
+cargo xtask flash link-modem /dev/ttyUSB0 --tx
 cargo xtask clippy                              # lint host + all firmware feature matrices
+```
+
+### 4. Encrypted IPv4 / IPv6 Packet-Radio Tunnel (`link_modem` + `sdr-tun`)
+
+Flash `link-modem --tx` to two ESP32-S3 boards and attach `sdr-tun` on each host (Linux `/dev/net/tun` or macOS `utun`, with automatic rollback of interface/route/qdisc tuning on `Ctrl-C`):
+
+```bash
+# Node A (Linux example; pass --key <32-hex> in production instead of the dev default)
+cargo run --release -p sdr-tun -- \
+  --port /dev/ttyACM0 --dev sdr0 --local 10.77.0.1/30 --peer 10.77.0.2 \
+  --ipv6 fd77::1/64 --node-addr 0x0001 --peer-addr 0x0002
+
+# Node B
+cargo run --release -p sdr-tun -- \
+  --port /dev/ttyACM1 --dev sdr1 --local 10.77.0.2/30 --peer 10.77.0.1 \
+  --ipv6 fd77::2/64 --node-addr 0x0002 --peer-addr 0x0001
 ```
 
 ---
@@ -149,6 +168,7 @@ cargo xtask clippy                              # lint host + all firmware featu
 | `esb-ptx` | `esp32s3` | `--tx` | Nordic ESB primary transmitter with RTT Auto-ACK measurement |
 | `cc2510-tx` | `esp32s3` | `--tx` | Continuous TI CC2510 packet burst transmitter |
 | `cc2510-ping` / `cc2510-pong` | `esp32s3` | `--tx` | Ultra-low-latency `2M / 4M / 10M` ping-pong RTT benchmark pair |
+| `link-modem` | `esp32s3` | `--tx` | Dual-core adaptive encrypted packet-radio NIC for `sdr-tun` (`4 Mbaud` UART0, `--usb-jtag`, or `--usb-otg`) |
 | `link-node` / `link-peer` | `esp32s3` | `--tx` | Adaptive `sdr-link` `MCS 0–7` encrypted transceiver pair with CSA hopping |
 | `ofdm-turbo-rx` / `ofdm-turbo-tx` | `esp32s3` | `--tx` | High-throughput dual-core SACK engine (`MSK-4M` & `OFDM-16/64QAM` + AES-CCM) |
 | `css-deep-tx` | `esp32s3` | `--tx` | Stepped-amplitude CSS (`SF5–SF10`, default `SF10`) transmitter for sensitivity testing |

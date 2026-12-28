@@ -114,6 +114,14 @@ const APPS: &[AppSpec] = &[
     },
     // ESP32-S3 active TX / transceiver examples (require --tx)
     AppSpec {
+        cli_name: "link-modem",
+        bin_name: "link_modem",
+        soc_feature: "esp32s3",
+        target: "xtensa-esp32s3-none-elf",
+        default_baud: "460800",
+        tx_mode: TxMode::Required,
+    },
+    AppSpec {
         cli_name: "esb-ptx",
         bin_name: "esb_ptx",
         soc_feature: "esp32s3",
@@ -356,6 +364,7 @@ fn fw_build_one(
     app: &AppSpec,
     enable_tx: bool,
     usb_jtag: bool,
+    usb_otg: bool,
 ) -> Result<PathBuf, String> {
     if app.tx_mode == TxMode::Required && !enable_tx {
         return Err(format!(
@@ -363,8 +372,14 @@ fn fw_build_one(
             app.cli_name
         ));
     }
-    if usb_jtag && app.bin_name != "bridge" {
-        return Err("`--usb-jtag` is only supported for the `bridge` app".to_string());
+    if usb_jtag && usb_otg {
+        return Err("enable at most one of `--usb-jtag` or `--usb-otg`".to_string());
+    }
+    if usb_jtag && !matches!(app.bin_name, "bridge" | "link_modem") {
+        return Err("`--usb-jtag` is only supported for `bridge` and `link-modem`".to_string());
+    }
+    if usb_otg && app.bin_name != "link_modem" {
+        return Err("`--usb-otg` is only supported for `link-modem`".to_string());
     }
     let env_vars = esp_env();
     let mut features = app.soc_feature.to_string();
@@ -373,6 +388,9 @@ fn fw_build_one(
     }
     if usb_jtag {
         features.push_str(",bridge-usb-jtag");
+    }
+    if usb_otg {
+        features.push_str(",bridge-usb-otg");
     }
     let label = format!(
         "cargo +esp build --release --bin {} ({features})",
@@ -516,6 +534,25 @@ fn fw_clippy(root: &Path) -> Result<(), String> {
             "warnings",
         ],
         "cargo +esp clippy (bridge +usb-jtag)",
+    )?;
+    fw_cargo(
+        root,
+        &env_vars,
+        &[
+            "clippy",
+            "--release",
+            "--target",
+            "xtensa-esp32s3-none-elf",
+            "--no-default-features",
+            "--features",
+            "esp32s3,tx,bridge-usb-otg",
+            "--bin",
+            "link_modem",
+            "--",
+            "-D",
+            "warnings",
+        ],
+        "cargo +esp clippy (link_modem +usb-otg)",
     )
 }
 
@@ -526,8 +563,9 @@ fn fw_flash(
     baud: Option<&str>,
     enable_tx: bool,
     usb_jtag: bool,
+    usb_otg: bool,
 ) -> Result<(), String> {
-    let elf = fw_build_one(root, app, enable_tx, usb_jtag)?;
+    let elf = fw_build_one(root, app, enable_tx, usb_jtag, usb_otg)?;
     let mut cmd = Command::new("espflash");
     cmd.args([
         "flash",
@@ -556,17 +594,18 @@ fn print_apps() {
 }
 
 fn usage() -> &'static str {
-    "usage: cargo xtask <command> [args] [--tx] [--usb-jtag] [--plot]\n\
+    "usage: cargo xtask <command> [args] [--tx] [--usb-jtag] [--usb-otg] [--plot]\n\
      commands:\n\
        list                                       list all firmware apps and targets\n\
        test                                       host fmt + clippy + unit tests + docs\n\
        demo [--plot]                              run zero-hardware RF protocol demo (+ optional plots)\n\
        clippy                                     host + all firmware targets clippy\n\
-       build [app|all] [--tx] [--usb-jtag]        release-build firmware app(s)\n\
-       flash <app> <port> [baud] [--tx] [--usb-jtag]  build and flash via espflash\n\
+       build [app|all] [--tx] [--usb-jtag|--usb-otg]  release-build firmware app(s)\n\
+       flash <app> <port> [baud] [--tx] [--usb-jtag|--usb-otg]  build and flash via espflash\n\
      flags:\n\
        --tx                                       enable compile-time RF TX (`--features tx`)\n\
-       --usb-jtag                                 use native USB-Serial-JTAG on `bridge`\n\
+       --usb-jtag                                 use native USB-Serial-JTAG on `bridge` / `link-modem`\n\
+       --usb-otg                                  use native USB-OTG CDC-ACM on `link-modem`\n\
        --plot                                     regenerate scientific plots in docs/plots/"
 }
 
@@ -603,10 +642,11 @@ fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     let enable_tx = raw_args.iter().any(|a| a == "--tx");
     let usb_jtag = raw_args.iter().any(|a| a == "--usb-jtag");
+    let usb_otg = raw_args.iter().any(|a| a == "--usb-otg");
     let make_plots = raw_args.iter().any(|a| a == "--plot");
     let args: Vec<String> = raw_args
         .into_iter()
-        .filter(|a| a != "--tx" && a != "--usb-jtag" && a != "--plot")
+        .filter(|a| a != "--tx" && a != "--usb-jtag" && a != "--usb-otg" && a != "--plot")
         .collect();
     let root = repo_root();
 
@@ -620,9 +660,8 @@ fn main() -> ExitCode {
         Some("clippy") => host_test(&root).and_then(|()| fw_clippy(&root)),
         Some("build") => match args.get(1).map_or("all", String::as_str) {
             "all" => fw_build_all(&root, enable_tx),
-            name => {
-                find_app(name).and_then(|a| fw_build_one(&root, a, enable_tx, usb_jtag).map(|_| ()))
-            }
+            name => find_app(name)
+                .and_then(|a| fw_build_one(&root, a, enable_tx, usb_jtag, usb_otg).map(|_| ())),
         },
         Some("flash") => match (args.get(1), args.get(2)) {
             (Some(name), Some(port)) => find_app(name).and_then(|a| {
@@ -633,6 +672,7 @@ fn main() -> ExitCode {
                     args.get(3).map(String::as_str),
                     enable_tx,
                     usb_jtag,
+                    usb_otg,
                 )
             }),
             _ => Err(usage().to_string()),

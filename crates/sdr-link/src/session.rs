@@ -603,7 +603,9 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
         }
 
         // DATA frame path: anti-replay & deduplication (still ACK duplicates so lost ACKs heal!).
+        let prev_ctr = self.ctrl.rx_max_counter();
         let is_new = self.ctrl.accept_replay_window(&frame.hdr);
+        let new_ctr = self.ctrl.rx_max_counter();
         let mcs = self.ctrl.current_mcs();
         let is_frag = frame.hdr.flags.has(FrameFlags::FRAG);
         let use_sack = is_frag
@@ -611,6 +613,16 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
             || matches!(self.cfg.link.ack_mode, AckMode::SackWindow(_));
 
         if use_sack {
+            // If the peer rebooted into a higher epoch (or jumped >= 16 ahead in 48-bit
+            // `(epoch, seq)` space, excluding natural 0xFFFF -> 0x0000 rollover where
+            // `new_ctr - prev_ctr < 16`), re-anchor `SackRxWindow` so stale high `base_seq`
+            // values from the prior session never rubber-stamp dropped frames as ACKed.
+            if is_new
+                && let (Some(prev), Some(curr)) = (prev_ctr, new_ctr)
+                && curr.saturating_sub(prev) >= 16
+            {
+                self.sack_rx.reset_to(frame.hdr.seq);
+            }
             let _ = self.sack_rx.record_rx(frame.hdr.seq);
             self.ctrl.record_rx_data(meta);
             if is_new && !frame.payload_bytes().is_empty() {
@@ -1272,9 +1284,13 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
         } = self.in_flight
         {
             // Peer running in SackWindow mode replied with SACK to our single DATA/keepalive frame.
-            let delta = hdr.seq.wrapping_sub(sack_base) as i16;
-            let acked =
-                delta < 0 || ((delta as u16) < 16 && (sack_bitmap & (1u16 << (delta as u16))) != 0);
+            // Guard against stale future `sack_base` from a prior session (`advance > 1`).
+            let advance = sack_base.wrapping_sub(hdr.seq) as i16;
+            let acked = advance == 1
+                || (advance <= 0 && {
+                    let off = hdr.seq.wrapping_sub(sack_base);
+                    off < 16 && (sack_bitmap & (1u16 << off)) != 0
+                });
             if !acked {
                 return;
             }
@@ -2145,5 +2161,102 @@ mod tests {
         );
         assert_eq!(a.current_mcs(), Mcs::Msk2m);
         assert_eq!(b.current_mcs(), Mcs::Msk2m);
+    }
+
+    #[cfg(feature = "crypto-ccm")]
+    #[test]
+    fn sack_rx_resyncs_on_peer_epoch_reboot_and_retransmits_dropped_slot() {
+        let mut cfg_a = LinkSessionConfig::dual_core_adaptive(0x1337, 0x0012, ROOT_ADDR, 10);
+        cfg_a.initial_mcs = Mcs::Ofdm64Qam;
+        cfg_a.link.mcs_policy = McsPolicy::Fixed(Mcs::Ofdm64Qam);
+        cfg_a.link.ack_mode = AckMode::SackWindow(4);
+        cfg_a.link.key = Some(crate::LinkKey::new([0x42; 16]));
+
+        let mut cfg_b = cfg_a;
+        cfg_b.link.node_addr = ROOT_ADDR;
+        cfg_b.peer_addr = 0x0012;
+
+        let mut a: LinkSession<680, 8> = LinkSession::new(cfg_a);
+        let mut b: LinkSession<680, 8> = LinkSession::new(cfg_b);
+
+        // Advance `B`'s `SackRxWindow` to `base_seq = 20` on epoch 10.
+        let mut now = 1_000u64;
+        let mut rx_a = std::vec::Vec::new();
+        let mut rx_b = std::vec::Vec::new();
+        for batch in 0..5u8 {
+            for k in 0..4u8 {
+                a.enqueue_tx(&[batch * 4 + k; 64]).expect("enq old");
+            }
+            for _ in 0..20 {
+                step_exchange(&mut a, &mut b, &mut now, 22, false, &mut rx_a, &mut rx_b);
+                step_exchange(&mut b, &mut a, &mut now, 22, false, &mut rx_b, &mut rx_a);
+            }
+        }
+        assert_eq!(rx_b.len(), 20);
+        rx_b.clear();
+
+        // Reboot `A` into epoch 11 (`seq = 0`) while `B` stays alive at `base_seq = 20`.
+        let mut cfg_a2 = cfg_a;
+        cfg_a2.initial_epoch = 11;
+        a.reset(cfg_a2);
+        for k in 0..4u8 {
+            a.enqueue_tx(&[0xA0 + k; 64]).expect("enq reboot");
+        }
+
+        // Transmit the 4-frame burst from `A`, dropping slot 1 (`seq = 1`) on the air.
+        let mut wire = [0u8; 680];
+        let mut sent_idx = 0usize;
+        for _ in 0..4 {
+            match a.poll_action(now, false, &mut wire) {
+                SessionAction::TxFrame { len, ifg_us, .. } => {
+                    let frame = decode_frame(&wire[..len], cfg_a2.link.key.as_ref()).expect("dec");
+                    if sent_idx != 1 {
+                        let meta = RxMeta {
+                            timestamp: sdr_core::SampleTime(0),
+                            snr_db_q4: 22 * 16,
+                            cfo_khz: 0,
+                            rssi_dbm: -50,
+                        };
+                        b.on_rx_frame(&frame, meta, now + 500, |p, _| rx_b.push(p.to_vec()));
+                    }
+                    sent_idx += 1;
+                    now += u64::from(ifg_us) + 1_000;
+                    a.on_tx_complete(now);
+                }
+                other => panic!("expected burst TxFrame, got {other:?}"),
+            }
+        }
+        assert_eq!(rx_b.len(), 3, "slot 1 was dropped on air");
+
+        // `B` must have re-anchored `SackRxWindow` to seq=0 and report missing slot 1,
+        // so `A` selectively retransmits slot 1 and `B` receives all 4 reboot frames.
+        for _ in 0..30 {
+            step_exchange(&mut b, &mut a, &mut now, 22, false, &mut rx_b, &mut rx_a);
+            step_exchange(&mut a, &mut b, &mut now, 22, false, &mut rx_a, &mut rx_b);
+            if rx_b.len() == 4 && a.tx_credits() == 8 {
+                break;
+            }
+        }
+        assert_eq!(
+            rx_b.len(),
+            4,
+            "dropped slot 1 after peer epoch reboot must be selectively retransmitted"
+        );
+        assert_eq!(a.telemetry().tx_fail, 0);
+        assert!(rx_b.iter().any(|p| p[0] == 0xA1));
+    }
+
+    #[test]
+    fn sack_tx_window_rejects_impossible_future_base_seq() {
+        let mut ctrl =
+            LinkController::new(LinkConfig::auto_full(0x1337, 0x0012), Mcs::Ofdm64Qam, 1);
+        let mut win = ctrl.begin_sack_burst(ROOT_ADDR, 4).expect("win");
+        assert_eq!(win.base_seq(), 0);
+        // Stale SACK from a prior session with `base_seq = 213` must not rubber-stamp `[0..4]`.
+        assert_eq!(win.apply_sack(213, 0), 0);
+        assert_eq!(win.acked_mask(), 0);
+        // Legitimate cumulative SACK (`base_seq = 4`) still acknowledges all 4 slots.
+        assert_eq!(win.apply_sack(4, 0), 4);
+        assert!(win.is_complete());
     }
 }
