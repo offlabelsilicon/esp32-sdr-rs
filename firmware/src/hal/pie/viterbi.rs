@@ -101,6 +101,11 @@ fn viterbi_traceback_window(
     }
 }
 
+#[inline]
+fn scale_llr_i8(s: i8, bias: i32, sh: u32) -> i8 {
+    ((i32::from(s) + bias) >> sh).clamp(-15, 15) as i8
+}
+
 /// Depunctures one chunk of soft LLRs into `[l0, l1]` pairs scaled to `[-15..+15]` for `i8` PIE.
 #[esp_hal::ram]
 fn depuncture_chunk_i8(
@@ -119,7 +124,7 @@ fn depuncture_chunk_i8(
             let n = chunk * 2;
             let src = &llrs[*in_pos..*in_pos + n];
             for (d, &s) in l_pairs[..n].iter_mut().zip(src.iter()) {
-                *d = (s >> sh).max(-15);
+                *d = scale_llr_i8(s, bias, sh_u32);
             }
             *in_pos += n;
         }
@@ -140,9 +145,9 @@ fn depuncture_chunk_i8(
                 }
             } else {
                 for (sc, dc) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
-                    dc[0] = (sc[0] >> sh).max(-15);
-                    dc[1] = (sc[1] >> sh).max(-15);
-                    dc[2] = (sc[2] >> sh).max(-15);
+                    dc[0] = scale_llr_i8(sc[0], bias, sh_u32);
+                    dc[1] = scale_llr_i8(sc[1], bias, sh_u32);
+                    dc[2] = scale_llr_i8(sc[2], bias, sh_u32);
                     dc[3] = 0;
                 }
             }
@@ -152,8 +157,8 @@ fn depuncture_chunk_i8(
                 let a = llrs[*in_pos];
                 let b = llrs[*in_pos + 1];
                 *in_pos += 2;
-                l_pairs[local << 1] = (a >> sh).max(-15);
-                l_pairs[(local << 1) | 1] = (b >> sh).max(-15);
+                l_pairs[local << 1] = scale_llr_i8(a, bias, sh_u32);
+                l_pairs[(local << 1) | 1] = scale_llr_i8(b, bias, sh_u32);
             }
         }
         CodeRate::R3_4 => {
@@ -185,9 +190,8 @@ fn depuncture_chunk_i8(
                     l_pairs[local << 1] = l0;
                     l_pairs[(local << 1) | 1] = l1;
                 } else {
-                    l_pairs[local << 1] = ((i32::from(l0) + bias) >> sh_u32).clamp(-15, 15) as i8;
-                    l_pairs[(local << 1) | 1] =
-                        ((i32::from(l1) + bias) >> sh_u32).clamp(-15, 15) as i8;
+                    l_pairs[local << 1] = scale_llr_i8(l0, bias, sh_u32);
+                    l_pairs[(local << 1) | 1] = scale_llr_i8(l1, bias, sh_u32);
                 }
                 local += 1;
             }

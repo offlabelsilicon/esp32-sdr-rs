@@ -1069,6 +1069,87 @@ pie_fm_demod_quad_iq10_d1:
     .size   pie_fm_demod_quad_iq10_d1, .-pie_fm_demod_quad_iq10_d1
 
 /*
+ * void pie_fm_demod_quad_lpf3_iq10_d1(
+ *     const u32 *words, // a2: `n_out + 3` packed Espressif iq10 words `(I << 10) | Q`
+ *     i16       *out,   // a3: `n_out` Q12 FM discriminator outputs
+ *     u32        n_out, // a4: number of FM samples (`nf - 3`)
+ *     i32        dc_re, // a5: DC I offset
+ *     i32        dc_im, // a6: DC Q offset
+ *     u32        sh     // a7: right-shift for auto-gain normalization (`|out| <= 6144 < 32767`)
+ * );
+ * Zero-overhead hardware-loop IRAM 3-tap `[1, 2, 1]/4` pre-discriminator complex LPF +
+ * quadrature FM discriminator for `MSK-4M` (`decim == 1`, ~25 cycles/sample, zero register spills).
+ */
+    .align 4
+    .global pie_fm_demod_quad_lpf3_iq10_d1
+    .type   pie_fm_demod_quad_lpf3_iq10_d1,@function
+pie_fm_demod_quad_lpf3_iq10_d1:
+    entry         a1, 32
+    beqz.n        a4, .Lfmlpf_done
+    ssr           a7
+    l32i.n        a13, a2, 0        /* w0 -> b2_i (a7), b2_q (a8) */
+    sext          a8, a13, 9
+    srli          a7, a13, 10
+    sext          a7, a7, 9
+    sub           a7, a7, a5
+    sub           a8, a8, a6
+
+    l32i.n        a13, a2, 4        /* w1 -> b1_i (a9), b1_q (a10) */
+    sext          a10, a13, 9
+    srli          a9, a13, 10
+    sext          a9, a9, 9
+    sub           a9, a9, a5
+    sub           a10, a10, a6
+
+    l32i.n        a13, a2, 8        /* w2 -> b0_i (a13), b0_q (a14) */
+    addi.n        a2, a2, 12
+    sext          a14, a13, 9
+    srli          a13, a13, 10
+    sext          a13, a13, 9
+    sub           a13, a13, a5
+    sub           a14, a14, a6
+    addx2         a11, a9, a7       /* 2*b1_i + b2_i */
+    add.n         a11, a11, a13     /* + b0_i */
+    srai          a11, a11, 2       /* prev_re */
+    addx2         a12, a10, a8      /* 2*b1_q + b2_q */
+    add.n         a12, a12, a14     /* + b0_q */
+    srai          a12, a12, 2       /* prev_im */
+    mov.n         a7, a9            /* b2_i = b1_i */
+    mov.n         a8, a10           /* b2_q = b1_q */
+    mov.n         a9, a13           /* b1_i = b0_i */
+    mov.n         a10, a14          /* b1_q = b0_q */
+
+    loopnez       a4, .Lfmlpf_done
+    l32i.n        a13, a2, 0
+    addi.n        a2, a2, 4
+    sext          a14, a13, 9
+    srli          a13, a13, 10
+    sext          a13, a13, 9
+    sub           a13, a13, a5      /* bi */
+    sub           a14, a14, a6      /* bq */
+    addx2         a15, a9, a7       /* 2*b1_i + b2_i */
+    add.n         a15, a15, a13     /* + bi */
+    srai          a15, a15, 2       /* filt_re */
+    addx2         a4, a10, a8       /* 2*b1_q + b2_q (a4 free inside loopnez) */
+    add.n         a4, a4, a14       /* + bq */
+    srai          a4, a4, 2         /* filt_im */
+    mov.n         a7, a9
+    mov.n         a8, a10
+    mov.n         a9, a13
+    mov.n         a10, a14
+    mull          a13, a4, a11      /* filt_im * prev_re */
+    mull          a14, a15, a12     /* filt_re * prev_im */
+    mov.n         a11, a15          /* prev_re = filt_re (hides mull latency) */
+    mov.n         a12, a4           /* prev_im = filt_im */
+    sub           a13, a13, a14     /* cross */
+    sra           a13, a13          /* cross >> sh */
+    s16i          a13, a3, 0
+    addi.n        a3, a3, 2
+.Lfmlpf_done:
+    retw.n
+    .size   pie_fm_demod_quad_lpf3_iq10_d1, .-pie_fm_demod_quad_lpf3_iq10_d1
+
+/*
  * i32 pie_msk4m_find_sync(
  *     u32        n_steps,  // a2: number of shift positions to test
  *     u32        sh_init,  // a3: initial 31-bit shift register

@@ -51,7 +51,10 @@ static SACK_EX: ConstStaticCell<BurstExtractor<SACK_BURST_WORDS>> =
     ConstStaticCell::new(BurstExtractor::new());
 static SACK_MSK_SCRATCH: ConstStaticCell<MskScratch<SACK_BURST_WORDS, 0, DEFAULT_MSK_MAX_WIRE, 0>> =
     ConstStaticCell::new(MskScratch::new());
-static CORE1_STACK: ConstStaticCell<Stack<20_480>> = ConstStaticCell::new(Stack::new());
+/// Core 1 static stack (`12,288 B`; live canary high-water measured at `7,232 B` across
+/// `MSK-4M`, `OFDM-64QAM`, and `OFDM-16QAM` encrypted pre-modulation sweeps, leaving
+/// `5,056 B` / `41%` headroom above the measured peak).
+static CORE1_STACK: ConstStaticCell<Stack<12_288>> = ConstStaticCell::new(Stack::new());
 
 static JOB_W0: AtomicU32 = AtomicU32::new(0);
 static JOB_W1: AtomicU32 = AtomicU32::new(0);

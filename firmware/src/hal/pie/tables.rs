@@ -290,6 +290,14 @@ unsafe extern "C" {
         sin256_q15: *const i16,
         state_5: *mut i32,
     );
+    pub(crate) fn pie_fm_demod_quad_lpf3_iq10_d1(
+        words: *const u32,
+        out: *mut i16,
+        n_out: u32,
+        dc_re: i32,
+        dc_im: i32,
+        sh: u32,
+    );
     pub(crate) fn pie_msk4m_find_sync(
         n_steps: u32,
         sh_init: u32,

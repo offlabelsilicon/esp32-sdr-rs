@@ -238,9 +238,9 @@ static SESSION_CELL: ConstStaticCell<LinkSession<MAX_WIRE, TX_SLOTS>> =
     ConstStaticCell::new(LinkSession::new(LinkSessionConfig::dual_core_adaptive(
         0x1337, 0x0012, 0x0000, 1,
     )));
-/// Core 1 static stack (`10,240 B`; live canary high-water measured at `6,960 B` across
-/// `MSK-1M-FEC` Viterbi + `OFDM-64QAM`/`16QAM` + Chase-HARQ + HW `AES-128-CCM` + SACK TX,
-/// leaving `3,280 B` / `32%` headroom above the measured peak).
+/// Core 1 static stack (`10,240 B`; live canary high-water measured at `6,924 B` across
+/// `MSK-1M-FEC` Viterbi + `MSK-4M` ASM LPF3 + `OFDM-64QAM`/`16QAM`/`QPSK` + Chase-HARQ +
+/// HW `AES-128-CCM` + SACK TX, leaving `3,316 B` / `32%` headroom above the measured peak).
 static CORE1_STACK: ConstStaticCell<Stack<10_240>> = ConstStaticCell::new(Stack::new());
 
 static CCA_BUSY: AtomicBool = AtomicBool::new(false);

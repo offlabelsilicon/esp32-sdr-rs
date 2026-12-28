@@ -7,8 +7,8 @@ use sdr_core::{DspAccel, Sample};
 
 use super::tables::{
     SIN256_DRAM, SyncCell, pie_ddc_shift_lpf4_iq10, pie_fm_demod_quad_iq10_d1,
-    pie_fm_demod_quad_iq10_d2, pie_fm_demod_quad_iq10_d4, pie_msk4m_find_sync,
-    pie_msk4m_slice_bytes,
+    pie_fm_demod_quad_iq10_d2, pie_fm_demod_quad_iq10_d4, pie_fm_demod_quad_lpf3_iq10_d1,
+    pie_msk4m_find_sync, pie_msk4m_slice_bytes,
 };
 
 struct MskWaveCache {
@@ -392,11 +392,14 @@ pub(crate) fn fm_demod_quad_lpf3_iq10_iram(
         idx += step;
         cnt += 1;
     }
+    let mi = sum_i / (cnt.max(1) as i32);
+    let mq = sum_q / (cnt.max(1) as i32);
     let d_i32 = decim as i32;
-    let dc_re = (sum_i / (cnt.max(1) as i32)) * d_i32;
-    let dc_im = (sum_q / (cnt.max(1) as i32)) * d_i32;
+    let dc_re = mi * d_i32;
+    let dc_im = mq * d_i32;
 
-    let max_b = (peak_abs * d_i32).max(1);
+    let ac_peak = (peak_abs + mi.abs().max(mq.abs())).max(4);
+    let max_b = (ac_peak * d_i32).max(1);
     let mut sh = 0u32;
     let mut p = i64::from(max_b) * i64::from(max_b);
     while p > 2_048 && sh < 28 {
@@ -405,35 +408,17 @@ pub(crate) fn fm_demod_quad_lpf3_iq10_iram(
     }
 
     if decim == 1 {
-        let w0 = words[0];
-        let w1 = words[1];
-        let w2 = words[2];
-        let mut b2_i = (((w0 << 12) as i32) >> 22) - dc_re;
-        let mut b2_q = (((w0 << 22) as i32) >> 22) - dc_im;
-        let mut b1_i = (((w1 << 12) as i32) >> 22) - dc_re;
-        let mut b1_q = (((w1 << 22) as i32) >> 22) - dc_im;
-        let b0_i = (((w2 << 12) as i32) >> 22) - dc_re;
-        let b0_q = (((w2 << 22) as i32) >> 22) - dc_im;
-        let mut prev_re = (b2_i + (b1_i << 1) + b0_i) >> 2;
-        let mut prev_im = (b2_q + (b1_q << 1) + b0_q) >> 2;
-        b2_i = b1_i;
-        b2_q = b1_q;
-        b1_i = b0_i;
-        b1_q = b0_q;
         let out_n = (nf - 3).min(fm_out.len());
-        for (dst, &w) in fm_out[..out_n].iter_mut().zip(&words[3..3 + out_n]) {
-            let bi = (((w << 12) as i32) >> 22) - dc_re;
-            let bq = (((w << 22) as i32) >> 22) - dc_im;
-            let filt_re = (b2_i + (b1_i << 1) + bi) >> 2;
-            let filt_im = (b2_q + (b1_q << 1) + bq) >> 2;
-            let cross = filt_im * prev_re - filt_re * prev_im;
-            *dst = (cross >> sh).clamp(-4096, 4096) as i16;
-            prev_re = filt_re;
-            prev_im = filt_im;
-            b2_i = b1_i;
-            b2_q = b1_q;
-            b1_i = bi;
-            b1_q = bq;
+        // SAFETY: `words` has `>= out_n + 3` elements and `fm_out` has `>= out_n`.
+        unsafe {
+            pie_fm_demod_quad_lpf3_iq10_d1(
+                words.as_ptr(),
+                fm_out.as_mut_ptr(),
+                out_n as u32,
+                dc_re,
+                dc_im,
+                sh,
+            );
         }
         return out_n;
     }

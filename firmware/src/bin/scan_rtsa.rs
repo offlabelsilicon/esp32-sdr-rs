@@ -160,7 +160,8 @@ fn run_dsp_microbench(uart: &mut Uart<'_, esp_hal::Blocking>) {
         vit32_us / pie32_i8_us.max(1)
     );
 
-    // Long-frame (256 B = 2,054 trellis steps -> 11 sliding-window emits) punctured R2/3 & R3/4 PIE check.
+    // Long-frame (256 B = 2,054 trellis steps -> 11 sliding-window emits) punctured R2/3 & R3/4
+    // PIE check with noisy non-power-of-two LLRs (sh=3) compared against scalar `viterbi_decode_soft`.
     let mut long_msg = [0u8; 256];
     for (i, b) in long_msg.iter_mut().enumerate() {
         *b = ((i * 73) ^ (i >> 2) ^ 0xA5) as u8;
@@ -168,13 +169,39 @@ fn run_dsp_microbench(uart: &mut Uart<'_, esp_hal::Blocking>) {
     let mut long_coded = [0u8; 3_100];
     let mut long_llrs = [0i8; 3_100];
     let mut long_out = [0u8; 256];
+    let mut long_scalar = [0u8; 256];
+    let mut lfsr = 0x5EED_CAFEu32;
+    let mut next_noise = |amp: i32| -> i32 {
+        lfsr ^= lfsr << 13;
+        lfsr ^= lfsr >> 17;
+        lfsr ^= lfsr << 5;
+        let span = amp * 2 + 1;
+        ((lfsr as i32).rem_euclid(span)) - amp
+    };
+
     let n23 = conv_encode_bytes(&long_msg, CodeRate::R2_3, &mut long_coded);
-    for (dst, &b) in long_llrs[..n23].iter_mut().zip(&long_coded[..n23]) {
-        *dst = if b != 0 { 48 } else { -48 };
+    for (k, (dst, &b)) in long_llrs[..n23]
+        .iter_mut()
+        .zip(&long_coded[..n23])
+        .enumerate()
+    {
+        let base = if b != 0 { 43i32 } else { -43i32 };
+        // Non-multiple peak (`|75| -> sh=3`) + noisy weak LLRs exercising round-to-nearest shift.
+        let val = if k == 0 {
+            if b != 0 { 75 } else { -75 }
+        } else {
+            (base + next_noise(49)).clamp(-127, 127)
+        };
+        *dst = val as i8;
     }
-    for k in (17..n23).step_by(240) {
-        long_llrs[k] = -long_llrs[k];
-    }
+    let r23_scalar_ok = viterbi_decode_soft(
+        &long_llrs[..n23],
+        CodeRate::R2_3,
+        long_msg.len(),
+        vit_scratch,
+        &mut long_scalar,
+    ) == Some(long_msg.len())
+        && long_scalar == long_msg;
     let t23 = Instant::now();
     let r23_ok = viterbi_decode_soft_pie_i8(
         &long_llrs[..n23],
@@ -183,16 +210,32 @@ fn run_dsp_microbench(uart: &mut Uart<'_, esp_hal::Blocking>) {
         vit_scratch,
         &mut long_out,
     ) == Some(long_msg.len())
-        && long_out == long_msg;
+        && long_out == long_scalar
+        && r23_scalar_ok;
     let r23_us = t23.elapsed().as_micros();
 
     let n34 = conv_encode_bytes(&long_msg, CodeRate::R3_4, &mut long_coded);
-    for (dst, &b) in long_llrs[..n34].iter_mut().zip(&long_coded[..n34]) {
-        *dst = if b != 0 { 48 } else { -48 };
+    for (k, (dst, &b)) in long_llrs[..n34]
+        .iter_mut()
+        .zip(&long_coded[..n34])
+        .enumerate()
+    {
+        let base = if b != 0 { 47i32 } else { -47i32 };
+        let val = if k == 0 {
+            if b != 0 { 75 } else { -75 }
+        } else {
+            (base + next_noise(43)).clamp(-127, 127)
+        };
+        *dst = val as i8;
     }
-    for k in (31..n34).step_by(310) {
-        long_llrs[k] = -long_llrs[k];
-    }
+    let r34_scalar_ok = viterbi_decode_soft(
+        &long_llrs[..n34],
+        CodeRate::R3_4,
+        long_msg.len(),
+        vit_scratch,
+        &mut long_scalar,
+    ) == Some(long_msg.len())
+        && long_scalar == long_msg;
     let t34 = Instant::now();
     let r34_ok = viterbi_decode_soft_pie_i8(
         &long_llrs[..n34],
@@ -201,11 +244,12 @@ fn run_dsp_microbench(uart: &mut Uart<'_, esp_hal::Blocking>) {
         vit_scratch,
         &mut long_out,
     ) == Some(long_msg.len())
-        && long_out == long_msg;
+        && long_out == long_scalar
+        && r34_scalar_ok;
     let r34_us = t34.elapsed().as_micros();
     let _ = writeln!(
         uart,
-        "[dsp-bench] vit256_pie_i8: R2/3={r23_us}us(ok={r23_ok}) R3/4={r34_us}us(ok={r34_ok})"
+        "[dsp-bench] vit256_pie_i8: R2/3={r23_us}us(ok={r23_ok} sc={r23_scalar_ok}) R3/4={r34_us}us(ok={r34_ok} sc={r34_scalar_ok})"
     );
 
     // Hardware AES-128 verification (FIPS-197 Appendix B test vector) + throughput.

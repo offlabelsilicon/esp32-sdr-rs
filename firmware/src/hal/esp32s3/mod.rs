@@ -234,3 +234,37 @@ impl StreamingRadio for SocRadio {
         }
     }
 }
+
+/// Paints a static `esp_hal::system::Stack<N>` with `0xA5` canary bytes before launching
+/// Core 1 so [`stack_high_water_bytes`] can report the exact peak runtime stack depth.
+pub fn paint_stack_canary<const N: usize>(stack: &mut esp_hal::system::Stack<N>) -> usize {
+    let base = core::ptr::from_mut(stack).cast::<u8>();
+    // SAFETY: `stack` is exclusively owned `&mut` and has `size_of::<Stack<N>>() >= N` bytes.
+    unsafe {
+        core::ptr::write_bytes(
+            base,
+            0xA5,
+            core::mem::size_of::<esp_hal::system::Stack<N>>(),
+        );
+    }
+    base as usize
+}
+
+/// Scans upward from `stack_base` (skipping the bottom `256 B` metadata region where
+/// `esp_hal::system::CpuControl::start_app_core` places `APP_CORE_STACK_GUARD` at `+60`
+/// and the boxed `APP_CORE_CLOSURE` capture at `+64`) and returns the peak Core 1
+/// downward-growing stack usage in bytes (`size_bytes - first_modified_offset`).
+#[must_use]
+pub fn stack_high_water_bytes(stack_base: usize, size_bytes: usize) -> usize {
+    const META_SKIP: usize = 256;
+    let base = stack_base as *const u8;
+    let mut untouched = META_SKIP.min(size_bytes);
+    while untouched < size_bytes {
+        // SAFETY: `stack_base..stack_base+size_bytes` is the static Core 1 stack backing buffer.
+        if unsafe { core::ptr::read_volatile(base.add(untouched)) } != 0xA5 {
+            break;
+        }
+        untouched += 1;
+    }
+    size_bytes.saturating_sub(untouched)
+}
