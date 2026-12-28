@@ -114,6 +114,11 @@ impl DspAccel for Esp32S3Pie {
     }
 
     #[inline]
+    fn fm_demod_quad_lpf3_iq10(self, words: &[u32], decim: usize, fm_out: &mut [i16]) -> usize {
+        modem::fm_demod_quad_lpf3_iq10_iram(words, decim, fm_out)
+    }
+
+    #[inline]
     fn fm_threshold_q12(self, fm: &[i16]) -> i16 {
         modem::fm_threshold_q12_iram(fm)
     }
@@ -128,6 +133,45 @@ impl DspAccel for Esp32S3Pie {
         out: &mut [u32],
     ) -> usize {
         modem::modulate_2fsk_bytes_dac_iq10_iram(bytes, sps, dphi, amp, out)
+    }
+
+    #[inline]
+    fn ofdm_encode_interleave(
+        self,
+        wire_frame: &[u8],
+        net_id: u16,
+        rate: CodeRate,
+        n_coded: usize,
+        stride: usize,
+        inter_bits: &mut [u8],
+    ) {
+        ofdm::ofdm_encode_interleave_iram(wire_frame, net_id, rate, n_coded, stride, inter_bits);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn ofdm_tx_data_sym_dac_iq10(
+        self,
+        inter_bits: &[u8],
+        bit_base: usize,
+        mod_code: u8,
+        amp: i16,
+        prev: Sample,
+        out: &mut [u32],
+    ) -> Sample {
+        ofdm::ofdm_tx_data_sym_dac_iq10_iram(inter_bits, bit_base, mod_code, amp, prev, out)
+    }
+
+    #[inline]
+    fn ofdm_estimate_pilots_phase(
+        self,
+        fft_sym: &[Complex32; 64],
+        w: &[Complex32; 64],
+        w_shift: u8,
+        exp_y: u8,
+        exp_ltf: u8,
+    ) -> (i32, i32, i32) {
+        ofdm::ofdm_estimate_pilots_phase_iram(fft_sym, w, w_shift, exp_y, exp_ltf)
     }
 
     #[inline]

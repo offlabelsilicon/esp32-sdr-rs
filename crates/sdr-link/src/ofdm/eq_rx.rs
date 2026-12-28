@@ -519,6 +519,7 @@ pub(crate) fn try_decode_at_ltf0_observe<
     )
 }
 
+#[allow(clippy::too_many_lines)]
 fn try_decode_at_ltf0_inner<
     const MAX_VITERBI_BITS: usize,
     const HARQ_BITS: usize,
@@ -582,8 +583,13 @@ fn try_decode_at_ltf0_inner<
                 &mut scratch.fft,
             );
             if !OBSERVE && sym > 0 {
-                let (shift, cpe, slope_per_k) =
-                    estimate_pilots_phase(&scratch.fft, exp_y, eq, exp_ltf);
+                let (shift, cpe, slope_per_k) = accel.ofdm_estimate_pilots_phase(
+                    &scratch.fft,
+                    &eq.w,
+                    eq.w_shift,
+                    exp_y,
+                    exp_ltf,
+                );
                 accel.ofdm_eq_and_demap_symbol(
                     &scratch.fft,
                     &eq.w,

@@ -20,9 +20,9 @@ use esp32_sdr_fw::hal::spsc::{BurstRing, RingGateState};
 use sdr_core::dsp::BurstGateConfig;
 use sdr_core::{DspAccel, RxMeta};
 use sdr_link::{
-    FrameFlags, LinkFrame, LinkHeader, MAX_MSK_AIR_BYTES, MAX_WIRE_LEN, Mcs, MskModem, MskProfile,
-    MskScratch, OfdmModem, OfdmProfile, OfdmScratch, ROOT_ADDR, SackRxWindow, build_msk_air_bytes,
-    encode_frame_with,
+    DEFAULT_MSK_MAX_WIRE, FrameFlags, LinkFrame, LinkHeader, MAX_MSK_AIR_BYTES, MAX_WIRE_LEN, Mcs,
+    MskModem, MskProfile, MskScratch, OfdmModem, OfdmProfile, OfdmScratch, ROOT_ADDR, SackRxWindow,
+    build_msk_air_bytes, encode_frame_with,
 };
 use static_cell::ConstStaticCell;
 
@@ -43,7 +43,7 @@ const VIT_BITS: usize = 2_048;
 static RX_RING: BurstRing<RX_RING_WORDS, 16> = BurstRing::new();
 static OFDM_SCRATCH: ConstStaticCell<OfdmScratch<VIT_BITS>> =
     ConstStaticCell::new(OfdmScratch::new());
-static MSK_SCRATCH: ConstStaticCell<MskScratch<MSK_MAX_WORDS, 64>> =
+static MSK_SCRATCH: ConstStaticCell<MskScratch<MSK_MAX_WORDS, 0, DEFAULT_MSK_MAX_WIRE, 0>> =
     ConstStaticCell::new(MskScratch::new());
 static CORE1_STACK: ConstStaticCell<Stack<10_240>> = ConstStaticCell::new(Stack::new());
 
@@ -218,7 +218,7 @@ fn main() -> ! {
             let ofdm_scratch = OFDM_SCRATCH.take();
             let msk_scratch = MSK_SCRATCH.take();
             let ofdm_modem: OfdmModem<VIT_BITS> = OfdmModem;
-            let msk_modem: MskModem<MSK_MAX_WORDS, 64> = MskModem;
+            let msk_modem: MskModem<MSK_MAX_WORDS, 0, DEFAULT_MSK_MAX_WIRE, 0> = MskModem;
             let mut ofdm_prof = OfdmProfile::new(Mcs::Ofdm64Qam, NET_ID);
             ofdm_prof.key = Some(INSECURE_EXAMPLE_AES128_KEY);
             let mut msk4_prof = MskProfile::new(Mcs::Msk4m, NET_ID);

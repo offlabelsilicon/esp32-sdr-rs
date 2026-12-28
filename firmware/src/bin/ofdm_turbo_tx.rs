@@ -19,9 +19,8 @@ use esp32_sdr_fw::hal::spsc::BurstQueue;
 use sdr_core::dsp::BurstExtractor;
 use sdr_core::{DspAccel, RxMeta, TxStream};
 use sdr_link::{
-    FrameFlags, LinkFrame, LinkHeader, MAX_MSK_AIR_BYTES, MAX_PAYLOAD, MAX_WIRE_LEN, Mcs, MskModem,
-    MskProfile, MskScratch, OfdmModem, OfdmProfile, ROOT_ADDR, build_msk_air_bytes,
-    encode_frame_with,
+    DEFAULT_MSK_MAX_WIRE, FrameFlags, LinkFrame, LinkHeader, Mcs, MskModem, MskProfile, MskScratch,
+    OfdmModem, OfdmProfile, ROOT_ADDR, build_msk_air_bytes, encode_frame_with,
 };
 use static_cell::ConstStaticCell;
 
@@ -34,6 +33,8 @@ const SACK_BURST_WORDS: usize = 3_584;
 /// Explicit single-bank `OFDM-64QAM` benchmark payload (`226 B` -> `254 B` encrypted wire ->
 /// `11` data symbols + `7` preamble = `7,360` DAC words `<= MAX_DAC_WORDS = 10,240`).
 const TURBO_OFDM64_PAYLOAD: usize = 226;
+const TURBO_MAX_WIRE: usize = DEFAULT_MSK_MAX_WIRE;
+const TURBO_MAX_MSK_AIR: usize = TURBO_MAX_WIRE + 24;
 
 // `(MCS, payload_len, win_len, bursts, ifg_us)` — SACK wait timeouts derive from `Mcs::sack_timeout_ms`.
 // MSK-4M uses a short inter-frame gap matching Core 1's ~150 us demod turnaround; OFDM
@@ -48,7 +49,7 @@ const SWEEPS: &[(Mcs, usize, u8, u32, u64)] = &[
 static TX_DAC_Q: BurstQueue<MAX_DAC_WORDS, 2> = BurstQueue::new();
 static SACK_EX: ConstStaticCell<BurstExtractor<SACK_BURST_WORDS>> =
     ConstStaticCell::new(BurstExtractor::new());
-static SACK_MSK_SCRATCH: ConstStaticCell<MskScratch<SACK_BURST_WORDS, 64>> =
+static SACK_MSK_SCRATCH: ConstStaticCell<MskScratch<SACK_BURST_WORDS, 0, DEFAULT_MSK_MAX_WIRE, 0>> =
     ConstStaticCell::new(MskScratch::new());
 static CORE1_STACK: ConstStaticCell<Stack<20_480>> = ConstStaticCell::new(Stack::new());
 
@@ -82,9 +83,9 @@ fn main() -> ! {
         .start_app_core(CORE1_STACK.take(), move || {
             let ofdm_modem: OfdmModem<512> = OfdmModem;
             let mut last_job_seq: u32 = u32::MAX;
-            let mut wire = [0u8; MAX_WIRE_LEN];
-            let mut air = [0u8; MAX_MSK_AIR_BYTES];
-            let mut pay = [0u8; MAX_PAYLOAD];
+            let mut wire = [0u8; TURBO_MAX_WIRE];
+            let mut air = [0u8; TURBO_MAX_MSK_AIR];
+            let mut pay = [0u8; TURBO_OFDM64_PAYLOAD];
 
             loop {
                 let w1 = JOB_W1.load(Ordering::Acquire);
@@ -102,7 +103,7 @@ fn main() -> ! {
                 let w0 = JOB_W0.load(Ordering::Relaxed);
                 let base_seq = (w0 & 0xFFFF) as u16;
                 let mask = ((w0 >> 16) & 0xFFFF) as u16;
-                let pay_len = ((w1 & 0xFF) as usize).min(MAX_PAYLOAD);
+                let pay_len = ((w1 & 0xFF) as usize).min(TURBO_OFDM64_PAYLOAD);
                 let mcs = Mcs::from_u8(((w1 >> 8) & 0x07) as u8);
                 let epoch = TX_EPOCH.load(Ordering::Relaxed);
 
@@ -199,7 +200,7 @@ fn main() -> ! {
 
     let sack_ex = SACK_EX.take();
     let sack_msk_scratch = SACK_MSK_SCRATCH.take();
-    let sack_msk_modem: MskModem<SACK_BURST_WORDS, 64> = MskModem;
+    let sack_msk_modem: MskModem<SACK_BURST_WORDS, 0, DEFAULT_MSK_MAX_WIRE, 0> = MskModem;
     let warm_gate = MskProfile::new(Mcs::Msk2m, NET_ID).gate;
 
     ctx.radio.set_tx_wideband(true);
@@ -313,9 +314,9 @@ fn main() -> ! {
                         spec_active = true;
                     }
                 } else {
-                    let mut wire = [0u8; MAX_WIRE_LEN];
-                    let mut air = [0u8; MAX_MSK_AIR_BYTES];
-                    let mut pay = [0u8; MAX_PAYLOAD];
+                    let mut wire = [0u8; TURBO_MAX_WIRE];
+                    let mut air = [0u8; TURBO_MAX_MSK_AIR];
+                    let mut pay = [0u8; TURBO_OFDM64_PAYLOAD];
                     let mut msk_prof = MskProfile::new(mcs, NET_ID);
                     msk_prof.key = Some(INSECURE_EXAMPLE_AES128_KEY);
                     let (tx_sps, dphi) = msk_prof.tx_params();

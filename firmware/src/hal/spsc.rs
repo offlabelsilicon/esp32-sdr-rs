@@ -488,8 +488,19 @@ impl<'a, const CAP_WORDS: usize, const SLOTS: usize> BurstRingProducer<'a, CAP_W
             }
             0
         } else {
-            // SAFETY: `&mut self` guarantees exclusive producer ownership of `wr`.
-            unsafe { *self.ring.wr.get() }
+            // SAFETY: `head != tail` guarantees `descs[tail & MASK]` is valid; `&mut self` owns `wr`.
+            let oldest = unsafe { (*self.ring.descs[tail & (SLOTS - 1)].get()).0 };
+            let wr = unsafe { *self.ring.wr.get() };
+            // Zero-copy pre-wrap: if remaining tail runway is smaller than free head runway
+            // `[0..oldest)`, start directly at 0 so the burst never stalls or copies mid-capture!
+            if wr > oldest && oldest > CAP_WORDS.saturating_sub(wr) {
+                unsafe {
+                    *self.ring.wr.get() = 0;
+                }
+                0
+            } else {
+                wr
+            }
         };
         Some(RingBurstWriter {
             ring: self.ring,
@@ -566,6 +577,21 @@ impl<const CAP_WORDS: usize, const SLOTS: usize> RingBurstWriter<'_, CAP_WORDS, 
         let tail = self.ring.tail.load(Ordering::Acquire);
 
         let limit = if head == tail {
+            // Only relocate tiny partial bursts (<= 1,024 words = <= 4 KiB, < 6 us) so
+            // Core 0's 16 us DMA callback never overruns copying a huge burst.
+            let cur_end = self.start + self.len;
+            if cur_end + n > CAP_WORDS
+                && self.start > 0
+                && self.len <= 1_024
+                && self.len + n <= CAP_WORDS
+            {
+                // SAFETY: `head == tail` guarantees exclusive producer ownership of the full ring.
+                unsafe {
+                    let buf = &mut *self.ring.buf.get();
+                    buf.copy_within(self.start..cur_end, 0);
+                }
+                self.start = 0;
+            }
             CAP_WORDS
         } else {
             // SAFETY: `descs[tail & MASK]` was initialized before `head` was `Release`-stored.

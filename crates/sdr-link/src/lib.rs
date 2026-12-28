@@ -44,8 +44,8 @@ pub use link::{
     McsPolicy, SackRxWindow, SackTxWindow, ism_ch_to_khz, khz_to_ism_ch,
 };
 pub use msk::{
-    DEFAULT_MSK_BURST_WORDS, DEFAULT_MSK_VITERBI_BITS, MAX_MSK_AIR_BYTES, MskModem, MskProfile,
-    MskScratch, build_msk_air_bytes, sync_word_for_net,
+    DEFAULT_MSK_BURST_WORDS, DEFAULT_MSK_MAX_WIRE, DEFAULT_MSK_VITERBI_BITS, MAX_MSK_AIR_BYTES,
+    MskModem, MskProfile, MskScratch, build_msk_air_bytes, sync_word_for_net,
 };
 pub use ofdm::{
     DEFAULT_OFDM_MAX_WIRE, DEFAULT_OFDM_VITERBI_BITS, OFDM_CP, OFDM_DATA_CARRIERS, OFDM_N,

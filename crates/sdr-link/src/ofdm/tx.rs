@@ -1,6 +1,6 @@
 //! Streaming `40.0 MS/s` OFDM DAC modulator (`5x` linearly interpolated from `8.0 MS/s` IFFT).
 
-use sdr_core::{CodeRate, Complex32, DspAccel, Sample, ScalarDsp, TxChunk, TxStream};
+use sdr_core::{Complex32, DspAccel, Sample, ScalarDsp, TxChunk, TxStream};
 
 use crate::frame::{BASE_HDR_LEN, CRC_LEN, MAX_WIRE_LEN};
 
@@ -26,20 +26,6 @@ const CONV_G1: u8 = 0o133;
 const fn parity7(x: u8) -> u8 {
     (x.count_ones() & 1) as u8
 }
-
-/// Precomputed 128-entry `K=7` `(G0, G1)` lookup table (`(c0 << 1) | c1`) eliminating
-/// per-bit `count_ones` loops during convolutional TX encoding.
-const CONV_K7_LUT: [u8; 128] = {
-    let mut lut = [0u8; 128];
-    let mut s = 0usize;
-    while s < 128 {
-        let c0 = parity7((s as u8) & CONV_G0);
-        let c1 = parity7((s as u8) & CONV_G1);
-        lut[s] = (c0 << 1) | c1;
-        s += 1;
-    }
-    lut
-};
 
 /// Zero-allocation streaming `40.0 MS/s` DAC TX generator for `MCS 5..=7` OFDM frames.
 ///
@@ -141,108 +127,15 @@ impl<A: DspAccel> OfdmTxStream<A> {
             return st;
         }
         let stride = pick_interleave_stride(n_coded);
-        let mut dst_pos = 0usize;
-        let mut emit_coded = |bit: u8, inter_bits: &mut [u8; MAX_TX_CODED_BYTES]| {
-            if bit != 0 {
-                inter_bits[dst_pos >> 3] |= 1u8 << (dst_pos & 7);
-            }
-            dst_pos += stride;
-            if dst_pos >= n_coded {
-                dst_pos -= n_coded;
-            }
-        };
-
-        let mut lfsr: u16 = ((profile.net_id ^ 0x01FF) & 0x01FF).max(1);
-        let mut conv_reg = 0u8;
-        match rate {
-            CodeRate::R1_2 => {
-                for &raw_byte in wire_frame {
-                    let wb = raw_byte ^ ((lfsr & 0xFF) as u8);
-                    let lo4 = (lfsr ^ (lfsr >> 5)) & 0x0F;
-                    let hi4 = ((lfsr >> 4) ^ lo4) & 0x0F;
-                    lfsr = (lfsr >> 8) | (lo4 << 1) | (hi4 << 5);
-                    for bit in (0..8).rev() {
-                        conv_reg = ((conv_reg << 1) | ((wb >> bit) & 1)) & 0x7F;
-                        let pair = CONV_K7_LUT[usize::from(conv_reg)];
-                        emit_coded(pair >> 1, &mut st.inter_bits);
-                        emit_coded(pair & 1, &mut st.inter_bits);
-                    }
-                }
-                for _ in 0..6 {
-                    conv_reg = (conv_reg << 1) & 0x7F;
-                    let pair = CONV_K7_LUT[usize::from(conv_reg)];
-                    emit_coded(pair >> 1, &mut st.inter_bits);
-                    emit_coded(pair & 1, &mut st.inter_bits);
-                }
-            }
-            CodeRate::R2_3 => {
-                // Process 2 input bits at a time -> 3 punctured coded bits (pattern 11 10).
-                for &raw_byte in wire_frame {
-                    let wb = raw_byte ^ ((lfsr & 0xFF) as u8);
-                    let lo4 = (lfsr ^ (lfsr >> 5)) & 0x0F;
-                    let hi4 = ((lfsr >> 4) ^ lo4) & 0x0F;
-                    lfsr = (lfsr >> 8) | (lo4 << 1) | (hi4 << 5);
-                    for shift in [6u8, 4, 2, 0] {
-                        let b0 = (wb >> (shift + 1)) & 1;
-                        let b1 = (wb >> shift) & 1;
-                        conv_reg = ((conv_reg << 1) | b0) & 0x7F;
-                        let p0 = CONV_K7_LUT[usize::from(conv_reg)];
-                        emit_coded(p0 >> 1, &mut st.inter_bits);
-                        emit_coded(p0 & 1, &mut st.inter_bits);
-                        conv_reg = ((conv_reg << 1) | b1) & 0x7F;
-                        let p1 = CONV_K7_LUT[usize::from(conv_reg)];
-                        emit_coded(p1 >> 1, &mut st.inter_bits);
-                    }
-                }
-                for _ in 0..3 {
-                    conv_reg = (conv_reg << 1) & 0x7F;
-                    let p0 = CONV_K7_LUT[usize::from(conv_reg)];
-                    emit_coded(p0 >> 1, &mut st.inter_bits);
-                    emit_coded(p0 & 1, &mut st.inter_bits);
-                    conv_reg = (conv_reg << 1) & 0x7F;
-                    let p1 = CONV_K7_LUT[usize::from(conv_reg)];
-                    emit_coded(p1 >> 1, &mut st.inter_bits);
-                }
-            }
-            CodeRate::R3_4 => {
-                let mut step = 0usize;
-                for &raw_byte in wire_frame {
-                    let wb = raw_byte ^ ((lfsr & 0xFF) as u8);
-                    let lo4 = (lfsr ^ (lfsr >> 5)) & 0x0F;
-                    let hi4 = ((lfsr >> 4) ^ lo4) & 0x0F;
-                    lfsr = (lfsr >> 8) | (lo4 << 1) | (hi4 << 5);
-                    for bit in (0..8).rev() {
-                        conv_reg = ((conv_reg << 1) | ((wb >> bit) & 1)) & 0x7F;
-                        let pair = CONV_K7_LUT[usize::from(conv_reg)];
-                        match step % 3 {
-                            0 => {
-                                emit_coded(pair >> 1, &mut st.inter_bits);
-                                emit_coded(pair & 1, &mut st.inter_bits);
-                            }
-                            1 => emit_coded(pair >> 1, &mut st.inter_bits),
-                            _ => emit_coded(pair & 1, &mut st.inter_bits),
-                        }
-                        step += 1;
-                    }
-                }
-                for _ in 0..6 {
-                    conv_reg = (conv_reg << 1) & 0x7F;
-                    let pair = CONV_K7_LUT[usize::from(conv_reg)];
-                    match step % 3 {
-                        0 => {
-                            emit_coded(pair >> 1, &mut st.inter_bits);
-                            emit_coded(pair & 1, &mut st.inter_bits);
-                        }
-                        1 => emit_coded(pair >> 1, &mut st.inter_bits),
-                        _ => emit_coded(pair & 1, &mut st.inter_bits),
-                    }
-                    step += 1;
-                }
-            }
-        }
-        for i in 0..(n_coded - raw_bits) {
-            emit_coded(((i ^ (i >> 2) ^ 1) & 1) as u8, &mut st.inter_bits);
-        }
+        let used_bytes = n_coded.div_ceil(8);
+        accel.ofdm_encode_interleave(
+            wire_frame,
+            profile.net_id,
+            rate,
+            n_coded,
+            stride,
+            &mut st.inter_bits[..used_bytes],
+        );
 
         st.n_data_syms = n_data_syms;
         st.invalid = false;
@@ -363,6 +256,26 @@ impl<A: DspAccel> TxStream for OfdmTxStream<A> {
             }
 
             if self.sym_idx < total_syms {
+                if self.sym_idx >= PREAMBLE_SYMS
+                    && !self.sym_loaded
+                    && self.s_pos == 0
+                    && self.sub_pos == 0
+                    && out.len() - written >= OFDM_SYM * TX_OSR
+                {
+                    let data_sym = self.sym_idx - PREAMBLE_SYMS;
+                    let bit_base = data_sym * self.ofdm_mod.bits_per_sym();
+                    self.prev_samp = self.accel.ofdm_tx_data_sym_dac_iq10(
+                        &self.inter_bits,
+                        bit_base,
+                        self.ofdm_mod as u8,
+                        self.amp,
+                        self.prev_samp,
+                        &mut out[written..written + OFDM_SYM * TX_OSR],
+                    );
+                    self.sym_idx += 1;
+                    written += OFDM_SYM * TX_OSR;
+                    continue;
+                }
                 if !self.sym_loaded {
                     self.load_current_symbol();
                 }

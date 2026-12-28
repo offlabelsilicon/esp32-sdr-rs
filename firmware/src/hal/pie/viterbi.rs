@@ -30,10 +30,27 @@ fn viterbi_traceback_final(
 ) {
     let mut state = 0usize;
     let mut idx = hist_len;
+    // Skip trailing termination bits (`gstep >= data_bits`).
+    while idx > 0 && hist_start + idx > data_bits {
+        idx -= 1;
+        state = prev_state_32(survivors[idx], state);
+    }
+    // Emit full aligned bytes in register (1 memory store per 8 steps instead of 8 RMWs).
+    let mut byte_idx = (hist_start + idx) >> 3;
+    while idx >= 8 {
+        let mut b = 0u8;
+        for shift in 0..8u8 {
+            idx -= 1;
+            b |= ((state & 1) as u8) << shift;
+            state = prev_state_32(survivors[idx], state);
+        }
+        byte_idx -= 1;
+        out_bytes[byte_idx] = b;
+    }
     while idx > 0 {
         idx -= 1;
         let gstep = hist_start + idx;
-        if gstep < data_bits && (state & 1) != 0 {
+        if (state & 1) != 0 {
             out_bytes[gstep >> 3] |= 1u8 << (7 - (gstep & 7));
         }
         state = prev_state_32(survivors[idx], state);
@@ -41,7 +58,7 @@ fn viterbi_traceback_final(
 }
 
 /// 32-bit-word sliding-window traceback: converges `VITERBI_TB_DEPTH` steps from `best_state`
-/// then emits the oldest `hist_len - VITERBI_TB_DEPTH` bits into `out_bytes`.
+/// then emits the oldest `hist_len - VITERBI_TB_DEPTH` bits into `out_bytes` byte-at-a-time.
 #[esp_hal::ram]
 fn viterbi_traceback_window(
     survivors: &[u64; VITERBI_WIN_STEPS],
@@ -57,6 +74,22 @@ fn viterbi_traceback_window(
     while idx > emit_cnt {
         idx -= 1;
         state = prev_state_32(survivors[idx], state);
+    }
+    // `emit_cnt` (`192`) and `hist_start` are multiples of 8; when `hist_start + emit_cnt <= data_bits`,
+    // emit all 24 bytes in tight register-assembled stores with zero per-bit RMWs.
+    if hist_start.is_multiple_of(8) && idx.is_multiple_of(8) && hist_start + idx <= data_bits {
+        let mut byte_idx = (hist_start + idx) >> 3;
+        while idx >= 8 {
+            let mut b = 0u8;
+            for shift in 0..8u8 {
+                idx -= 1;
+                b |= ((state & 1) as u8) << shift;
+                state = prev_state_32(survivors[idx], state);
+            }
+            byte_idx -= 1;
+            out_bytes[byte_idx] = b;
+        }
+        return;
     }
     while idx > 0 {
         idx -= 1;
@@ -83,45 +116,44 @@ fn depuncture_chunk_i8(
     let sh_u32 = u32::from(sh);
     match rate {
         CodeRate::R1_2 => {
-            let src = &llrs[*in_pos..*in_pos + chunk * 2];
-            for (d, &s) in l_pairs[..chunk * 2].iter_mut().zip(src.iter()) {
-                *d = ((i32::from(s) + bias) >> sh_u32).clamp(-15, 15) as i8;
+            let n = chunk * 2;
+            let src = &llrs[*in_pos..*in_pos + n];
+            for (d, &s) in l_pairs[..n].iter_mut().zip(src.iter()) {
+                *d = (s >> sh).max(-15);
             }
-            *in_pos += chunk * 2;
+            *in_pos += n;
         }
         CodeRate::R2_3 => {
-            let mut local = 0usize;
             let pairs = chunk >> 1;
+            let src_n = pairs * 3;
+            let dst_n = pairs * 4;
+            let src = &llrs[*in_pos..*in_pos + src_n];
+            let dst = &mut l_pairs[..dst_n];
+            let (src_chunks, _) = src.as_chunks::<3>();
+            let (dst_chunks, _) = dst.as_chunks_mut::<4>();
             if sh == 0 {
-                for _ in 0..pairs {
-                    let dst_i = local << 1;
-                    l_pairs[dst_i] = llrs[*in_pos];
-                    l_pairs[dst_i + 1] = llrs[*in_pos + 1];
-                    l_pairs[dst_i + 2] = llrs[*in_pos + 2];
-                    l_pairs[dst_i + 3] = 0;
-                    *in_pos += 3;
-                    local += 2;
+                for (sc, dc) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+                    dc[0] = sc[0];
+                    dc[1] = sc[1];
+                    dc[2] = sc[2];
+                    dc[3] = 0;
                 }
             } else {
-                for _ in 0..pairs {
-                    let dst_i = local << 1;
-                    l_pairs[dst_i] =
-                        ((i32::from(llrs[*in_pos]) + bias) >> sh_u32).clamp(-15, 15) as i8;
-                    l_pairs[dst_i + 1] =
-                        ((i32::from(llrs[*in_pos + 1]) + bias) >> sh_u32).clamp(-15, 15) as i8;
-                    l_pairs[dst_i + 2] =
-                        ((i32::from(llrs[*in_pos + 2]) + bias) >> sh_u32).clamp(-15, 15) as i8;
-                    l_pairs[dst_i + 3] = 0;
-                    *in_pos += 3;
-                    local += 2;
+                for (sc, dc) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+                    dc[0] = (sc[0] >> sh).max(-15);
+                    dc[1] = (sc[1] >> sh).max(-15);
+                    dc[2] = (sc[2] >> sh).max(-15);
+                    dc[3] = 0;
                 }
             }
+            *in_pos += src_n;
+            let local = pairs << 1;
             if local < chunk {
                 let a = llrs[*in_pos];
                 let b = llrs[*in_pos + 1];
                 *in_pos += 2;
-                l_pairs[local << 1] = ((i32::from(a) + bias) >> sh_u32).clamp(-15, 15) as i8;
-                l_pairs[(local << 1) | 1] = ((i32::from(b) + bias) >> sh_u32).clamp(-15, 15) as i8;
+                l_pairs[local << 1] = (a >> sh).max(-15);
+                l_pairs[(local << 1) | 1] = (b >> sh).max(-15);
             }
         }
         CodeRate::R3_4 => {
@@ -304,11 +336,14 @@ pub fn viterbi_decode_soft_pie_i8(
     out_bytes[..data_bytes].fill(0);
 
     let mut max_abs = 0u8;
-    for &v in &llrs[..expected_llrs] {
-        let a = v.unsigned_abs();
-        if a > max_abs {
-            max_abs = a;
-        }
+    let (chunks4, rem) = llrs[..expected_llrs].as_chunks::<4>();
+    for c in chunks4 {
+        let m0 = c[0].unsigned_abs().max(c[1].unsigned_abs());
+        let m1 = c[2].unsigned_abs().max(c[3].unsigned_abs());
+        max_abs = max_abs.max(m0.max(m1));
+    }
+    for &v in rem {
+        max_abs = max_abs.max(v.unsigned_abs());
     }
     let sh: u8 = if max_abs <= 15 {
         0

@@ -153,22 +153,28 @@ impl MskProfile {
 /// Caller-owned static scratch for zero-heap [`MskModem`] demodulation.
 ///
 /// Parameterized by `MAX_FM` (burst sample capacity), `MAX_VITERBI_BITS` (LLR pair
-/// capacity for `MCS 2` FEC), and `MAX_WIRE` (max wire frame bytes up to [`MAX_WIRE_LEN`])
-/// so each board profile controls its exact `.bss` footprint.
+/// capacity for `MCS 2` FEC; `0` for uncoded-only receivers), `MAX_WIRE` (max wire
+/// frame bytes up to [`MAX_WIRE_LEN`]), and `VITERBI_SLOTS` (`1` for FEC receivers,
+/// `0` to omit the `2 KiB` [`ViterbiScratch`] on uncoded-only receivers).
 pub struct MskScratch<
     const MAX_FM: usize = DEFAULT_MSK_BURST_WORDS,
     const MAX_VITERBI_BITS: usize = DEFAULT_MSK_VITERBI_BITS,
     const MAX_WIRE: usize = DEFAULT_MSK_MAX_WIRE,
+    const VITERBI_SLOTS: usize = 1,
 > {
     fm: [i16; MAX_FM],
     bits: [u8; MAX_BITS],
     llrs: [[i8; 2]; MAX_VITERBI_BITS],
     wire: [u8; MAX_WIRE],
-    viterbi: ViterbiScratch,
+    viterbi: [ViterbiScratch; VITERBI_SLOTS],
 }
 
-impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize, const MAX_WIRE: usize>
-    MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>
+impl<
+    const MAX_FM: usize,
+    const MAX_VITERBI_BITS: usize,
+    const MAX_WIRE: usize,
+    const VITERBI_SLOTS: usize,
+> MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE, VITERBI_SLOTS>
 {
     /// Creates zero-initialized scratch suitable for a `static` / `ConstStaticCell` (`.bss`).
     #[must_use]
@@ -179,13 +185,17 @@ impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize, const MAX_WIRE: usize>
             bits: [0; MAX_BITS],
             llrs: [[0; 2]; MAX_VITERBI_BITS],
             wire: [0; MAX_WIRE],
-            viterbi: ViterbiScratch::new(),
+            viterbi: [const { ViterbiScratch::new() }; VITERBI_SLOTS],
         }
     }
 }
 
-impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize, const MAX_WIRE: usize> Default
-    for MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>
+impl<
+    const MAX_FM: usize,
+    const MAX_VITERBI_BITS: usize,
+    const MAX_WIRE: usize,
+    const VITERBI_SLOTS: usize,
+> Default for MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE, VITERBI_SLOTS>
 {
     fn default() -> Self {
         Self::new()
@@ -390,6 +400,7 @@ pub struct MskModem<
     const MAX_FM: usize = DEFAULT_MSK_BURST_WORDS,
     const MAX_VITERBI_BITS: usize = DEFAULT_MSK_VITERBI_BITS,
     const MAX_WIRE: usize = DEFAULT_MSK_MAX_WIRE,
+    const VITERBI_SLOTS: usize = 1,
 >;
 
 /// Per-phase demodulation parameters shared by `MSK-4M` and `MSK-1M/2M` helpers.
@@ -403,88 +414,12 @@ struct PhaseCtx {
     sync: u32,
 }
 
-/// DC-removed boxcar decimation + 3-tap `[1, 2, 1]` complex I/Q pre-discriminator
-/// low-pass filter + quadrature cross-product FM demodulator for `MSK-1M` (`decim = 4`)
-/// and `MSK-2M` (`decim = 2`).
-///
-/// Suppressing out-of-band noise in the complex baseband *before* the nonlinear FM
-/// cross-product delays the FM threshold cliff by ~3–4 dB with zero extra SRAM.
-fn fm_demod_quad_lpf3_iq10(words: &[u32], decim: usize, fm_out: &mut [i16]) -> usize {
-    if decim == 0 {
-        return 0;
-    }
-    let max_in = fm_out.len().saturating_add(3).saturating_mul(decim);
-    let n = words.len().min(max_in);
-    let nf = n / decim;
-    if nf < 64 {
-        return 0;
-    }
-
-    let step = (n >> 6).max(1);
-    let mut sum_i = 0i32;
-    let mut sum_q = 0i32;
-    let mut peak_abs = 1i32;
-    let mut cnt = 0usize;
-    let mut idx = 0usize;
-    while cnt < 64 && idx < n {
-        let s = Sample::from_esp_iq10(words[idx]);
-        let re = i32::from(s.re);
-        let im = i32::from(s.im);
-        sum_i += re;
-        sum_q += im;
-        peak_abs = peak_abs.max(re.abs().max(im.abs()));
-        idx += step;
-        cnt += 1;
-    }
-    let d_i32 = decim as i32;
-    let dc_re = (sum_i / (cnt.max(1) as i32)) * d_i32;
-    let dc_im = (sum_q / (cnt.max(1) as i32)) * d_i32;
-
-    let max_b = (peak_abs * d_i32).max(1);
-    let mut sh = 0u32;
-    let mut p = i64::from(max_b) * i64::from(max_b);
-    while p > 2_048 && sh < 28 {
-        p >>= 1;
-        sh += 1;
-    }
-
-    let mut b2_i = 0i32;
-    let mut b2_q = 0i32;
-    let mut b1_i = 0i32;
-    let mut b1_q = 0i32;
-    let mut prev_re = 0i32;
-    let mut prev_im = 0i32;
-    let mut fm_n = 0usize;
-
-    for (k, chunk) in words[..nf * decim].chunks_exact(decim).enumerate() {
-        let mut bi = -dc_re;
-        let mut bq = -dc_im;
-        for &w in chunk {
-            let s = Sample::from_esp_iq10(w);
-            bi += i32::from(s.re);
-            bq += i32::from(s.im);
-        }
-        if k >= 2 {
-            let filt_re = (b2_i + (b1_i << 1) + bi) >> 2;
-            let filt_im = (b2_q + (b1_q << 1) + bq) >> 2;
-            if k >= 3 && fm_n < fm_out.len() {
-                let cross = filt_im * prev_re - filt_re * prev_im;
-                fm_out[fm_n] = (cross >> sh).clamp(-4096, 4096) as i16;
-                fm_n += 1;
-            }
-            prev_re = filt_re;
-            prev_im = filt_im;
-        }
-        b2_i = b1_i;
-        b2_q = b1_q;
-        b1_i = bi;
-        b1_q = bq;
-    }
-    fm_n
-}
-
-impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize, const MAX_WIRE: usize>
-    MskModem<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>
+impl<
+    const MAX_FM: usize,
+    const MAX_VITERBI_BITS: usize,
+    const MAX_WIRE: usize,
+    const VITERBI_SLOTS: usize,
+> MskModem<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE, VITERBI_SLOTS>
 {
     /// Single-pass 3-tap matched-filter `MSK-4M` demodulator supporting back-to-back
     /// A-MPDU frame aggregation within one RF burst.
@@ -493,7 +428,7 @@ impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize, const MAX_WIRE: usize>
         profile: MskProfile,
         words: &[u32],
         ctx: PhaseCtx,
-        scratch: &mut MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>,
+        scratch: &mut MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE, VITERBI_SLOTS>,
         on_frame: &mut impl FnMut(&LinkFrame, RxMeta),
     ) -> usize {
         let nb_total = ctx.fm_n.saturating_sub(ctx.ph).div_ceil(4).min(MAX_BITS);
@@ -576,7 +511,7 @@ impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize, const MAX_WIRE: usize>
         pos: usize,
         nb_total: usize,
         inv: u8,
-        scratch: &mut MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>,
+        scratch: &mut MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE, VITERBI_SLOTS>,
     ) -> Option<usize> {
         if pos + 80 > nb_total {
             return None;
@@ -611,12 +546,13 @@ impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize, const MAX_WIRE: usize>
             let dist = (mf - thr4) * pol;
             *slot = ((dist * 64) / scale4).clamp(-127, 127) as i8;
         }
+        let viterbi = scratch.viterbi.first_mut()?;
         accel
             .viterbi_decode_soft(
                 &llrs[..coded_bits],
                 CodeRate::R1_2,
                 wlen,
-                &mut scratch.viterbi,
+                viterbi,
                 &mut scratch.wire[..wlen],
             )
             .filter(|&n| n == wlen)
@@ -628,7 +564,7 @@ impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize, const MAX_WIRE: usize>
         profile: MskProfile,
         words: &[u32],
         ctx: PhaseCtx,
-        scratch: &mut MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>,
+        scratch: &mut MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE, VITERBI_SLOTS>,
         on_frame: &mut impl FnMut(&LinkFrame, RxMeta),
     ) -> usize {
         let nb_total = ctx.fm_n.saturating_sub(ctx.ph).div_ceil(4).min(MAX_BITS);
@@ -742,7 +678,7 @@ impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize, const MAX_WIRE: usize>
         accel: A,
         profile: MskProfile,
         words: &[u32],
-        scratch: &mut MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>,
+        scratch: &mut MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE, VITERBI_SLOTS>,
         on_frame: impl FnMut(&LinkFrame, RxMeta),
     ) -> usize {
         Self::demod_burst_iq10_rate_with(accel, profile, words, profile.decim(), scratch, on_frame)
@@ -759,7 +695,7 @@ impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize, const MAX_WIRE: usize>
         accel: A,
         profile: MskProfile,
         words: &[u32],
-        scratch: &mut MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>,
+        scratch: &mut MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE, VITERBI_SLOTS>,
         on_frame: impl FnMut(&LinkFrame, RxMeta),
     ) -> usize {
         Self::demod_burst_iq10_rate_with(accel, profile, words, 1, scratch, on_frame)
@@ -770,14 +706,10 @@ impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize, const MAX_WIRE: usize>
         profile: MskProfile,
         words: &[u32],
         decim: usize,
-        scratch: &mut MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>,
+        scratch: &mut MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE, VITERBI_SLOTS>,
         mut on_frame: impl FnMut(&LinkFrame, RxMeta),
     ) -> usize {
-        let fm_n = if profile.mcs == Mcs::Msk4m {
-            accel.fm_demod_quad_iq10(words, decim, &mut scratch.fm)
-        } else {
-            fm_demod_quad_lpf3_iq10(words, decim, &mut scratch.fm)
-        };
+        let fm_n = accel.fm_demod_quad_lpf3_iq10(words, decim, &mut scratch.fm);
         if fm_n < 160 {
             return 0;
         }
@@ -827,11 +759,15 @@ impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize, const MAX_WIRE: usize>
     }
 }
 
-impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize, const MAX_WIRE: usize> BurstRxModem
-    for MskModem<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>
+impl<
+    const MAX_FM: usize,
+    const MAX_VITERBI_BITS: usize,
+    const MAX_WIRE: usize,
+    const VITERBI_SLOTS: usize,
+> BurstRxModem for MskModem<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE, VITERBI_SLOTS>
 {
     type Profile = MskProfile;
-    type Scratch = MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>;
+    type Scratch = MskScratch<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE, VITERBI_SLOTS>;
     type Frame = LinkFrame;
 
     #[inline]
@@ -851,8 +787,12 @@ impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize, const MAX_WIRE: usize> 
     }
 }
 
-impl<const MAX_FM: usize, const MAX_VITERBI_BITS: usize, const MAX_WIRE: usize> TxModem
-    for MskModem<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE>
+impl<
+    const MAX_FM: usize,
+    const MAX_VITERBI_BITS: usize,
+    const MAX_WIRE: usize,
+    const VITERBI_SLOTS: usize,
+> TxModem for MskModem<MAX_FM, MAX_VITERBI_BITS, MAX_WIRE, VITERBI_SLOTS>
 {
     type Profile = MskProfile;
     type TxFrame<'a> = &'a [u8];

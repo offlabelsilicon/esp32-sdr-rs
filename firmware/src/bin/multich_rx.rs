@@ -23,7 +23,7 @@ use sdr_ble::{BleModem, BleProfile, BleScratch, CH_ADV_39};
 use sdr_cc2510::{Cc2510Profile, Cc2510Scratch, DEFAULT_SYNC16, demod_iq10_window_with};
 use sdr_core::dsp::{BurstExtractor, BurstGateConfig};
 use sdr_core::{DdcChannel, Sample, StreamingRxModem, channel_band_peak_64, spectral_router_64};
-use sdr_link::{Mcs, MskModem, MskProfile, MskScratch, ROOT_ADDR};
+use sdr_link::{DEFAULT_MSK_MAX_WIRE, Mcs, MskModem, MskProfile, MskScratch, ROOT_ADDR};
 use sdr_zigbee::{ZigbeeModem, ZigbeeProfile, ZigbeeRxState};
 use static_cell::ConstStaticCell;
 
@@ -36,7 +36,7 @@ static WB_EX: ConstStaticCell<BurstExtractor<MAX_WB_WORDS>> =
     ConstStaticCell::new(BurstExtractor::new());
 static DDC_BUF: ConstStaticCell<[u32; MAX_WB_WORDS]> = ConstStaticCell::new([0; MAX_WB_WORDS]);
 static CC_SCRATCH: ConstStaticCell<Cc2510Scratch> = ConstStaticCell::new(Cc2510Scratch::new());
-static MSK_SCRATCH: ConstStaticCell<MskScratch<MAX_WB_WORDS, 64>> =
+static MSK_SCRATCH: ConstStaticCell<MskScratch<MAX_WB_WORDS, 0, DEFAULT_MSK_MAX_WIRE, 0>> =
     ConstStaticCell::new(MskScratch::new());
 static BLE_SCRATCH: ConstStaticCell<BleScratch<MAX_WB_WORDS>> =
     ConstStaticCell::new(BleScratch::new());
@@ -185,7 +185,7 @@ fn main() -> ! {
             let mut ddc_link = DdcChannel::new(1_000, 16_000_000);
             let mut ddc_ble = DdcChannel::new(5_000, 16_000_000);
 
-            let msk_modem: MskModem<MAX_WB_WORDS, 64> = MskModem;
+            let msk_modem: MskModem<MAX_WB_WORDS, 0, DEFAULT_MSK_MAX_WIRE, 0> = MskModem;
             let mut msk_prof = MskProfile::new(Mcs::Msk2m, NET_ID);
             msk_prof.key = Some(INSECURE_EXAMPLE_AES128_KEY);
             let ble_modem: BleModem<MAX_WB_WORDS> = BleModem;

@@ -62,9 +62,9 @@ const TX_SLOTS: usize = 8;
 /// Zero-copy RF burst ring depth (`16,384` words = `64 KiB` on UART/JTAG with >2 KiB BSS margin;
 /// `15,360` words = `60 KiB` when `bridge-usb-otg` reserves 9 KiB for USB-OTG CDC-ACM rings).
 #[cfg(not(feature = "bridge-usb-otg"))]
-const RX_RING_WORDS: usize = 16_384;
-#[cfg(feature = "bridge-usb-otg")]
 const RX_RING_WORDS: usize = 15_360;
+#[cfg(feature = "bridge-usb-otg")]
+const RX_RING_WORDS: usize = 14_336;
 const RX_RING_SLOTS: usize = 8;
 
 /// OFDM LLR capacity (`5,472` pairs = `57` symbols x `96` pairs/sym -> full `680 B` @ `16-QAM R1/2`).
@@ -88,7 +88,7 @@ const _: () = {
 /// MSK burst FM capacity (`8,192` samples = `512 us` @ `4 sps` `MSK-4M`, `1,024 us` `MSK-2M`,
 /// `2,048 us` `MSK-1M-FEC`) and FEC LLR capacity (`1,040` pairs = `128 B` `MSK-1M-FEC`).
 /// Overlaps `OfdmScratch` inside `SharedModemScratch`.
-const MSK_FM_WORDS: usize = 8_192;
+const MSK_FM_WORDS: usize = 7_680;
 const MSK_VIT_BITS: usize = 1_040;
 
 const _: () = {
@@ -246,6 +246,7 @@ static CORE1_STACK: ConstStaticCell<Stack<10_240>> = ConstStaticCell::new(Stack:
 static CCA_BUSY: AtomicBool = AtomicBool::new(false);
 static RADIO_DONE_SEQ: AtomicU32 = AtomicU32::new(0);
 static RX_OVERRUNS: AtomicU32 = AtomicU32::new(0);
+static RX_RING_DROPS: AtomicU32 = AtomicU32::new(0);
 static SERIAL_RX_DROPS: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "bridge-usb-otg")]
 static OTG_RX_DROPS: AtomicU32 = AtomicU32::new(0);
@@ -555,6 +556,7 @@ fn make_modem_telemetry(
         anchor_fallbacks: t.anchor_fallbacks,
         csma_defers: t.csma_defers,
         rx_overruns: RX_OVERRUNS.load(Ordering::Relaxed),
+        rx_ring_drops: RX_RING_DROPS.load(Ordering::Relaxed),
         harq_combines,
         host_tx_accepted,
         serial_rx_drops: SERIAL_RX_DROPS
@@ -785,13 +787,15 @@ fn main() -> ! {
 
                 // 2. Consume one zero-copy RF burst from Core 0 and feed into LinkSession.
                 let cur_mcs = session.current_mcs();
-                let now_us = t_boot.elapsed().as_micros();
                 let _ = burst_cons.try_consume(|words, _| {
                     let mut handle = |frame: &LinkFrame, meta: RxMeta| {
+                        // Timestamp AFTER demodulation finishes so `rx_sack_flush_us` and
+                        // `last_rtt_us` reflect actual post-demod time (not 8 ms earlier!).
+                        let rx_now_us = t_boot.elapsed().as_micros();
                         let mcs_now = session.current_mcs().as_u8();
                         let max_pay = session.active_max_payload() as u16;
                         let creds = session.tx_credits() as u8;
-                        session.on_rx_frame(frame, meta, now_us, |pay, m| {
+                        session.on_rx_frame(frame, meta, rx_now_us, |pay, m| {
                             if pay.len() <= MAX_WIRE {
                                 let _ = push_dev_event(
                                     &mut dev_prod,
@@ -941,11 +945,11 @@ fn main() -> ! {
         ctx.radio.stream_gapless(256, |raw, ovr| {
             let prev_qd = q_drops;
             gate.push_chunk(raw, gate_cfg, &mut burst_prod, &mut q_drops, configured);
-            if ovr || q_drops != prev_qd {
-                RX_OVERRUNS.fetch_add(
-                    u32::from(ovr) + q_drops.wrapping_sub(prev_qd),
-                    Ordering::Relaxed,
-                );
+            if ovr {
+                RX_OVERRUNS.fetch_add(1, Ordering::Relaxed);
+            }
+            if q_drops != prev_qd {
+                RX_RING_DROPS.fetch_add(q_drops.wrapping_sub(prev_qd), Ordering::Relaxed);
             }
             CCA_BUSY.store(gate.is_channel_busy(), Ordering::Relaxed);
             host_io.pump(&mut serial, &mut host_prod, &mut dev_cons);
@@ -974,6 +978,7 @@ fn main() -> ! {
                     }
                     q_drops = 0;
                     RX_OVERRUNS.store(0, Ordering::Relaxed);
+                    RX_RING_DROPS.store(0, Ordering::Relaxed);
                     gate.reset_all();
                     configured = true;
                 }

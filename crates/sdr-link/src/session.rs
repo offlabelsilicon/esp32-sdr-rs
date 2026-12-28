@@ -1033,11 +1033,14 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
         } else {
             1
         };
-        // On dual-core targets, Core 1 drains compact 405 us MSK-4M bursts faster than Core 0
-        // transmits them (~0.95 ms demod < ~1.20 ms TX), so the streaming RX ring never
-        // accumulates back-to-back MSK-4M bursts; keep static ring bounding for longer tiers.
+        // On dual-core targets, compact bursts (`MSK-4M` <= 405 us and `OFDM-64QAM` <= 360 us,
+        // both fitting 2x inside `RX_RING`) stream seamlessly across 4..=8-frame SACK windows
+        // because `MSK-4M` demod < TX and `OFDM-64QAM` is paced by `derived_ifg_us` to Core 1's
+        // live demodulation cadence. Keep static ring bounding for long 640-800 us tiers
+        // (`OFDM-16QAM`, `OFDM-QPSK`, `MSK-2M`, `MSK-1M-FEC`) where a single burst exceeds half
+        // the RX ring.
         let bound_ring = self.cfg.rx_burst_cap_words > 0
-            && !(self.cfg.dual_core_rx && matches!(cur_mcs, Mcs::Msk4m));
+            && !(self.cfg.dual_core_rx && matches!(cur_mcs, Mcs::Msk4m | Mcs::Ofdm64Qam));
         let mut eligible = 0usize;
         let mut acc_ring_words = 0usize;
         while eligible < self.tx_count && eligible < sack_cap {
@@ -1435,12 +1438,16 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
             return self.cfg.burst_ifg_us;
         }
         if self.cfg.dual_core_rx {
-            // Dual-core receiver captures continuously into `BurstRing`; keep clean burst-gate
-            // separation while matching Core 1's turnaround cadence.
+            // Dual-core receiver captures continuously into `BurstRing`: pace multi-frame
+            // OFDM SACK bursts to Core 1's real-time demodulation cadence (`rx_demod - tx_mod`)
+            // so 4..=8-frame TXOPs stream at ~95% Core 1 duty cycle with zero RX ring overflow.
             let air = mcs.frame_airtime_us(BASE_HDR_LEN + 14 + payload_len);
+            let p = payload_len as u32;
             match mcs {
-                Mcs::Ofdm64Qam | Mcs::Ofdm16Qam | Mcs::OfdmQpsk => 220,
-                Mcs::Msk4m | Mcs::Msk2m => 180,
+                Mcs::Ofdm64Qam => 1_800 + p.saturating_mul(5),
+                Mcs::Ofdm16Qam | Mcs::OfdmQpsk => 1_800 + p.saturating_mul(3),
+                Mcs::Msk4m => 360,
+                Mcs::Msk2m => 180,
                 Mcs::Msk1mFec => 400u32.max(air / 2),
                 Mcs::CssSf7 | Mcs::CssSf8 => 1_000,
             }
@@ -1478,7 +1485,7 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
         let p = pay as u32;
         let frame_proc_us: u32 = if self.cfg.dual_core_rx {
             match mcs {
-                Mcs::Ofdm64Qam | Mcs::Ofdm16Qam | Mcs::OfdmQpsk => 2_500 + p.saturating_mul(6),
+                Mcs::Ofdm64Qam | Mcs::Ofdm16Qam | Mcs::OfdmQpsk => 2_800 + p.saturating_mul(11),
                 Mcs::Msk4m => 1_000 + p.saturating_mul(4),
                 Mcs::Msk2m => 1_200 + p.saturating_mul(6),
                 Mcs::Msk1mFec => 1_800 + p.saturating_mul(12),
@@ -1743,17 +1750,38 @@ mod tests {
         if cfg!(feature = "crypto-ccm") {
             cfg.link.key = Some(LinkKey::new([0x42; 16]));
         }
-        let mut s: LinkSession<680, 4> = LinkSession::new(cfg);
-        let max_pay = s.active_max_payload();
+        // Dual-core OFDM-64QAM streams up to `sack_cap` because `derived_ifg_us` paces TX to RX demod.
+        let mut s_dual: LinkSession<680, 4> = LinkSession::new(cfg);
+        let max_pay = s_dual.active_max_payload();
         assert!(max_pay >= 646);
         let big = [0xAAu8; 680];
         for _ in 0..4 {
+            s_dual.enqueue_tx(&big[..max_pay]).expect("enqueue big");
+        }
+        assert_eq!(s_dual.count_eligible_burst(max_pay, 4), 4);
+
+        // Single-core RX strictly bounds OFDM-64QAM to 2 full-MTU bursts in 14,080 words.
+        cfg.dual_core_rx = false;
+        let mut s: LinkSession<680, 4> = LinkSession::new(cfg);
+        for _ in 0..4 {
             s.enqueue_tx(&big[..max_pay]).expect("enqueue big");
         }
-        // Two full-MTU OFDM-64QAM bursts fit in 14,080 words; a third must be refused.
         assert_eq!(s.count_eligible_burst(max_pay, 4), 2);
 
-        // Four small 64 B bursts easily fit in 14,080 words.
+        // Dual-core OFDM-16QAM (640 us bursts > half the ring) stays strictly ring-bounded.
+        cfg.dual_core_rx = true;
+        cfg.link.mcs_policy = McsPolicy::Fixed(Mcs::Ofdm16Qam);
+        cfg.initial_mcs = Mcs::Ofdm16Qam;
+        let mut s16: LinkSession<680, 4> = LinkSession::new(cfg);
+        for _ in 0..4 {
+            s16.enqueue_tx(&big[..max_pay]).expect("enqueue big 16qam");
+        }
+        assert_eq!(s16.count_eligible_burst(max_pay, 4), 1);
+
+        // Four small 64 B OFDM-64QAM bursts easily fit in 14,080 words even on single-core RX.
+        cfg.dual_core_rx = false;
+        cfg.link.mcs_policy = McsPolicy::Fixed(Mcs::Ofdm64Qam);
+        cfg.initial_mcs = Mcs::Ofdm64Qam;
         s.reset(cfg);
         let small = [0x55u8; 64];
         for _ in 0..4 {

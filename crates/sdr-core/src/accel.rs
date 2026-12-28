@@ -246,6 +246,83 @@ pub trait DspAccel: Copy {
         crate::dsp::fm_demod_quad_iq10(words, decim, fm_out)
     }
 
+    /// DC-removed boxcar decimation + 3-tap `[1, 2, 1]` complex I/Q pre-discriminator
+    /// low-pass filter + quadrature cross-product FM discriminator on packed `iq10` words.
+    /// Delays the FM click threshold by ~3–4 dB across `MSK-1M/2M/4M` (IRAM on `ESP32-S3`).
+    #[inline]
+    fn fm_demod_quad_lpf3_iq10(self, words: &[u32], decim: usize, fm_out: &mut [i16]) -> usize {
+        if decim == 0 {
+            return 0;
+        }
+        let max_in = fm_out.len().saturating_add(3).saturating_mul(decim);
+        let n = words.len().min(max_in);
+        let nf = n / decim;
+        if nf < 64 {
+            return 0;
+        }
+        let step = (n >> 6).max(1);
+        let mut sum_i = 0i32;
+        let mut sum_q = 0i32;
+        let mut peak_abs = 1i32;
+        let mut cnt = 0usize;
+        let mut idx = 0usize;
+        while cnt < 64 && idx < n {
+            let s = Sample::from_esp_iq10(words[idx]);
+            let re = i32::from(s.re);
+            let im = i32::from(s.im);
+            sum_i += re;
+            sum_q += im;
+            peak_abs = peak_abs.max(re.abs().max(im.abs()));
+            idx += step;
+            cnt += 1;
+        }
+        let d_i32 = decim as i32;
+        let dc_re = (sum_i / (cnt.max(1) as i32)) * d_i32;
+        let dc_im = (sum_q / (cnt.max(1) as i32)) * d_i32;
+
+        let max_b = (peak_abs * d_i32).max(1);
+        let mut sh = 0u32;
+        let mut p = i64::from(max_b) * i64::from(max_b);
+        while p > 2_048 && sh < 28 {
+            p >>= 1;
+            sh += 1;
+        }
+
+        let mut b2_i = 0i32;
+        let mut b2_q = 0i32;
+        let mut b1_i = 0i32;
+        let mut b1_q = 0i32;
+        let mut prev_re = 0i32;
+        let mut prev_im = 0i32;
+        let mut fm_n = 0usize;
+
+        for (k, chunk) in words[..nf * decim].chunks_exact(decim).enumerate() {
+            let mut bi = -dc_re;
+            let mut bq = -dc_im;
+            for &w in chunk {
+                let s = Sample::from_esp_iq10(w);
+                bi += i32::from(s.re);
+                bq += i32::from(s.im);
+            }
+            if k >= 2 {
+                let filt_re = (b2_i + (b1_i << 1) + bi) >> 2;
+                let filt_im = (b2_q + (b1_q << 1) + bq) >> 2;
+                if k >= 3 && fm_n < fm_out.len() {
+                    let cross = filt_im * prev_re - filt_re * prev_im;
+                    fm_out[fm_n] = (cross >> sh).clamp(-4096, 4096) as i16;
+                    fm_n += 1;
+                }
+                prev_re = filt_re;
+                prev_im = filt_im;
+            }
+            b2_i = b1_i;
+            b2_q = b1_q;
+            b1_i = bi;
+            b1_q = bq;
+        }
+        fm_n
+    }
+
     /// Adaptive p5/p95 midpoint FM slicer threshold in Q12 (outlier-immune CFO tracker).
     /// Runs strided in IRAM on `ESP32-S3` (`~5 us` vs `~70 us` Flash histogram).
     #[inline]
@@ -266,6 +343,353 @@ pub trait DspAccel: Copy {
         out: &mut [u32],
     ) -> usize {
         crate::dsp::modulate_2fsk_bytes_dac_iq10(bytes, sps, dphi, amp, out)
+    }
+
+    /// Streams `net_id`-seeded PN9 whitening + `K = 7` convolutional encoding + coprime
+    /// bit-packed interleaving directly into `inter_bits` (IRAM-resident on `ESP32-S3`).
+    #[allow(clippy::too_many_lines)]
+    #[inline]
+    fn ofdm_encode_interleave(
+        self,
+        wire_frame: &[u8],
+        net_id: u16,
+        rate: CodeRate,
+        n_coded: usize,
+        stride: usize,
+        inter_bits: &mut [u8],
+    ) {
+        const CONV_K7_LUT: [u8; 128] = {
+            let mut lut = [0u8; 128];
+            let mut s = 0usize;
+            while s < 128 {
+                let c0 = (((s as u8) & 0o171).count_ones() & 1) as u8;
+                let c1 = (((s as u8) & 0o133).count_ones() & 1) as u8;
+                lut[s] = (c0 << 1) | c1;
+                s += 1;
+            }
+            lut
+        };
+        let mut dst_pos = 0usize;
+        let mut emit = |bit: u8, dst: &mut [u8]| {
+            if bit != 0 {
+                dst[dst_pos >> 3] |= 1u8 << (dst_pos & 7);
+            }
+            dst_pos += stride;
+            if dst_pos >= n_coded {
+                dst_pos -= n_coded;
+            }
+        };
+        let mut lfsr: u16 = ((net_id ^ 0x01FF) & 0x01FF).max(1);
+        let mut conv_reg = 0u8;
+        match rate {
+            CodeRate::R1_2 => {
+                for &raw_byte in wire_frame {
+                    let wb = raw_byte ^ ((lfsr & 0xFF) as u8);
+                    let lo4 = (lfsr ^ (lfsr >> 5)) & 0x0F;
+                    let hi4 = ((lfsr >> 4) ^ lo4) & 0x0F;
+                    lfsr = (lfsr >> 8) | (lo4 << 1) | (hi4 << 5);
+                    for bit in (0..8).rev() {
+                        conv_reg = ((conv_reg << 1) | ((wb >> bit) & 1)) & 0x7F;
+                        let pair = CONV_K7_LUT[usize::from(conv_reg)];
+                        emit(pair >> 1, inter_bits);
+                        emit(pair & 1, inter_bits);
+                    }
+                }
+                for _ in 0..6 {
+                    conv_reg = (conv_reg << 1) & 0x7F;
+                    let pair = CONV_K7_LUT[usize::from(conv_reg)];
+                    emit(pair >> 1, inter_bits);
+                    emit(pair & 1, inter_bits);
+                }
+            }
+            CodeRate::R2_3 => {
+                for &raw_byte in wire_frame {
+                    let wb = raw_byte ^ ((lfsr & 0xFF) as u8);
+                    let lo4 = (lfsr ^ (lfsr >> 5)) & 0x0F;
+                    let hi4 = ((lfsr >> 4) ^ lo4) & 0x0F;
+                    lfsr = (lfsr >> 8) | (lo4 << 1) | (hi4 << 5);
+                    for shift in [6u8, 4, 2, 0] {
+                        let b0 = (wb >> (shift + 1)) & 1;
+                        let b1 = (wb >> shift) & 1;
+                        conv_reg = ((conv_reg << 1) | b0) & 0x7F;
+                        let p0 = CONV_K7_LUT[usize::from(conv_reg)];
+                        emit(p0 >> 1, inter_bits);
+                        emit(p0 & 1, inter_bits);
+                        conv_reg = ((conv_reg << 1) | b1) & 0x7F;
+                        let p1 = CONV_K7_LUT[usize::from(conv_reg)];
+                        emit(p1 >> 1, inter_bits);
+                    }
+                }
+                for _ in 0..3 {
+                    conv_reg = (conv_reg << 1) & 0x7F;
+                    let p0 = CONV_K7_LUT[usize::from(conv_reg)];
+                    emit(p0 >> 1, inter_bits);
+                    emit(p0 & 1, inter_bits);
+                    conv_reg = (conv_reg << 1) & 0x7F;
+                    let p1 = CONV_K7_LUT[usize::from(conv_reg)];
+                    emit(p1 >> 1, inter_bits);
+                }
+            }
+            CodeRate::R3_4 => {
+                let mut step = 0usize;
+                for &raw_byte in wire_frame {
+                    let wb = raw_byte ^ ((lfsr & 0xFF) as u8);
+                    let lo4 = (lfsr ^ (lfsr >> 5)) & 0x0F;
+                    let hi4 = ((lfsr >> 4) ^ lo4) & 0x0F;
+                    lfsr = (lfsr >> 8) | (lo4 << 1) | (hi4 << 5);
+                    for bit in (0..8).rev() {
+                        conv_reg = ((conv_reg << 1) | ((wb >> bit) & 1)) & 0x7F;
+                        let pair = CONV_K7_LUT[usize::from(conv_reg)];
+                        match step % 3 {
+                            0 => {
+                                emit(pair >> 1, inter_bits);
+                                emit(pair & 1, inter_bits);
+                            }
+                            1 => emit(pair >> 1, inter_bits),
+                            _ => emit(pair & 1, inter_bits),
+                        }
+                        step += 1;
+                    }
+                }
+                for _ in 0..6 {
+                    conv_reg = (conv_reg << 1) & 0x7F;
+                    let pair = CONV_K7_LUT[usize::from(conv_reg)];
+                    match step % 3 {
+                        0 => {
+                            emit(pair >> 1, inter_bits);
+                            emit(pair & 1, inter_bits);
+                        }
+                        1 => emit(pair >> 1, inter_bits),
+                        _ => emit(pair & 1, inter_bits),
+                    }
+                    step += 1;
+                }
+            }
+        }
+        let raw_bits = rate.coded_len(wire_frame.len() * 8);
+        for i in 0..n_coded.saturating_sub(raw_bits) {
+            emit(((i ^ (i >> 2) ^ 1) & 1) as u8, inter_bits);
+        }
+    }
+
+    /// Fused `40.0 MS/s` OFDM TX data symbol generator: maps 48 subcarriers (`mod_code`:
+    /// `0=QPSK, 1=16QAM, 2=64QAM, 3=BPSK`) + 4 pilots, runs 64-pt BFP IFFT, renders the
+    /// 80-sample CP symbol, and emits `400` 5x-interpolated DAC words into `out`.
+    /// Returns the final `8.0 MS/s` sample (`cur_sym[79]`) for inter-symbol interpolation continuity.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn ofdm_tx_data_sym_dac_iq10(
+        self,
+        inter_bits: &[u8],
+        bit_base: usize,
+        mod_code: u8,
+        amp: i16,
+        prev: Sample,
+        out: &mut [u32],
+    ) -> Sample {
+        const PAM4: [i32; 4] = [-3 * 1_295, -1_295, 3 * 1_295, 1_295];
+        const PAM8: [i32; 8] = [
+            -7 * 632,
+            -5 * 632,
+            -632,
+            -3 * 632,
+            7 * 632,
+            5 * 632,
+            632,
+            3 * 632,
+        ];
+        const PILOT_BINS: [usize; 4] = [43, 57, 7, 21];
+        const PILOT_SIGNS: [i32; 4] = [1, 1, 1, -1];
+        #[inline]
+        fn bit(buf: &[u8], idx: usize) -> usize {
+            usize::from((buf[idx >> 3] >> (idx & 7)) & 1)
+        }
+        let mut freq = [Complex32::ZERO; 64];
+        match mod_code {
+            0 => {
+                for (sc, &(_, bin)) in crate::OFDM_DATA_CARRIERS_64.iter().enumerate() {
+                    let off = bit_base + (sc << 1);
+                    freq[usize::from(bin)] = Complex32::new(
+                        if bit(inter_bits, off) != 0 {
+                            2_896
+                        } else {
+                            -2_896
+                        },
+                        if bit(inter_bits, off + 1) != 0 {
+                            2_896
+                        } else {
+                            -2_896
+                        },
+                    );
+                }
+            }
+            1 => {
+                for (sc, &(_, bin)) in crate::OFDM_DATA_CARRIERS_64.iter().enumerate() {
+                    let off = bit_base + (sc << 2);
+                    let r = (bit(inter_bits, off) << 1) | bit(inter_bits, off + 1);
+                    let i = (bit(inter_bits, off + 2) << 1) | bit(inter_bits, off + 3);
+                    freq[usize::from(bin)] = Complex32::new(PAM4[r], PAM4[i]);
+                }
+            }
+            2 => {
+                for (sc, &(_, bin)) in crate::OFDM_DATA_CARRIERS_64.iter().enumerate() {
+                    let off = bit_base + sc * 6;
+                    let r = (bit(inter_bits, off) << 2)
+                        | (bit(inter_bits, off + 1) << 1)
+                        | bit(inter_bits, off + 2);
+                    let i = (bit(inter_bits, off + 3) << 2)
+                        | (bit(inter_bits, off + 4) << 1)
+                        | bit(inter_bits, off + 5);
+                    freq[usize::from(bin)] = Complex32::new(PAM8[r], PAM8[i]);
+                }
+            }
+            _ => {
+                for (sc, &(_, bin)) in crate::OFDM_DATA_CARRIERS_64.iter().enumerate() {
+                    let off = bit_base + sc;
+                    freq[usize::from(bin)] = Complex32::new(
+                        if bit(inter_bits, off) != 0 {
+                            4_096
+                        } else {
+                            -4_096
+                        },
+                        0,
+                    );
+                }
+            }
+        }
+        for (&bin, &sgn) in PILOT_BINS.iter().zip(&PILOT_SIGNS) {
+            freq[bin] = Complex32::new(sgn * 4_096, 0);
+        }
+        let exp = self.ifft_bfp_unscaled(&mut freq);
+        let mut cur_sym = [Sample::ZERO; 80];
+        self.ofdm_render_sym_8m(&freq, exp, amp, &mut cur_sym);
+        self.ofdm_interp5x_dac_iq10(prev, &cur_sym, out);
+        cur_sym[79]
+    }
+
+    /// Estimates common phase error (`cpe`) and linear subcarrier phase slope (`slope_per_k`)
+    /// from the 4 comb pilots (`k = -21, -7, +7, +21`), returning `(shift, cpe, slope_per_k)`.
+    #[allow(clippy::too_many_lines)]
+    #[inline]
+    fn ofdm_estimate_pilots_phase(
+        self,
+        fft_sym: &[Complex32; 64],
+        w: &[Complex32; 64],
+        w_shift: u8,
+        exp_y: u8,
+        exp_ltf: u8,
+    ) -> (i32, i32, i32) {
+        const PILOT_BINS: [usize; 4] = [43, 57, 7, 21];
+        const PILOT_SIGNS: [i32; 4] = [1, 1, 1, -1];
+        const CORDIC_ATAN: [i32; 16] = [
+            536_870_912,
+            316_933_406,
+            167_458_907,
+            85_004_756,
+            42_667_331,
+            21_354_465,
+            10_679_838,
+            5_340_245,
+            2_670_163,
+            1_335_087,
+            667_544,
+            333_772,
+            166_886,
+            83_443,
+            41_722,
+            20_861,
+        ];
+        #[inline]
+        fn atan2_cordic(im: i64, re: i64) -> i32 {
+            if re == 0 && im == 0 {
+                return 0;
+            }
+            let mut rx = re;
+            let mut ry = im;
+            let peak = rx.unsigned_abs().max(ry.unsigned_abs());
+            if peak > (1u64 << 28) {
+                let sh = (64 - peak.leading_zeros()) - 28;
+                rx >>= sh;
+                ry >>= sh;
+            } else if peak < (1u64 << 20) && peak > 0 {
+                let sh = 20 - (64 - peak.leading_zeros());
+                rx <<= sh;
+                ry <<= sh;
+            }
+            let mut x = rx as i32;
+            let mut y = ry as i32;
+            let mut ang = 0i32;
+            if x < 0 {
+                if y >= 0 {
+                    let nx = y;
+                    y = -x;
+                    x = nx;
+                    ang = 1 << 30;
+                } else {
+                    let nx = -y;
+                    y = x;
+                    x = nx;
+                    ang = -(1 << 30);
+                }
+            }
+            for (i, &step_ang) in CORDIC_ATAN.iter().enumerate() {
+                let dx = x >> i;
+                let dy = y >> i;
+                if y > 0 {
+                    x += dy;
+                    y -= dx;
+                    ang = ang.wrapping_add(step_ang);
+                } else {
+                    x -= dy;
+                    y += dx;
+                    ang = ang.wrapping_sub(step_ang);
+                }
+            }
+            ang
+        }
+        let shift = i32::from(w_shift) - (i32::from(exp_y) - i32::from(exp_ltf));
+        let mut p = [Complex32::ZERO; 4];
+        for i in 0..4 {
+            let bin = PILOT_BINS[i];
+            let y = fft_sym[bin];
+            let wb = w[bin];
+            let pr =
+                y.re.wrapping_mul(wb.re)
+                    .wrapping_sub(y.im.wrapping_mul(wb.im));
+            let pi =
+                y.re.wrapping_mul(wb.im)
+                    .wrapping_add(y.im.wrapping_mul(wb.re));
+            let (sr, si) = match shift.cmp(&0) {
+                core::cmp::Ordering::Greater => {
+                    let s = (shift as u32).min(30);
+                    let rnd = 1i32 << (s - 1);
+                    ((pr.wrapping_add(rnd)) >> s, (pi.wrapping_add(rnd)) >> s)
+                }
+                core::cmp::Ordering::Less => {
+                    let s = ((-shift) as u32).min(15);
+                    (pr.saturating_mul(1 << s), pi.saturating_mul(1 << s))
+                }
+                core::cmp::Ordering::Equal => (pr, pi),
+            };
+            let sgn = PILOT_SIGNS[i];
+            p[i] = Complex32::new(
+                sr.clamp(-32_767, 32_767) * sgn,
+                si.clamp(-32_767, 32_767) * sgn,
+            );
+        }
+        let sum_re =
+            i64::from(p[0].re) + i64::from(p[1].re) + i64::from(p[2].re) + i64::from(p[3].re);
+        let sum_im =
+            i64::from(p[0].im) + i64::from(p[1].im) + i64::from(p[2].im) + i64::from(p[3].im);
+        let cpe = atan2_cordic(sum_im, sum_re);
+        let l_re = i64::from(p[0].re) + i64::from(p[1].re);
+        let l_im = i64::from(p[0].im) + i64::from(p[1].im);
+        let r_re = i64::from(p[2].re) + i64::from(p[3].re);
+        let r_im = i64::from(p[2].im) + i64::from(p[3].im);
+        let cross_re = r_re * l_re + r_im * l_im;
+        let cross_im = r_im * l_re - r_re * l_im;
+        let slope_per_k = atan2_cordic(cross_im, cross_re) / 28;
+        (shift, cpe, slope_per_k)
     }
 
     /// Converts one `64`-pt IFFT symbol (`buf`, `exp`) into an `80`-sample `8.0 MS/s`

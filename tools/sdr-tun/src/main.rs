@@ -458,7 +458,7 @@ fn print_telemetry(prefix: &str, t: ModemTelemetry, sent_pkts: u64, recv_pkts: u
     let mcs = Mcs::from_u8(t.current_mcs);
     eprintln!(
         "[{prefix}] mcs={} ch={}({}kHz) snr={}/{}dB rf_mtu={}B cred={} \
-         rf_tx={} retx={} fail={} rf_rx={} rtt={:.2}ms shifts={} fb={} csma={} ovr={} harq={} sdrop={} \
+         rf_tx={} retx={} fail={} rf_rx={} rtt={:.2}ms shifts={} fb={} csma={} ovr={} qdrop={} harq={} sdrop={} \
          ip_tx={} ip_rx={}",
         mcs.name(),
         t.active_ch,
@@ -476,6 +476,7 @@ fn print_telemetry(prefix: &str, t: ModemTelemetry, sent_pkts: u64, recv_pkts: u
         t.anchor_fallbacks,
         t.csma_defers,
         t.rx_overruns,
+        t.rx_ring_drops,
         t.harq_combines,
         t.serial_rx_drops,
         sent_pkts,
@@ -859,6 +860,7 @@ mod tests {
             anchor_fallbacks: 0,
             csma_defers: 0,
             rx_overruns: 0,
+            rx_ring_drops: 0,
             harq_combines: 0,
             host_tx_accepted,
             serial_rx_drops: 1,

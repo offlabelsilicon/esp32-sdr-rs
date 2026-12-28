@@ -160,6 +160,54 @@ fn run_dsp_microbench(uart: &mut Uart<'_, esp_hal::Blocking>) {
         vit32_us / pie32_i8_us.max(1)
     );
 
+    // Long-frame (256 B = 2,054 trellis steps -> 11 sliding-window emits) punctured R2/3 & R3/4 PIE check.
+    let mut long_msg = [0u8; 256];
+    for (i, b) in long_msg.iter_mut().enumerate() {
+        *b = ((i * 73) ^ (i >> 2) ^ 0xA5) as u8;
+    }
+    let mut long_coded = [0u8; 3_100];
+    let mut long_llrs = [0i8; 3_100];
+    let mut long_out = [0u8; 256];
+    let n23 = conv_encode_bytes(&long_msg, CodeRate::R2_3, &mut long_coded);
+    for (dst, &b) in long_llrs[..n23].iter_mut().zip(&long_coded[..n23]) {
+        *dst = if b != 0 { 48 } else { -48 };
+    }
+    for k in (17..n23).step_by(240) {
+        long_llrs[k] = -long_llrs[k];
+    }
+    let t23 = Instant::now();
+    let r23_ok = viterbi_decode_soft_pie_i8(
+        &long_llrs[..n23],
+        CodeRate::R2_3,
+        long_msg.len(),
+        vit_scratch,
+        &mut long_out,
+    ) == Some(long_msg.len())
+        && long_out == long_msg;
+    let r23_us = t23.elapsed().as_micros();
+
+    let n34 = conv_encode_bytes(&long_msg, CodeRate::R3_4, &mut long_coded);
+    for (dst, &b) in long_llrs[..n34].iter_mut().zip(&long_coded[..n34]) {
+        *dst = if b != 0 { 48 } else { -48 };
+    }
+    for k in (31..n34).step_by(310) {
+        long_llrs[k] = -long_llrs[k];
+    }
+    let t34 = Instant::now();
+    let r34_ok = viterbi_decode_soft_pie_i8(
+        &long_llrs[..n34],
+        CodeRate::R3_4,
+        long_msg.len(),
+        vit_scratch,
+        &mut long_out,
+    ) == Some(long_msg.len())
+        && long_out == long_msg;
+    let r34_us = t34.elapsed().as_micros();
+    let _ = writeln!(
+        uart,
+        "[dsp-bench] vit256_pie_i8: R2/3={r23_us}us(ok={r23_ok}) R3/4={r34_us}us(ok={r34_ok})"
+    );
+
     // Hardware AES-128 verification (FIPS-197 Appendix B test vector) + throughput.
     let aes_key: [u8; 16] = [
         0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f,

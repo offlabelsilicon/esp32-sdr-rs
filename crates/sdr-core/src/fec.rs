@@ -582,12 +582,13 @@ mod tests {
         let mut out = [0u8; 1_023];
         let mut scratch = ViterbiScratch::new();
 
-        for (rate, noise_shift) in [
-            (CodeRate::R1_2, 1),
-            (CodeRate::R2_3, 2),
-            (CodeRate::R3_4, 2),
+        for (rate, noise_num, noise_den, min_errs) in [
+            (CodeRate::R1_2, 1i32, 2i32, 500usize),
+            (CodeRate::R2_3, 1i32, 3i32, 80usize),
+            (CodeRate::R3_4, 3i32, 10i32, 30usize),
         ] {
             let n = conv_encode_bytes(&payload, rate, &mut coded);
+            let mut hard_errs = 0usize;
             for i in 0..n {
                 let sig = if coded[i] != 0 { 28i32 } else { -28i32 };
                 let mut noise = 0i32;
@@ -595,8 +596,16 @@ mod tests {
                     rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                     noise += ((rng >> 26) as i32) - 32;
                 }
-                llrs[i] = (sig + (noise >> noise_shift)).clamp(-127, 127) as i8;
+                let y = (sig + (noise * noise_num) / noise_den).clamp(-127, 127) as i8;
+                llrs[i] = y;
+                if (y >= 0) != (coded[i] != 0) {
+                    hard_errs += 1;
+                }
             }
+            assert!(
+                hard_errs >= min_errs,
+                "rate={rate:?}: expected >= {min_errs} raw hard errors, got {hard_errs}"
+            );
             let dec = viterbi_decode_soft(&llrs[..n], rate, payload.len(), &mut scratch, &mut out);
             assert_eq!(dec, Some(payload.len()), "rate={rate:?}");
             assert_eq!(out, payload, "sliding-window mismatch for rate={rate:?}");

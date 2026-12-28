@@ -357,3 +357,116 @@ pub(crate) fn msk4m_slice_bytes_iram(
         );
     }
 }
+
+/// IRAM-resident DC-removed boxcar + 3-tap `[1, 2, 1]` complex pre-discriminator LPF +
+/// quadrature FM discriminator with a zero-branch `decim == 1` fast path for `MSK-4M`.
+#[allow(clippy::too_many_lines)]
+#[esp_hal::ram]
+pub(crate) fn fm_demod_quad_lpf3_iq10_iram(
+    words: &[u32],
+    decim: usize,
+    fm_out: &mut [i16],
+) -> usize {
+    if decim == 0 {
+        return 0;
+    }
+    let max_in = fm_out.len().saturating_add(3).saturating_mul(decim);
+    let n = words.len().min(max_in);
+    let nf = n / decim;
+    if nf < 64 {
+        return 0;
+    }
+    let step = (n >> 6).max(1);
+    let mut sum_i = 0i32;
+    let mut sum_q = 0i32;
+    let mut peak_abs = 1i32;
+    let mut cnt = 0usize;
+    let mut idx = 0usize;
+    while cnt < 64 && idx < n {
+        let w = words[idx];
+        let re = ((w << 12) as i32) >> 22;
+        let im = ((w << 22) as i32) >> 22;
+        sum_i += re;
+        sum_q += im;
+        peak_abs = peak_abs.max(re.abs().max(im.abs()));
+        idx += step;
+        cnt += 1;
+    }
+    let d_i32 = decim as i32;
+    let dc_re = (sum_i / (cnt.max(1) as i32)) * d_i32;
+    let dc_im = (sum_q / (cnt.max(1) as i32)) * d_i32;
+
+    let max_b = (peak_abs * d_i32).max(1);
+    let mut sh = 0u32;
+    let mut p = i64::from(max_b) * i64::from(max_b);
+    while p > 2_048 && sh < 28 {
+        p >>= 1;
+        sh += 1;
+    }
+
+    if decim == 1 {
+        let w0 = words[0];
+        let w1 = words[1];
+        let w2 = words[2];
+        let mut b2_i = (((w0 << 12) as i32) >> 22) - dc_re;
+        let mut b2_q = (((w0 << 22) as i32) >> 22) - dc_im;
+        let mut b1_i = (((w1 << 12) as i32) >> 22) - dc_re;
+        let mut b1_q = (((w1 << 22) as i32) >> 22) - dc_im;
+        let b0_i = (((w2 << 12) as i32) >> 22) - dc_re;
+        let b0_q = (((w2 << 22) as i32) >> 22) - dc_im;
+        let mut prev_re = (b2_i + (b1_i << 1) + b0_i) >> 2;
+        let mut prev_im = (b2_q + (b1_q << 1) + b0_q) >> 2;
+        b2_i = b1_i;
+        b2_q = b1_q;
+        b1_i = b0_i;
+        b1_q = b0_q;
+        let out_n = (nf - 3).min(fm_out.len());
+        for (dst, &w) in fm_out[..out_n].iter_mut().zip(&words[3..3 + out_n]) {
+            let bi = (((w << 12) as i32) >> 22) - dc_re;
+            let bq = (((w << 22) as i32) >> 22) - dc_im;
+            let filt_re = (b2_i + (b1_i << 1) + bi) >> 2;
+            let filt_im = (b2_q + (b1_q << 1) + bq) >> 2;
+            let cross = filt_im * prev_re - filt_re * prev_im;
+            *dst = (cross >> sh).clamp(-4096, 4096) as i16;
+            prev_re = filt_re;
+            prev_im = filt_im;
+            b2_i = b1_i;
+            b2_q = b1_q;
+            b1_i = bi;
+            b1_q = bq;
+        }
+        return out_n;
+    }
+
+    let mut b2_i = 0i32;
+    let mut b2_q = 0i32;
+    let mut b1_i = 0i32;
+    let mut b1_q = 0i32;
+    let mut prev_re = 0i32;
+    let mut prev_im = 0i32;
+    let mut fm_n = 0usize;
+    for (k, chunk) in words[..nf * decim].chunks_exact(decim).enumerate() {
+        let mut bi = -dc_re;
+        let mut bq = -dc_im;
+        for &w in chunk {
+            bi += ((w << 12) as i32) >> 22;
+            bq += ((w << 22) as i32) >> 22;
+        }
+        if k >= 2 {
+            let filt_re = (b2_i + (b1_i << 1) + bi) >> 2;
+            let filt_im = (b2_q + (b1_q << 1) + bq) >> 2;
+            if k >= 3 && fm_n < fm_out.len() {
+                let cross = filt_im * prev_re - filt_re * prev_im;
+                fm_out[fm_n] = (cross >> sh).clamp(-4096, 4096) as i16;
+                fm_n += 1;
+            }
+            prev_re = filt_re;
+            prev_im = filt_im;
+        }
+        b2_i = b1_i;
+        b2_q = b1_q;
+        b1_i = bi;
+        b1_q = bq;
+    }
+    fm_n
+}
