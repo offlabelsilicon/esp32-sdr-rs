@@ -1,7 +1,5 @@
 //! Pure-integer CORDIC `atan2`, coprime interleaver math, and `SIG` CRC-6.
 
-use sdr_core::sincos_interp_q15;
-
 /// 16-iteration CORDIC `atan(2^-i)` table scaled to full-circle `u32` (`2^32 = 2*pi`).
 const CORDIC_ATAN_U32: [i32; 16] = [
     536_870_912, // atan(1)       = pi/4
@@ -21,14 +19,6 @@ const CORDIC_ATAN_U32: [i32; 16] = [
     41_722,      // atan(1/16384)
     20_861,      // atan(1/32768)
 ];
-
-/// Linearly interpolated `(cos_q15, sin_q15)` from `sdr_core::SIN256_Q15`.
-#[inline]
-#[must_use]
-pub(crate) fn sincos_q15(phase: u32) -> (i32, i32) {
-    let (sin, cos) = sincos_interp_q15(phase);
-    (cos, sin)
-}
 
 /// Pure-integer 16-iteration CORDIC `atan2(im, re)` returning signed full-circle angle
 /// (`±2^31 = ±pi`, `0.0017 deg` precision, overflow-free for all `i64` inputs).

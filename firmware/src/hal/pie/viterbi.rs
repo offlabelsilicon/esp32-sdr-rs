@@ -4,8 +4,8 @@
 use sdr_core::{CodeRate, VITERBI_TB_DEPTH, VITERBI_WIN_STEPS, ViterbiScratch};
 
 use super::tables::{
-    Align16, VITERBI_I8_TABLES, VITERBI_TABLES, pie_vadds_s8_aligned, pie_viterbi_k7_i8_run,
-    pie_viterbi_k7_run_s16,
+    Align16, VITERBI_I8_TABLES, VITERBI_TABLES, pie_max_abs_s8_aligned, pie_vadds_s8_aligned,
+    pie_viterbi_k7_i8_run, pie_viterbi_k7_run_s16, pie_viterbi_tb_emit_bytes,
 };
 
 #[inline]
@@ -28,25 +28,31 @@ fn viterbi_traceback_final(
     data_bits: usize,
     out_bytes: &mut [u8],
 ) {
-    let mut state = 0usize;
-    let mut idx = hist_len;
-    // Skip trailing termination bits (`gstep >= data_bits`).
-    while idx > 0 && hist_start + idx > data_bits {
-        idx -= 1;
-        state = prev_state_32(survivors[idx], state);
+    if hist_len == 0 {
+        return;
     }
-    // Emit full aligned bytes in register (1 memory store per 8 steps instead of 8 RMWs).
-    let mut byte_idx = (hist_start + idx) >> 3;
-    while idx >= 8 {
-        let mut b = 0u8;
-        for shift in 0..8u8 {
-            idx -= 1;
-            b |= ((state & 1) as u8) << shift;
-            state = prev_state_32(survivors[idx], state);
-        }
-        byte_idx -= 1;
-        out_bytes[byte_idx] = b;
-    }
+    let tail_skip = (hist_start + hist_len)
+        .saturating_sub(data_bits)
+        .min(hist_len);
+    let data_rem = hist_len - tail_skip;
+    let whole_bytes = if (hist_start + data_rem).is_multiple_of(8) {
+        data_rem >> 3
+    } else {
+        0
+    };
+    let end_byte = (hist_start + data_rem) >> 3;
+    // SAFETY: `hist_len - 1 < VITERBI_WIN_STEPS`, `tail_skip + whole_bytes * 8 <= hist_len`,
+    // and `end_byte <= out_bytes.len()` with `whole_bytes <= end_byte`.
+    let mut state = unsafe {
+        pie_viterbi_tb_emit_bytes(
+            survivors.as_ptr().add(hist_len - 1),
+            0,
+            tail_skip as u32,
+            whole_bytes as u32,
+            out_bytes.as_mut_ptr().add(end_byte),
+        ) as usize
+    };
+    let mut idx = data_rem - whole_bytes * 8;
     while idx > 0 {
         idx -= 1;
         let gstep = hist_start + idx;
@@ -69,27 +75,30 @@ fn viterbi_traceback_window(
     out_bytes: &mut [u8],
 ) {
     let emit_cnt = hist_len - VITERBI_TB_DEPTH;
+    if hist_start.is_multiple_of(8)
+        && emit_cnt.is_multiple_of(8)
+        && hist_start + emit_cnt <= data_bits
+    {
+        let emit_bytes = emit_cnt >> 3;
+        let end_byte = (hist_start + emit_cnt) >> 3;
+        // SAFETY: `hist_len - 1 < VITERBI_WIN_STEPS`, `VITERBI_TB_DEPTH + emit_cnt == hist_len`,
+        // and `end_byte <= out_bytes.len()` with `emit_bytes <= end_byte`.
+        let _ = unsafe {
+            pie_viterbi_tb_emit_bytes(
+                survivors.as_ptr().add(hist_len - 1),
+                best_state as u32,
+                VITERBI_TB_DEPTH as u32,
+                emit_bytes as u32,
+                out_bytes.as_mut_ptr().add(end_byte),
+            )
+        };
+        return;
+    }
     let mut state = best_state;
     let mut idx = hist_len;
     while idx > emit_cnt {
         idx -= 1;
         state = prev_state_32(survivors[idx], state);
-    }
-    // `emit_cnt` (`192`) and `hist_start` are multiples of 8; when `hist_start + emit_cnt <= data_bits`,
-    // emit all 24 bytes in tight register-assembled stores with zero per-bit RMWs.
-    if hist_start.is_multiple_of(8) && idx.is_multiple_of(8) && hist_start + idx <= data_bits {
-        let mut byte_idx = (hist_start + idx) >> 3;
-        while idx >= 8 {
-            let mut b = 0u8;
-            for shift in 0..8u8 {
-                idx -= 1;
-                b |= ((state & 1) as u8) << shift;
-                state = prev_state_32(survivors[idx], state);
-            }
-            byte_idx -= 1;
-            out_bytes[byte_idx] = b;
-        }
-        return;
     }
     while idx > 0 {
         idx -= 1;
@@ -340,13 +349,20 @@ pub fn viterbi_decode_soft_pie_i8(
     out_bytes[..data_bytes].fill(0);
 
     let mut max_abs = 0u8;
-    let (chunks4, rem) = llrs[..expected_llrs].as_chunks::<4>();
-    for c in chunks4 {
-        let m0 = c[0].unsigned_abs().max(c[1].unsigned_abs());
-        let m1 = c[2].unsigned_abs().max(c[3].unsigned_abs());
-        max_abs = max_abs.max(m0.max(m1));
+    let slice = &llrs[..expected_llrs];
+    let addr = slice.as_ptr() as usize;
+    let head = ((16 - (addr & 15)) & 15).min(slice.len());
+    for &v in &slice[..head] {
+        max_abs = max_abs.max(v.unsigned_abs());
     }
-    for &v in rem {
+    let body = &slice[head..];
+    let vecs = body.len() >> 4;
+    if vecs > 0 {
+        // SAFETY: `body.as_ptr()` is 16-byte aligned and valid for `vecs * 16 <= body.len()` bytes.
+        let m = unsafe { pie_max_abs_s8_aligned(body.as_ptr(), vecs as u32) };
+        max_abs = max_abs.max(m.min(128) as u8);
+    }
+    for &v in &body[vecs << 4..] {
         max_abs = max_abs.max(v.unsigned_abs());
     }
     let sh: u8 = if max_abs <= 15 {

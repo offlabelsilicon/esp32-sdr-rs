@@ -12,7 +12,7 @@ use crate::frame::{
 };
 use crate::msk::{MskModem, MskProfile, build_msk_air_bytes};
 
-use super::math::{atan2_u32, sincos_q15};
+use super::math::atan2_u32;
 use super::{OfdmModem, OfdmProfile, OfdmScratch, is_ofdm_burst_iq10};
 
 /// Resamples a `40 MS/s` TX DAC waveform to `16 MS/s` RX `iq10` (5:2 decimation),
@@ -44,7 +44,7 @@ fn channel_40m_to_16m_iq10(tx_40m: &[u32], cfo_khz: i32, noise_sigma: i32, seed:
             (0, 0)
         };
 
-        let (c, sn) = sincos_q15(phase);
+        let (sn, c) = sdr_core::sincos_interp_q15(phase);
         phase = phase.wrapping_add(cfo_step);
         let rot_re = (re * c - im * sn + 16_384) >> 15;
         let rot_im = (re * sn + im * c + 16_384) >> 15;
@@ -74,7 +74,7 @@ fn channel_40m_to_16m_iq10(tx_40m: &[u32], cfo_khz: i32, noise_sigma: i32, seed:
 fn cordic_atan2_and_sincos_are_accurate() {
     for deg in (-175i32..=175).step_by(13) {
         let phase = ((i64::from(deg) << 32) / 360) as u32;
-        let (c, s) = sincos_q15(phase);
+        let (s, c) = sdr_core::sincos_interp_q15(phase);
         let got = atan2_u32(i64::from(s), i64::from(c));
         let err = got.wrapping_sub(phase as i32).abs();
         assert!(

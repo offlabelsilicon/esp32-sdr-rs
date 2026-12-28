@@ -979,6 +979,171 @@ pie_viterbi_k7_i8_run:
     .size   pie_viterbi_k7_i8_run, .-pie_viterbi_k7_i8_run
 
 /*
+ * u32 pie_viterbi_tb_emit_bytes(
+ *     const u64 *surv_last,      // a2: &survivors[hist_len - 1] (walks backwards by 8 B/step)
+ *     u32        state,          // a3: initial Viterbi state (0..63)
+ *     u32        converge_steps, // a4: traceback convergence steps before emitting
+ *     u32        emit_bytes,     // a5: whole bytes to emit (8 steps per byte, backwards)
+ *     u8        *out_end         // a6: one-past-end output byte pointer (writes out_end[-1], ...)
+ * );
+ * Zero-branch IRAM ASM K=7 Viterbi traceback (~10 cycles/step vs ~30 cycles/step scalar Rust).
+ */
+    .align 4
+    .global pie_viterbi_tb_emit_bytes
+    .type   pie_viterbi_tb_emit_bytes,@function
+pie_viterbi_tb_emit_bytes:
+    entry         a1, 32
+    beqz.n        a4, .Lvtb_emit_check
+    loopnez       a4, .Lvtb_emit_check
+    extui         a8, a3, 5, 1
+    addx4         a8, a8, a2
+    l32i.n        a8, a8, 0
+    ssr           a3
+    srl           a8, a8
+    extui         a8, a8, 0, 1
+    srli          a3, a3, 1
+    slli          a8, a8, 5
+    or            a3, a3, a8
+    addi          a2, a2, -8
+.Lvtb_emit_check:
+    beqz.n        a5, .Lvtb_done
+.Lvtb_byte_loop:
+    movi.n        a10, 0
+    movi.n        a11, 8
+    loopnez       a11, .Lvtb_store_byte
+    extui         a9, a3, 0, 1
+    srli          a10, a10, 1
+    slli          a9, a9, 7
+    or            a10, a10, a9
+    extui         a8, a3, 5, 1
+    addx4         a8, a8, a2
+    l32i.n        a8, a8, 0
+    ssr           a3
+    srl           a8, a8
+    extui         a8, a8, 0, 1
+    srli          a3, a3, 1
+    slli          a8, a8, 5
+    or            a3, a3, a8
+    addi          a2, a2, -8
+.Lvtb_store_byte:
+    addi          a6, a6, -1
+    s8i           a10, a6, 0
+    addi          a5, a5, -1
+    bnez.n        a5, .Lvtb_byte_loop
+.Lvtb_done:
+    mov.n         a2, a3
+    retw.n
+    .size   pie_viterbi_tb_emit_bytes, .-pie_viterbi_tb_emit_bytes
+
+/*
+ * u32 pie_max_abs_s8_aligned(const i8 *src, u32 n_vecs16);
+ * 16-wide 128-bit PIE SIMD max(|src[i]|) scan over `n_vecs16 * 16` aligned i8s (~3 cycles/16 B).
+ */
+    .align 4
+    .global pie_max_abs_s8_aligned
+    .type   pie_max_abs_s8_aligned,@function
+pie_max_abs_s8_aligned:
+    entry         a1, 32
+    beqz.n        a3, .Lmas_zero
+    ee.vld.128.ip q0, a2, 16
+    ee.orq        q1, q0, q0
+    addi          a3, a3, -1
+    beqz.n        a3, .Lmas_reduce
+    loopnez       a3, .Lmas_reduce
+    ee.vld.128.ip q2, a2, 16
+    ee.vmax.s8    q0, q0, q2
+    ee.vmin.s8    q1, q1, q2
+.Lmas_reduce:
+    ee.orq        q2, q0, q0
+    ee.vunzip.8   q0, q2
+    ee.vmax.s8    q0, q0, q2
+    ee.orq        q2, q0, q0
+    ee.vunzip.8   q0, q2
+    ee.vmax.s8    q0, q0, q2
+    ee.orq        q2, q0, q0
+    ee.vunzip.8   q0, q2
+    ee.vmax.s8    q0, q0, q2
+    ee.orq        q2, q0, q0
+    ee.vunzip.8   q0, q2
+    ee.vmax.s8    q0, q0, q2
+    ee.movi.32.a  q0, a4, 0
+    sext          a4, a4, 7
+
+    ee.orq        q2, q1, q1
+    ee.vunzip.8   q1, q2
+    ee.vmin.s8    q1, q1, q2
+    ee.orq        q2, q1, q1
+    ee.vunzip.8   q1, q2
+    ee.vmin.s8    q1, q1, q2
+    ee.orq        q2, q1, q1
+    ee.vunzip.8   q1, q2
+    ee.vmin.s8    q1, q1, q2
+    ee.orq        q2, q1, q1
+    ee.vunzip.8   q1, q2
+    ee.vmin.s8    q1, q1, q2
+    ee.movi.32.a  q1, a5, 0
+    sext          a5, a5, 7
+
+    abs           a4, a4
+    abs           a5, a5
+    max           a2, a4, a5
+    retw.n
+.Lmas_zero:
+    movi.n        a2, 0
+    retw.n
+    .size   pie_max_abs_s8_aligned, .-pie_max_abs_s8_aligned
+
+/*
+ * i32 pie_atan2_q32(i32 y, i32 x, const i32 *atan_tbl16);
+ * Branchless 16-iteration CORDIC atan2(y, x) in IRAM (~90 bytes vs 1,770 B unrolled Rust).
+ * Precondition: |x|, |y| <= 2^28 so CORDIC growth (< 1.65x) never overflows signed i32.
+ */
+    .align 4
+    .global pie_atan2_q32
+    .type   pie_atan2_q32,@function
+pie_atan2_q32:
+    entry         a1, 32
+    movi.n        a5, 0             /* ang = 0 */
+    bgez          a3, .Latan_loop_prep
+    bltz          a2, .Latan_q3
+    mov.n         a6, a2
+    neg           a2, a3
+    mov.n         a3, a6
+    movi.n        a5, 1
+    slli          a5, a5, 30
+    j             .Latan_loop_prep
+.Latan_q3:
+    neg           a6, a2
+    mov.n         a2, a3
+    mov.n         a3, a6
+    movi.n        a5, -1
+    slli          a5, a5, 30
+.Latan_loop_prep:
+    movi.n        a7, 0             /* i = 0 */
+    movi          a8, 16
+    loopnez       a8, .Latan_done
+    ssr           a7
+    sra           a9, a3            /* dx = x >> i */
+    sra           a10, a2           /* dy = y >> i */
+    l32i.n        a11, a4, 0        /* step_ang = tbl[i] */
+    neg           a6, a2            /* a6 < 0 iff y > 0 */
+    add           a12, a3, a10
+    sub           a3, a3, a10
+    movltz        a3, a12, a6
+    sub           a12, a2, a9
+    add           a2, a2, a9
+    movltz        a2, a12, a6
+    add           a12, a5, a11
+    sub           a5, a5, a11
+    movltz        a5, a12, a6
+    addi.n        a4, a4, 4
+    addi.n        a7, a7, 1
+.Latan_done:
+    mov.n         a2, a5
+    retw.n
+    .size   pie_atan2_q32, .-pie_atan2_q32
+
+/*
  * void pie_cmul_vec_s16(const i16 *a, const i16 *b, i16 *out, u32 n_vecs4, u32 sar)
  * 128-bit PIE vectorized complex multiplication (`out[i] = (a[i] * b[i]) >> sar`):
  * 4 complex Q15 multiplies / 5 cycles! Used for 48-carrier OFDM ZF equalization (12 vecs = 0.25 us!).

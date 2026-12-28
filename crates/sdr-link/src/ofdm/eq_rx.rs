@@ -7,10 +7,9 @@ use crate::frame::{
     BASE_HDR_LEN, CRC_LEN, LinkFrame, MAX_WIRE_LEN, decode_frame_into_with, pn9_xor_seeded,
 };
 
-use super::math::{atan2_u32, mod_inv, pick_interleave_stride, sig_crc6, sincos_q15};
+use super::math::{atan2_u32, mod_inv, pick_interleave_stride, sig_crc6};
 use super::pilots_ltf::{DATA_CARRIERS, PILOT_BINS, PILOT_SIGNS, ltf_sign};
 use super::qam::{Q12, QPSK_A, demap_pam4, demap_pam8, scale_csi_llr_fast};
-use super::sync::rx8_sample;
 use super::{NUM_LTF, OFDM_DATA_CARRIERS, OFDM_N, OFDM_SYM, OfdmMod, OfdmProfile, OfdmScratch};
 
 /// Candidate timing & coarse CFO lock passed into [`try_decode_at_ltf0`].
@@ -168,38 +167,12 @@ fn estimate_fine_cfo_and_channel<
     lock: SyncLock,
     scratch: &mut OfdmScratch<MAX_VITERBI_BITS, HARQ_BITS, MAX_WIRE>,
 ) -> (i32, u8, PrecomputedEq) {
-    let mut pf_re = 0i32;
-    let mut pf_im = 0i32;
-    let step_u = lock.cfo_coarse as u32;
-    let a_base = lock.ltf0_start;
-    let b_base = lock.ltf0_start + 2 * OFDM_SYM;
-    let mut ph_a = 0u32;
-    let mut ph_b = ((2 * OFDM_SYM) as i32).wrapping_mul(lock.cfo_coarse) as u32;
-    for n in 0..OFDM_N {
-        let sa = rx8_sample(words, a_base + n, lock.dc_i, lock.dc_q);
-        let (ca, sna) = sincos_q15(ph_a);
-        let ar = (sa.re * ca + sa.im * sna + 16_384) >> 15;
-        let ai = (sa.im * ca - sa.re * sna + 16_384) >> 15;
-
-        let sb = rx8_sample(words, b_base + n, lock.dc_i, lock.dc_q);
-        let (cb, snb) = sincos_q15(ph_b);
-        let br = (sb.re * cb + sb.im * snb + 16_384) >> 15;
-        let bi = (sb.im * cb - sb.re * snb + 16_384) >> 15;
-
-        pf_re += ar * br + ai * bi;
-        pf_im += ar * bi - ai * br;
-        ph_a = ph_a.wrapping_add(step_u);
-        ph_b = ph_b.wrapping_add(step_u);
-    }
-    let cfo_fine = atan2_u32(i64::from(pf_im), i64::from(pf_re)) / ((2 * OFDM_SYM) as i32);
-    let cfo_total = lock.cfo_coarse.wrapping_add(cfo_fine);
-
-    // By DFT linearity, coherently averaging the 4 identical LTF symbols in time and running
-    // one 64-pt FFT yields the exact same 4x-averaged channel estimate `H[k]` as 4 FFTs.
-    accel.ofdm_ltf_avg_iq10(
+    // Refine CFO across a 2-symbol LTF lag and coherently average all 4 identical LTF
+    // symbols in time (via `DspAccel` IRAM fast path on ESP32-S3) before one 64-pt FFT.
+    let cfo_total = accel.ofdm_ltf_avg_iq10(
         words,
         lock.ltf0_start,
-        cfo_total,
+        lock.cfo_coarse,
         lock.dc_i,
         lock.dc_q,
         &mut scratch.fft,

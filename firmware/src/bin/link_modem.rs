@@ -59,12 +59,12 @@ const MAX_WIRE: usize = 680;
 /// strictly matching `HOST_TO_C1` depth `8` so host credit pacing never overflows).
 const TX_SLOTS: usize = 8;
 
-/// Zero-copy RF burst ring depth (`16,384` words = `64 KiB` on UART/JTAG with >2 KiB BSS margin;
-/// `15,360` words = `60 KiB` when `bridge-usb-otg` reserves 9 KiB for USB-OTG CDC-ACM rings).
+/// Zero-copy RF burst ring depth (`15,104` words = `59 KiB` on UART/JTAG holding two full
+/// `~7,000`-word `MSK-4M`/`OFDM-64QAM` bursts side-by-side; `13,824` words on USB-OTG).
 #[cfg(not(feature = "bridge-usb-otg"))]
-const RX_RING_WORDS: usize = 15_360;
+const RX_RING_WORDS: usize = 15_104;
 #[cfg(feature = "bridge-usb-otg")]
-const RX_RING_WORDS: usize = 14_336;
+const RX_RING_WORDS: usize = 13_824;
 const RX_RING_SLOTS: usize = 8;
 
 /// OFDM LLR capacity (`5,472` pairs = `57` symbols x `96` pairs/sym -> full `680 B` @ `16-QAM R1/2`).
@@ -101,8 +101,9 @@ const _: () = {
 /// Maximum MSK air bytes for TX (`4 pre + 4 sync + 6 len + 680*2 + 2 = 1,376 B`).
 const MSK_TX_AIR_BYTES: usize = 1_408;
 
-/// Minimum burst words accepted by `RingGateState` (`32 us` @ `16 MS/s`, allowing short ACKs/SACKs).
-const MIN_BURST_WORDS: usize = 512;
+/// Minimum burst words accepted by `RingGateState` (`80 us` @ `16 MS/s`: rejects 1–2 block
+/// thermal/ambient glitches before they enter `RX_RING` while passing shortest `1,536`-word ACKs).
+const MIN_BURST_WORDS: usize = 1_280;
 
 /// UART0 baud rate for default serial host transport (`4,000,000` baud = `3.2 Mbps` net,
 /// exact `0.000%` divisor on ESP32-S3 `80 MHz / 20` and CH343 `48 MHz / 12`).
@@ -238,9 +239,9 @@ static SESSION_CELL: ConstStaticCell<LinkSession<MAX_WIRE, TX_SLOTS>> =
     ConstStaticCell::new(LinkSession::new(LinkSessionConfig::dual_core_adaptive(
         0x1337, 0x0012, 0x0000, 1,
     )));
-/// Core 1 static stack (`10,240 B`; live canary high-water measured at `6,924 B` across
+/// Core 1 static stack (`10,240 B`; live canary high-water measured at `6,860 B` across
 /// `MSK-1M-FEC` Viterbi + `MSK-4M` ASM LPF3 + `OFDM-64QAM`/`16QAM`/`QPSK` + Chase-HARQ +
-/// HW `AES-128-CCM` + SACK TX, leaving `3,316 B` / `32%` headroom above the measured peak).
+/// HW `AES-128-CCM` + SACK TX, leaving `3,380 B` / `33%` headroom above the measured peak).
 static CORE1_STACK: ConstStaticCell<Stack<10_240>> = ConstStaticCell::new(Stack::new());
 
 static CCA_BUSY: AtomicBool = AtomicBool::new(false);
@@ -448,8 +449,8 @@ static HOST_IO_CELL: ConstStaticCell<HostIoState> = ConstStaticCell::new(HostIoS
 fn gate_for_mcs(mcs: Mcs, net_id: u16) -> BurstGateConfig {
     if mcs.is_ofdm() {
         let mut g = OfdmProfile::new(mcs, net_id).gate;
-        // Raise floor/contrast slightly for dual-core streaming so thermal fluctuations
-        // never fill RX_RING slots while Core 1 is decoding a valid OFDM burst.
+        // Preserve full STF leading-edge capture (`min_peak = 6_144`, `3:1` contrast) while
+        // `MIN_BURST_WORDS = 1_280` rejects short ambient glitches before entering `RX_RING`.
         g.min_peak = 6_144;
         g.contrast_num = 3;
         g.contrast_den = 1;
@@ -790,7 +791,7 @@ fn main() -> ! {
                 let _ = burst_cons.try_consume(|words, _| {
                     let mut handle = |frame: &LinkFrame, meta: RxMeta| {
                         // Timestamp AFTER demodulation finishes so `rx_sack_flush_us` and
-                        // `last_rtt_us` reflect actual post-demod time (not 8 ms earlier!).
+                        // `last_rtt_us` reflect actual post-demod time (not 7 ms earlier!).
                         let rx_now_us = t_boot.elapsed().as_micros();
                         let mcs_now = session.current_mcs().as_u8();
                         let max_pay = session.active_max_payload() as u16;

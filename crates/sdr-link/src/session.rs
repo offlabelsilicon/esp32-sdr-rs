@@ -1444,9 +1444,9 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
             let air = mcs.frame_airtime_us(BASE_HDR_LEN + 14 + payload_len);
             let p = payload_len as u32;
             match mcs {
-                Mcs::Ofdm64Qam => 1_800 + p.saturating_mul(5),
-                Mcs::Ofdm16Qam | Mcs::OfdmQpsk => 1_800 + p.saturating_mul(3),
-                Mcs::Msk4m => 360,
+                Mcs::Ofdm64Qam => 1_500 + p.saturating_mul(4),
+                Mcs::Ofdm16Qam | Mcs::OfdmQpsk => 1_400 + p.saturating_mul(3),
+                Mcs::Msk4m => 380,
                 Mcs::Msk2m => 180,
                 Mcs::Msk1mFec => 400u32.max(air / 2),
                 Mcs::CssSf7 | Mcs::CssSf8 => 1_000,
@@ -1467,28 +1467,32 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
 
     fn sack_wait_us(&self, mcs: Mcs, payload_len: usize) -> u64 {
         if self.cfg.dual_core_rx {
-            u64::from(mcs.ack_timeout_ms(payload_len))
+            let base = u64::from(mcs.ack_timeout_ms(payload_len))
                 .saturating_mul(1_400)
-                .max(8_000)
+                .max(12_000);
+            let flush = u64::from(self.burst_tail_flush_raw_us(mcs));
+            // Always allow a tail-flush SACK (triggered on a lost terminal non-FRAG frame)
+            // plus SACK TX + TX-side SACK demod to arrive before the sender's SACK timeout.
+            base.max(flush.saturating_mul(2).saturating_add(4_000))
         } else {
             u64::from(mcs.sack_timeout_ms(payload_len)).saturating_mul(1_000)
         }
     }
 
-    fn burst_tail_flush_us(&self, mcs: Mcs) -> u32 {
-        // Must exceed one healthy inter-frame demod/air interval while staying strictly
-        // below `sack_wait_us / 3` so a lost terminal non-FRAG frame always flushes a
-        // partial SACK back to the sender before its SACK timeout fires.
+    /// Minimum inter-frame silence before RX flushes a partial SACK for a lost burst tail.
+    /// Exceeds 2x the inter-frame TX cadence so losing one mid-burst frame never causes RX
+    /// to transmit a premature SACK into the sender's remaining half-duplex burst frames.
+    fn burst_tail_flush_raw_us(&self, mcs: Mcs) -> u32 {
         let pay = self.max_payload_for_mcs(mcs);
         let air = mcs.frame_airtime_us(BASE_HDR_LEN + 14 + pay);
         let ifg = self.derived_ifg_us(mcs, pay);
         let p = pay as u32;
         let frame_proc_us: u32 = if self.cfg.dual_core_rx {
             match mcs {
-                Mcs::Ofdm64Qam | Mcs::Ofdm16Qam | Mcs::OfdmQpsk => 2_800 + p.saturating_mul(11),
-                Mcs::Msk4m => 1_000 + p.saturating_mul(4),
-                Mcs::Msk2m => 1_200 + p.saturating_mul(6),
-                Mcs::Msk1mFec => 1_800 + p.saturating_mul(12),
+                Mcs::Ofdm64Qam | Mcs::Ofdm16Qam | Mcs::OfdmQpsk => 3_200 + p.saturating_mul(14),
+                Mcs::Msk4m => 1_600 + p.saturating_mul(8),
+                Mcs::Msk2m => 2_400 + p.saturating_mul(10),
+                Mcs::Msk1mFec => 2_400 + p.saturating_mul(16),
                 Mcs::CssSf7 | Mcs::CssSf8 => 5_000,
             }
         } else {
@@ -1500,8 +1504,13 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
                 Mcs::CssSf7 | Mcs::CssSf8 => 5_000,
             }
         };
-        let raw = frame_proc_us.saturating_add(air).saturating_add(ifg);
-        let max_flush = ((self.sack_wait_us(mcs, pay) / 3) as u32).max(2_000);
+        frame_proc_us.saturating_add(air).saturating_add(ifg)
+    }
+
+    fn burst_tail_flush_us(&self, mcs: Mcs) -> u32 {
+        let pay = self.max_payload_for_mcs(mcs);
+        let raw = self.burst_tail_flush_raw_us(mcs);
+        let max_flush = ((self.sack_wait_us(mcs, pay) / 2) as u32).max(2_000);
         raw.min(max_flush)
     }
 }
@@ -1935,12 +1944,19 @@ mod tests {
             c.link.mcs_policy = McsPolicy::Fixed(mcs);
             let s: LinkSession<680, 8> = LinkSession::new(c);
             let pay = s.active_max_payload();
+            let air = u64::from(mcs.frame_airtime_us(BASE_HDR_LEN + 14 + pay));
+            let ifg = u64::from(s.derived_ifg_us(mcs, pay));
             let flush = u64::from(s.burst_tail_flush_us(mcs));
             let wait = s.sack_wait_us(mcs, pay);
             assert!(
-                flush <= wait / 3,
-                "mcs={mcs:?}: flush={flush}us must be <= sack_wait/3 ({}us)",
-                wait / 3
+                flush > air + ifg,
+                "mcs={mcs:?}: flush={flush}us must exceed one frame cadence ({}us) to avoid mid-burst collisions",
+                air + ifg
+            );
+            assert!(
+                flush * 2 + 4_000 <= wait,
+                "mcs={mcs:?}: 2*flush+4ms ({}us) must fit inside sack_wait ({wait}us)",
+                flush * 2 + 4_000
             );
         }
 

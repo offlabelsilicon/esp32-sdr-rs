@@ -140,20 +140,6 @@ fn fft_bfp_pie_work(
     }
 }
 
-/// Dedicated 64-pt PIE IFFT (avoids pulling `512/1024`-pt DRAM twiddle tables into callers
-/// that only ever transform 64-subcarrier OFDM symbols).
-#[inline]
-pub(crate) fn ifft64_bfp_pie(buf: &mut [Complex32; 64]) -> u8 {
-    let mut work = Align16(MaybeUninit::<[i16; 128]>::uninit());
-    fft_bfp_pie_work(
-        buf,
-        work.0.as_mut_ptr().cast::<i16>(),
-        BITREV_BYTES_64.as_ptr(),
-        FFT_TWIDDLES_256_DRAM.0.as_ptr(),
-        true,
-    )
-}
-
 /// Dispatches power-of-two `N in {64, 128, 256, 512, 1024}` to PIE SIMD, falling back
 /// to `sdr_core` for smaller sizes. Kept `#[inline]` so callers with statically-sized
 /// `[Complex32; 64]`/`[Complex32; 256]` buffers dead-code-eliminate the 5 KiB 512/1024-pt

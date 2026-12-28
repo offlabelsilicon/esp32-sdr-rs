@@ -578,7 +578,7 @@ impl<const CAP_WORDS: usize, const SLOTS: usize> RingBurstWriter<'_, CAP_WORDS, 
 
         let limit = if head == tail {
             // Only relocate tiny partial bursts (<= 1,024 words = <= 4 KiB, < 6 us) so
-            // Core 0's 16 us DMA callback never overruns copying a huge burst.
+            // Core 0's DMA loop never stalls copying a huge burst.
             let cur_end = self.start + self.len;
             if cur_end + n > CAP_WORDS
                 && self.start > 0

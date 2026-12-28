@@ -5,9 +5,9 @@ use core::mem::MaybeUninit;
 
 use sdr_core::{Complex32, DspAccel, OFDM_DATA_CARRIERS_64};
 
-use super::fft::{BFP_LIMIT, ifft64_bfp_pie, run_fft_stages_pie};
+use super::fft::{BFP_LIMIT, run_fft_stages_pie};
 use super::tables::{
-    Align16, BITREV_BYTES_64, FFT_TWIDDLES_256_DRAM, SIN256_DRAM, pie_cmul_vec_s16,
+    Align16, BITREV_BYTES_64, FFT_TWIDDLES_256_DRAM, SIN256_DRAM, pie_atan2_q32, pie_cmul_vec_s16,
     pie_ofdm_unpack_derotate_bitrev_64_s16, pie_rshift_s16, pie_s16_unpack_c32,
 };
 
@@ -101,46 +101,41 @@ fn ofdm_equalize_48_raw_pie(
     if !(0..=15).contains(&shift) {
         return false;
     }
-    let mut y_48 = Align16([0i16; 96]);
-    let mut w_48 = Align16([0i16; 96]);
-    let mut e_48 = Align16([0i16; 96]);
-    let mut rot_48 = Align16([0i16; 96]);
+    let mut y_48 = Align16(MaybeUninit::<[i16; 96]>::uninit());
+    let mut w_48 = Align16(MaybeUninit::<[i16; 96]>::uninit());
+    let mut e_48 = Align16(MaybeUninit::<[i16; 96]>::uninit());
+    let mut rot_48 = Align16(MaybeUninit::<[i16; 96]>::uninit());
+    let yp = y_48.0.as_mut_ptr().cast::<i16>();
+    let wp = w_48.0.as_mut_ptr().cast::<i16>();
+    let ep = e_48.0.as_mut_ptr().cast::<i16>();
+    let rp = rot_48.0.as_mut_ptr().cast::<i16>();
 
     for (idx, &(k, bin_u8)) in OFDM_DATA_CARRIERS_64.iter().enumerate() {
         let bin = usize::from(bin_u8);
         let off = idx << 1;
         let y = fft_sym[bin];
         let wb = w[bin];
-        y_48.0[off] = y.re.clamp(-32_767, 32_767) as i16;
-        y_48.0[off + 1] = y.im.clamp(-32_767, 32_767) as i16;
-        w_48.0[off] = wb.re.clamp(-32_767, 32_767) as i16;
-        w_48.0[off + 1] = wb.im.clamp(-32_767, 32_767) as i16;
-
         let corr = (cpe.wrapping_add(slope_per_k.wrapping_mul(i32::from(k))) as u32)
             .wrapping_add(0x0080_0000);
         let s_idx = (corr >> 24) as usize;
         let sn = SIN256_DRAM[s_idx];
         let c = SIN256_DRAM[(s_idx + 64) & 255];
-        rot_48.0[off] = c;
-        rot_48.0[off + 1] = sn.saturating_neg();
+        // SAFETY: `off + 1 < 96` for all `idx in 0..48`.
+        unsafe {
+            *yp.add(off) = y.re.clamp(-32_767, 32_767) as i16;
+            *yp.add(off + 1) = y.im.clamp(-32_767, 32_767) as i16;
+            *wp.add(off) = wb.re.clamp(-32_767, 32_767) as i16;
+            *wp.add(off + 1) = wb.im.clamp(-32_767, 32_767) as i16;
+            *rp.add(off) = c;
+            *rp.add(off + 1) = sn.saturating_neg();
+        }
     }
 
-    // SAFETY: All four buffers are 16-byte aligned `[i16; 96]` = 12 vectors of 4 complex `i16`s.
+    // SAFETY: `yp`, `wp`, `rp` are initialized across all 96 `i16` elements; all four
+    // buffers are 16-byte aligned (`12` vectors of 4 complex `i16`s).
     unsafe {
-        pie_cmul_vec_s16(
-            y_48.0.as_ptr(),
-            w_48.0.as_ptr(),
-            e_48.0.as_mut_ptr(),
-            12,
-            shift as u32,
-        );
-        pie_cmul_vec_s16(
-            e_48.0.as_ptr(),
-            rot_48.0.as_ptr(),
-            out_48.0.as_mut_ptr(),
-            12,
-            15,
-        );
+        pie_cmul_vec_s16(yp, wp, ep, 12, shift as u32);
+        pie_cmul_vec_s16(ep, rp, out_48.0.as_mut_ptr(), 12, 15);
     }
     true
 }
@@ -203,10 +198,16 @@ pub(crate) fn ofdm_eq_and_demap_symbol_iram(
         return;
     }
 
+    if n_coded == 0 || n_coded > llrs_flat.len() || *deint_idx >= n_coded || inv_stride >= n_coded {
+        return;
+    }
+    let dst_ptr = llrs_flat.as_mut_ptr();
     let mut idx = *deint_idx;
     let out_slice = &out_48.0;
     let mut push = |val: i8| {
-        llrs_flat[idx] = val;
+        // SAFETY: `idx < n_coded <= llrs_flat.len()` and `inv_stride < n_coded` ensure
+        // the single subtraction keeps `idx < n_coded` on every step.
+        unsafe { *dst_ptr.add(idx) = val };
         idx += inv_stride;
         if idx >= n_coded {
             idx -= n_coded;
@@ -284,9 +285,8 @@ pub(crate) fn ofdm_eq_and_demap_symbol_iram(
     *deint_idx = idx;
 }
 
-/// IRAM-resident `8.0 MS/s` OFDM cyclic-prefix + amplitude scaler (`64 -> 80` samples).
-#[esp_hal::ram]
-pub(crate) fn ofdm_render_sym_8m_iram(
+/// `8.0 MS/s` OFDM cyclic-prefix + amplitude scaler (`64 -> 80` samples, used for preamble/SIG).
+pub(crate) fn ofdm_render_sym_8m(
     buf: &[Complex32; 64],
     exp: u8,
     amp: i16,
@@ -306,22 +306,278 @@ pub(crate) fn ofdm_render_sym_8m_iram(
     }
 }
 
-/// IRAM-resident 4x coherent LTF time-domain averaging using 1-cycle `SIN256_DRAM` lookups.
+/// Shared IRAM-resident 16-iteration CORDIC `atan2(im, re)` backed by branchless ASM
+/// `pie_atan2_q32` (`~90 B` IRAM vs `1.7 KiB` unrolled Rust).
+#[esp_hal::ram]
+fn atan2_iram(im: i64, re: i64) -> i32 {
+    if re == 0 && im == 0 {
+        return 0;
+    }
+    let mut rx = re;
+    let mut ry = im;
+    let peak = rx.unsigned_abs().max(ry.unsigned_abs());
+    if peak > (1u64 << 28) {
+        let sh = (64 - peak.leading_zeros()) - 28;
+        rx >>= sh;
+        ry >>= sh;
+    } else if peak < (1u64 << 20) && peak > 0 {
+        let sh = 20 - (64 - peak.leading_zeros());
+        rx <<= sh;
+        ry <<= sh;
+    }
+    // SAFETY: `rx` and `ry` are scaled to `|x|, |y| <= 2^28` and `CORDIC_ATAN_DRAM` has 16 entries.
+    unsafe { pie_atan2_q32(ry as i32, rx as i32, CORDIC_ATAN_DRAM.as_ptr()) }
+}
+
+#[esp_hal::ram]
+fn eval_ltf_corr(
+    derot: &[(i16, i16); 176],
+    ltf_ref: &[(i16, i16); 64],
+    rel: usize,
+    tap_step: usize,
+) -> u32 {
+    let mut cr = 0i32;
+    let mut ci = 0i32;
+    let mut n = 0usize;
+    while n < 64 {
+        let samp = derot[rel + n];
+        let rf = ltf_ref[n];
+        let x_re = i32::from(samp.0);
+        let x_im = i32::from(samp.1);
+        let r_re = i32::from(rf.0);
+        let r_im = i32::from(rf.1);
+        cr += x_re * r_re + x_im * r_im;
+        ci += x_im * r_re - x_re * r_im;
+        n += tap_step;
+    }
+    let sr = cr >> 9;
+    let si = ci >> 9;
+    (sr * sr + si * si) as u32
+}
+
+/// IRAM-resident OFDM DC estimation + Schmidl-Cox STF coarse CFO + LTF fine timing sync
+/// using 1-cycle `SIN256_DRAM` lookups and stack-cached `LTF_TIME_REF` (zero Flash misses).
+#[allow(clippy::too_many_lines)]
+#[esp_hal::ram]
+pub(crate) fn ofdm_sync_iq10_iram(
+    words: &[u32],
+    ltf_time_ref: &[(i16, i16); 64],
+) -> Option<(i32, i32, i32, usize, usize)> {
+    const OFDM_N: usize = 64;
+    const OFDM_SYM: usize = 80;
+    const NUM_LTF: usize = 4;
+
+    let n8 = words.len() >> 1;
+    if n8 < 8 * OFDM_SYM {
+        return None;
+    }
+    // Cache the 256-byte LTF reference on stack so inner correlation loops never hit Flash.
+    let ltf_ref = *ltf_time_ref;
+
+    let step = (n8 >> 7).max(1);
+    let mut sum_i = 0i32;
+    let mut sum_q = 0i32;
+    let mut cnt = 0i32;
+    let mut k = 0usize;
+    while k < n8 && cnt < 128 {
+        let w0 = words[k << 1];
+        let w1 = words[(k << 1) + 1];
+        sum_i += (((w0 << 12) as i32) >> 22) + (((w1 << 12) as i32) >> 22);
+        sum_q += (((w0 << 22) as i32) >> 22) + (((w1 << 22) as i32) >> 22);
+        cnt += 1;
+        k += step;
+    }
+    let dc_i = sum_i / cnt.max(1);
+    let dc_q = sum_q / cnt.max(1);
+
+    let rx8 = |idx: usize| -> (i32, i32) {
+        let w0 = words[idx << 1];
+        let w1 = words[(idx << 1) + 1];
+        (
+            (((w0 << 12) as i32) >> 22) + (((w1 << 12) as i32) >> 22) - dc_i,
+            (((w0 << 22) as i32) >> 22) + (((w1 << 22) as i32) >> 22) - dc_q,
+        )
+    };
+
+    let stf_search_end = (n8 - 64).min(240);
+    let mut best_d = 0usize;
+    let mut best_num = 0u32;
+    let mut best_den = 1u32;
+    let mut best_p = (0i32, 0i32);
+    let mut d = 0usize;
+    while d < stf_search_end {
+        let mut p_re = 0i32;
+        let mut p_im = 0i32;
+        let mut r_pwr = 0u32;
+        let mut m = 0usize;
+        while m < 32 {
+            let (ar, ai) = rx8(d + m);
+            let (br, bi) = rx8(d + m + 32);
+            p_re += ar * br + ai * bi;
+            p_im += ar * bi - ai * br;
+            r_pwr = r_pwr.saturating_add((br * br + bi * bi) as u32);
+            m += 2;
+        }
+        if r_pwr > 16_384 {
+            let re32 = p_re >> 10;
+            let im32 = p_im >> 10;
+            let num = (re32 * re32 + im32 * im32) as u32;
+            let e32 = r_pwr >> 10;
+            let den = e32.saturating_mul(e32).max(1);
+            if u64::from(num) * u64::from(best_den) > u64::from(best_num) * u64::from(den) {
+                best_num = num;
+                best_den = den;
+                best_d = d;
+                best_p = (p_re, p_im);
+            }
+        }
+        d += 16;
+    }
+    if u64::from(best_num) * 20 < u64::from(best_den) * 7 {
+        return None;
+    }
+    let cfo_coarse = atan2_iram(i64::from(best_p.1), i64::from(best_p.0)) / 32;
+
+    let ltf_lo = best_d.saturating_add(136);
+    let ltf_hi = best_d
+        .saturating_add(240)
+        .min(n8.saturating_sub(OFDM_N + 4));
+    if ltf_lo >= ltf_hi {
+        return None;
+    }
+    let win_len = (ltf_hi - ltf_lo + OFDM_N).min(176);
+    let mut derot = [(0i16, 0i16); 176];
+    let step_u = cfo_coarse as u32;
+    let mut ph =
+        ((ltf_lo as i32 - best_d as i32).wrapping_mul(cfo_coarse) as u32).wrapping_add(0x0080_0000);
+    for (idx, slot) in derot[..win_len].iter_mut().enumerate() {
+        let (sr, si) = rx8(ltf_lo + idx);
+        let s_idx = (ph >> 24) as usize;
+        let sn = i32::from(SIN256_DRAM[s_idx]);
+        let c = i32::from(SIN256_DRAM[(s_idx + 64) & 255]);
+        let dr = ((sr * c + si * sn + 16_384) >> 15) as i16;
+        let di = ((si * c - sr * sn + 16_384) >> 15) as i16;
+        *slot = (dr, di);
+        ph = ph.wrapping_add(step_u);
+    }
+
+    let rel_max = win_len.saturating_sub(OFDM_N);
+    let mut peak_rel = 0usize;
+    let mut peak_val = 0u32;
+    let mut rel = 0usize;
+    while rel < rel_max {
+        let v = eval_ltf_corr(&derot, &ltf_ref, rel, 4);
+        if v > peak_val {
+            peak_val = v;
+            peak_rel = rel;
+        }
+        rel += 2;
+    }
+    let ref_lo = peak_rel.saturating_sub(3);
+    let ref_hi = (peak_rel + 3).min(rel_max.saturating_sub(1));
+    peak_val = 0;
+    for r in ref_lo..=ref_hi {
+        let v = eval_ltf_corr(&derot, &ltf_ref, r, 1);
+        if v > peak_val {
+            peak_val = v;
+            peak_rel = r;
+        }
+    }
+    let peak_pos = ltf_lo + peak_rel;
+
+    let eval_ltf_abs = |pos: usize| -> u32 {
+        let mut cr = 0i32;
+        let mut ci = 0i32;
+        let mut ph_c = ((pos as i32 - best_d as i32).wrapping_mul(cfo_coarse) as u32)
+            .wrapping_add(0x0080_0000);
+        let step2 = step_u.wrapping_mul(2);
+        let mut n = 0usize;
+        while n < OFDM_N {
+            let (sr, si) = rx8(pos + n);
+            let s_idx = (ph_c >> 24) as usize;
+            let sn = i32::from(SIN256_DRAM[s_idx]);
+            let c = i32::from(SIN256_DRAM[(s_idx + 64) & 255]);
+            let x_re = (sr * c + si * sn + 16_384) >> 15;
+            let x_im = (si * c - sr * sn + 16_384) >> 15;
+            let rf = ltf_ref[n];
+            let r_re = i32::from(rf.0);
+            let r_im = i32::from(rf.1);
+            cr += x_re * r_re + x_im * r_im;
+            ci += x_im * r_re - x_re * r_im;
+            ph_c = ph_c.wrapping_add(step2);
+            n += 2;
+        }
+        let sr = cr >> 8;
+        let si = ci >> 8;
+        (sr * sr + si * si) as u32
+    };
+
+    let mut best_ltf_idx = 0usize;
+    for step_back in 1..NUM_LTF {
+        if let Some(prev_pos) = peak_pos.checked_sub(step_back * OFDM_SYM)
+            && prev_pos >= 12
+            && u64::from(eval_ltf_abs(prev_pos)) * 20 >= u64::from(peak_val) * 7
+        {
+            best_ltf_idx = step_back;
+        }
+    }
+    Some((dc_i, dc_q, cfo_coarse, peak_pos, best_ltf_idx))
+}
+
+/// IRAM-resident 2-symbol fine CFO estimator + 4x coherent LTF time-domain averaging
+/// using 1-cycle `SIN256_DRAM` lookups, returning refined `cfo_total`.
 #[allow(clippy::too_many_arguments)]
 #[esp_hal::ram]
 pub(crate) fn ofdm_ltf_avg_iq10_iram(
     words: &[u32],
     ltf0_start: usize,
-    cfo_total: i32,
+    cfo_coarse: i32,
     dc_i: i32,
     dc_q: i32,
     avg_out: &mut [Complex32; 64],
-) {
+) -> i32 {
     avg_out.fill(Complex32::ZERO);
     let end_word = (ltf0_start + 3 * 80 + 64) << 1;
     if end_word > words.len() {
-        return;
+        return cfo_coarse;
     }
+
+    let mut pf_re = 0i32;
+    let mut pf_im = 0i32;
+    let step_u = cfo_coarse as u32;
+    let mut ph_a = 0x0080_0000u32;
+    let mut ph_b = (160i32.wrapping_mul(cfo_coarse) as u32).wrapping_add(0x0080_0000);
+    for n in 0..64usize {
+        let early_w = (ltf0_start + n) << 1;
+        let wa0 = words[early_w];
+        let wa1 = words[early_w + 1];
+        let sar = (((wa0 << 12) as i32) >> 22) + (((wa1 << 12) as i32) >> 22) - dc_i;
+        let sai = (((wa0 << 22) as i32) >> 22) + (((wa1 << 22) as i32) >> 22) - dc_q;
+        let ia = (ph_a >> 24) as usize;
+        let sna = i32::from(SIN256_DRAM[ia]);
+        let ca = i32::from(SIN256_DRAM[(ia + 64) & 255]);
+        let ar = (sar * ca + sai * sna + 16_384) >> 15;
+        let ai = (sai * ca - sar * sna + 16_384) >> 15;
+
+        let late_w = (ltf0_start + 160 + n) << 1;
+        let wb0 = words[late_w];
+        let wb1 = words[late_w + 1];
+        let sbr = (((wb0 << 12) as i32) >> 22) + (((wb1 << 12) as i32) >> 22) - dc_i;
+        let sbi = (((wb0 << 22) as i32) >> 22) + (((wb1 << 22) as i32) >> 22) - dc_q;
+        let ib = (ph_b >> 24) as usize;
+        let snb = i32::from(SIN256_DRAM[ib]);
+        let cb = i32::from(SIN256_DRAM[(ib + 64) & 255]);
+        let br = (sbr * cb + sbi * snb + 16_384) >> 15;
+        let bi = (sbi * cb - sbr * snb + 16_384) >> 15;
+
+        pf_re += ar * br + ai * bi;
+        pf_im += ar * bi - ai * br;
+        ph_a = ph_a.wrapping_add(step_u);
+        ph_b = ph_b.wrapping_add(step_u);
+    }
+    let cfo_fine = atan2_iram(i64::from(pf_im), i64::from(pf_re)) / 160;
+    let cfo_total = cfo_coarse.wrapping_add(cfo_fine);
+
     let cfo_step_u = cfo_total as u32;
     for s in 0..4usize {
         let sym_start = ltf0_start + s * 80;
@@ -342,6 +598,7 @@ pub(crate) fn ofdm_ltf_avg_iq10_iram(
             phase = phase.wrapping_add(cfo_step_u);
         }
     }
+    cfo_total
 }
 
 /// IRAM-resident `5x` linear-interpolation OFDM TX symbol renderer emitting `400`
@@ -361,8 +618,7 @@ pub(crate) fn ofdm_interp5x_dac_iq10_iram(
     }
     let mut p_re = i32::from(prev.re);
     let mut p_im = i32::from(prev.im);
-    let mut pos = 0usize;
-    for &next_s in sym {
+    for (dst, &next_s) in out[..400].as_chunks_mut::<5>().0.iter_mut().zip(sym.iter()) {
         let n_re = i32::from(next_s.re);
         let n_im = i32::from(next_s.im);
         let d_re = n_re - p_re;
@@ -372,18 +628,17 @@ pub(crate) fn ofdm_interp5x_dac_iq10_iram(
         let s_im = d_im * 6_554;
         let mut a_re = s_re + 16_384;
         let mut a_im = s_im + 16_384;
-        out[pos] = pack_dac(p_re + (a_re >> 15), p_im + (a_im >> 15));
+        dst[0] = pack_dac(p_re + (a_re >> 15), p_im + (a_im >> 15));
         a_re += s_re;
         a_im += s_im;
-        out[pos + 1] = pack_dac(p_re + (a_re >> 15), p_im + (a_im >> 15));
+        dst[1] = pack_dac(p_re + (a_re >> 15), p_im + (a_im >> 15));
         a_re += s_re;
         a_im += s_im;
-        out[pos + 2] = pack_dac(p_re + (a_re >> 15), p_im + (a_im >> 15));
+        dst[2] = pack_dac(p_re + (a_re >> 15), p_im + (a_im >> 15));
         a_re += s_re;
         a_im += s_im;
-        out[pos + 3] = pack_dac(p_re + (a_re >> 15), p_im + (a_im >> 15));
-        out[pos + 4] = pack_dac(n_re, n_im);
-        pos += 5;
+        dst[3] = pack_dac(p_re + (a_re >> 15), p_im + (a_im >> 15));
+        dst[4] = pack_dac(n_re, n_im);
         p_re = n_re;
         p_im = n_im;
     }
@@ -403,16 +658,19 @@ static CONV_K7_LUT_DRAM: [u8; 128] = {
     lut
 };
 
-/// DRAM-resident 48-carrier FFT bin index table for zero-Flash-miss OFDM symbol mapping.
+/// DRAM-resident bit-reversed `[i16; 128]` destination offsets (`bitrev(bin) * 2`) for
+/// direct-to-PIE-IFFT 48-carrier OFDM symbol mapping.
 #[unsafe(link_section = ".data")]
-static OFDM_DATA_BINS_DRAM: [u8; 48] = {
-    let mut bins = [0u8; 48];
+static OFDM_DATA_REV_I16_DRAM: [u8; 48] = {
+    let mut offs = [0u8; 48];
     let mut i = 0usize;
     while i < 48 {
-        bins[i] = OFDM_DATA_CARRIERS_64[i].1;
+        let bin = OFDM_DATA_CARRIERS_64[i].1;
+        let rev = bin.reverse_bits() >> 2;
+        offs[i] = rev << 1;
         i += 1;
     }
-    bins
+    offs
 };
 
 /// DRAM-resident Q12 4-PAM & 8-PAM Gray-coded constellation tables.
@@ -451,10 +709,9 @@ static CORDIC_ATAN_DRAM: [i32; 16] = [
     20_861,
 ];
 
-/// IRAM-resident PN9 whitening + `K=7` convolutional encoder + coprime bit-packed interleaver
-/// (compact single-loop implementation, `< 400 B` IRAM).
-#[esp_hal::ram]
-pub(crate) fn ofdm_encode_interleave_iram(
+/// PN9 whitening + `K=7` convolutional encoder + coprime bit-packed interleaver using
+/// DRAM-resident `CONV_K7_LUT_DRAM` (runs from Flash I-cache to preserve IRAM/DRAM headroom).
+pub(crate) fn ofdm_encode_interleave(
     wire_frame: &[u8],
     net_id: u16,
     rate: sdr_core::CodeRate,
@@ -549,7 +806,8 @@ pub(crate) fn ofdm_encode_interleave_iram(
     }
 }
 
-/// Fused IRAM OFDM data symbol modulator (subcarrier map + PIE 64-pt IFFT + CP render + 5x DAC).
+/// Fused IRAM OFDM data symbol modulator mapping 48 subcarriers + 4 pilots directly into
+/// bit-reversed `Align16<[i16; 128]>` for 1-pass PIE 64-pt IFFT + CP render + 5x DAC.
 #[esp_hal::ram]
 pub(crate) fn ofdm_tx_data_sym_dac_iq10_iram(
     inter_bits: &[u8],
@@ -563,69 +821,93 @@ pub(crate) fn ofdm_tx_data_sym_dac_iq10_iram(
     fn bit(buf: &[u8], idx: usize) -> usize {
         usize::from((buf[idx >> 3] >> (idx & 7)) & 1)
     }
-    let mut freq = [Complex32::ZERO; 64];
+    // Pre-scale by `<< 1` (`peak <= 8,848 <= BFP_LIMIT = 13,000`) and negate imaginary
+    // parts in place for bit-exact PIE IFFT without intermediate `[Complex32; 64]` passes.
+    let mut work = Align16([0i16; 128]);
     match mod_code {
         0 => {
-            for (sc, &bin_u8) in OFDM_DATA_BINS_DRAM.iter().enumerate() {
+            for (sc, &rev_off) in OFDM_DATA_REV_I16_DRAM.iter().enumerate() {
                 let off = bit_base + (sc << 1);
-                freq[usize::from(bin_u8)] = Complex32::new(
-                    if bit(inter_bits, off) != 0 {
-                        2_896
-                    } else {
-                        -2_896
-                    },
-                    if bit(inter_bits, off + 1) != 0 {
-                        2_896
-                    } else {
-                        -2_896
-                    },
-                );
+                let ro = usize::from(rev_off);
+                work.0[ro] = if bit(inter_bits, off) != 0 {
+                    5_792
+                } else {
+                    -5_792
+                };
+                work.0[ro + 1] = if bit(inter_bits, off + 1) != 0 {
+                    -5_792
+                } else {
+                    5_792
+                };
             }
         }
         1 => {
-            for (sc, &bin_u8) in OFDM_DATA_BINS_DRAM.iter().enumerate() {
+            for (sc, &rev_off) in OFDM_DATA_REV_I16_DRAM.iter().enumerate() {
                 let off = bit_base + (sc << 2);
+                let ro = usize::from(rev_off);
                 let r = (bit(inter_bits, off) << 1) | bit(inter_bits, off + 1);
                 let i = (bit(inter_bits, off + 2) << 1) | bit(inter_bits, off + 3);
-                freq[usize::from(bin_u8)] =
-                    Complex32::new(i32::from(PAM4_DRAM[r]), i32::from(PAM4_DRAM[i]));
+                work.0[ro] = PAM4_DRAM[r] << 1;
+                work.0[ro + 1] = -(PAM4_DRAM[i] << 1);
             }
         }
         2 => {
-            for (sc, &bin_u8) in OFDM_DATA_BINS_DRAM.iter().enumerate() {
+            for (sc, &rev_off) in OFDM_DATA_REV_I16_DRAM.iter().enumerate() {
                 let off = bit_base + sc * 6;
+                let ro = usize::from(rev_off);
                 let r = (bit(inter_bits, off) << 2)
                     | (bit(inter_bits, off + 1) << 1)
                     | bit(inter_bits, off + 2);
                 let i = (bit(inter_bits, off + 3) << 2)
                     | (bit(inter_bits, off + 4) << 1)
                     | bit(inter_bits, off + 5);
-                freq[usize::from(bin_u8)] =
-                    Complex32::new(i32::from(PAM8_DRAM[r]), i32::from(PAM8_DRAM[i]));
+                work.0[ro] = PAM8_DRAM[r] << 1;
+                work.0[ro + 1] = -(PAM8_DRAM[i] << 1);
             }
         }
         _ => {
-            for (sc, &bin_u8) in OFDM_DATA_BINS_DRAM.iter().enumerate() {
+            for (sc, &rev_off) in OFDM_DATA_REV_I16_DRAM.iter().enumerate() {
                 let off = bit_base + sc;
-                freq[usize::from(bin_u8)] = Complex32::new(
-                    if bit(inter_bits, off) != 0 {
-                        4_096
-                    } else {
-                        -4_096
-                    },
-                    0,
-                );
+                let ro = usize::from(rev_off);
+                work.0[ro] = if bit(inter_bits, off) != 0 {
+                    8_192
+                } else {
+                    -8_192
+                };
             }
         }
     }
-    freq[43] = Complex32::new(4_096, 0);
-    freq[57] = Complex32::new(4_096, 0);
-    freq[7] = Complex32::new(4_096, 0);
-    freq[21] = Complex32::new(-4_096, 0);
+    // Bit-reversed `[i16; 128]` indices of pilot bins {43, 57, 7, 21}:
+    // rev6(43)=53 -> 106, rev6(57)=39 -> 78, rev6(7)=56 -> 112, rev6(21)=42 -> 84.
+    work.0[106] = 8_192;
+    work.0[78] = 8_192;
+    work.0[112] = 8_192;
+    work.0[84] = -8_192;
 
-    let exp = ifft64_bfp_pie(&mut freq);
+    // SAFETY: `work` is 16-byte aligned and initialized across 64 complex `i16` elements.
+    let stage_shifts =
+        unsafe { run_fft_stages_pie(work.0.as_mut_ptr(), 64, FFT_TWIDDLES_256_DRAM.0.as_ptr()) };
+
+    let a = i32::from(amp);
+    let (up_sh, down_sh) = if stage_shifts >= 1 {
+        (u32::from(stage_shifts - 1).min(6), 0u32)
+    } else {
+        (0u32, 1u32)
+    };
     let mut cur_sym = [sdr_core::Sample::ZERO; 80];
-    ofdm_render_sym_8m_iram(&freq, exp, amp, &mut cur_sym);
+    let scale_sample = |idx: usize| -> sdr_core::Sample {
+        let re_raw = (i32::from(work.0[idx << 1]) >> down_sh) << up_sh;
+        let im_raw = ((-i32::from(work.0[(idx << 1) + 1])) >> down_sh) << up_sh;
+        let re = ((re_raw * a + 65_536) >> 17).clamp(-240, 240) as i16;
+        let im = ((im_raw * a + 65_536) >> 17).clamp(-240, 240) as i16;
+        sdr_core::Sample::new(re, im)
+    };
+    for (i, slot) in cur_sym[..16].iter_mut().enumerate() {
+        *slot = scale_sample(48 + i);
+    }
+    for (i, slot) in cur_sym[16..].iter_mut().enumerate() {
+        *slot = scale_sample(i);
+    }
     ofdm_interp5x_dac_iq10_iram(prev, &cur_sym, out);
     cur_sym[79]
 }
@@ -640,54 +922,6 @@ pub(crate) fn ofdm_estimate_pilots_phase_iram(
     exp_y: u8,
     exp_ltf: u8,
 ) -> (i32, i32, i32) {
-    #[inline]
-    fn atan2_iram(im: i64, re: i64) -> i32 {
-        if re == 0 && im == 0 {
-            return 0;
-        }
-        let mut rx = re;
-        let mut ry = im;
-        let peak = rx.unsigned_abs().max(ry.unsigned_abs());
-        if peak > (1u64 << 28) {
-            let sh = (64 - peak.leading_zeros()) - 28;
-            rx >>= sh;
-            ry >>= sh;
-        } else if peak < (1u64 << 20) && peak > 0 {
-            let sh = 20 - (64 - peak.leading_zeros());
-            rx <<= sh;
-            ry <<= sh;
-        }
-        let mut x = rx as i32;
-        let mut y = ry as i32;
-        let mut ang = 0i32;
-        if x < 0 {
-            if y >= 0 {
-                let nx = y;
-                y = -x;
-                x = nx;
-                ang = 1 << 30;
-            } else {
-                let nx = -y;
-                y = x;
-                x = nx;
-                ang = -(1 << 30);
-            }
-        }
-        for (i, &step_ang) in CORDIC_ATAN_DRAM.iter().enumerate() {
-            let dx = x >> i;
-            let dy = y >> i;
-            if y > 0 {
-                x += dy;
-                y -= dx;
-                ang = ang.wrapping_add(step_ang);
-            } else {
-                x -= dy;
-                y += dx;
-                ang = ang.wrapping_sub(step_ang);
-            }
-        }
-        ang
-    }
     const PILOT_BINS: [usize; 4] = [43, 57, 7, 21];
     const PILOT_SIGNS: [i32; 4] = [1, 1, 1, -1];
     let shift = i32::from(w_shift) - (i32::from(exp_y) - i32::from(exp_ltf));

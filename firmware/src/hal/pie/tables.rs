@@ -338,6 +338,15 @@ unsafe extern "C" {
         inverse: u32,
     );
     pub(crate) fn pie_vadds_s8_aligned(acc: *mut i8, inc: *const i8, n_vecs16: u32);
+    pub(crate) fn pie_viterbi_tb_emit_bytes(
+        surv_last: *const u64,
+        state: u32,
+        converge_steps: u32,
+        emit_bytes: u32,
+        out_end: *mut u8,
+    ) -> u32;
+    pub(crate) fn pie_max_abs_s8_aligned(src: *const i8, n_vecs16: u32) -> u32;
+    pub(crate) fn pie_atan2_q32(y: i32, x: i32, atan_tbl16: *const i32) -> i32;
     pub(crate) fn pie_dechirp_s16_peak(
         chips: *const i16,
         ref_chirp: *const i16,

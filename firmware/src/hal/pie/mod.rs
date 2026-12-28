@@ -145,7 +145,7 @@ impl DspAccel for Esp32S3Pie {
         stride: usize,
         inter_bits: &mut [u8],
     ) {
-        ofdm::ofdm_encode_interleave_iram(wire_frame, net_id, rate, n_coded, stride, inter_bits);
+        ofdm::ofdm_encode_interleave(wire_frame, net_id, rate, n_coded, stride, inter_bits);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -176,7 +176,16 @@ impl DspAccel for Esp32S3Pie {
 
     #[inline]
     fn ofdm_render_sym_8m(self, buf: &[Complex32; 64], exp: u8, amp: i16, out: &mut [Sample; 80]) {
-        ofdm::ofdm_render_sym_8m_iram(buf, exp, amp, out);
+        ofdm::ofdm_render_sym_8m(buf, exp, amp, out);
+    }
+
+    #[inline]
+    fn ofdm_sync_iq10(
+        self,
+        words: &[u32],
+        ltf_time_ref: &[(i16, i16); 64],
+    ) -> Option<(i32, i32, i32, usize, usize)> {
+        ofdm::ofdm_sync_iq10_iram(words, ltf_time_ref)
     }
 
     #[inline]
@@ -184,12 +193,12 @@ impl DspAccel for Esp32S3Pie {
         self,
         words: &[u32],
         ltf0_start: usize,
-        cfo_total: i32,
+        cfo_coarse: i32,
         dc_i: i32,
         dc_q: i32,
         avg_out: &mut [Complex32; 64],
-    ) {
-        ofdm::ofdm_ltf_avg_iq10_iram(words, ltf0_start, cfo_total, dc_i, dc_q, avg_out);
+    ) -> i32 {
+        ofdm::ofdm_ltf_avg_iq10_iram(words, ltf0_start, cfo_coarse, dc_i, dc_q, avg_out)
     }
 
     #[inline]

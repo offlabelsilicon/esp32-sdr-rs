@@ -26,6 +26,74 @@ pub const OFDM_DATA_CARRIERS_64: [(i8, u8); 48] = {
     out
 };
 
+/// 16-iteration fixed-point CORDIC `atan2(im, re)` returning full-turn signed Q32 angle.
+#[inline]
+fn atan2_cordic_q32(im: i64, re: i64) -> i32 {
+    const CORDIC_ATAN: [i32; 16] = [
+        536_870_912,
+        316_933_406,
+        167_458_907,
+        85_004_756,
+        42_667_331,
+        21_354_465,
+        10_679_838,
+        5_340_245,
+        2_670_163,
+        1_335_087,
+        667_544,
+        333_772,
+        166_886,
+        83_443,
+        41_722,
+        20_861,
+    ];
+    if re == 0 && im == 0 {
+        return 0;
+    }
+    let mut rx = re;
+    let mut ry = im;
+    let peak = rx.unsigned_abs().max(ry.unsigned_abs());
+    if peak > (1u64 << 28) {
+        let sh = (64 - peak.leading_zeros()) - 28;
+        rx >>= sh;
+        ry >>= sh;
+    } else if peak < (1u64 << 20) && peak > 0 {
+        let sh = 20 - (64 - peak.leading_zeros());
+        rx <<= sh;
+        ry <<= sh;
+    }
+    let mut x = rx as i32;
+    let mut y = ry as i32;
+    let mut ang = 0i32;
+    if x < 0 {
+        if y >= 0 {
+            let nx = y;
+            y = -x;
+            x = nx;
+            ang = 1 << 30;
+        } else {
+            let nx = -y;
+            y = x;
+            x = nx;
+            ang = -(1 << 30);
+        }
+    }
+    for (i, &step_ang) in CORDIC_ATAN.iter().enumerate() {
+        let dx = x >> i;
+        let dy = y >> i;
+        if y > 0 {
+            x += dy;
+            y -= dx;
+            ang = ang.wrapping_add(step_ang);
+        } else {
+            x -= dy;
+            y += dx;
+            ang = ang.wrapping_sub(step_ang);
+        }
+    }
+    ang
+}
+
 /// Hardware-acceleration backend for hot Layer-1 DSP & crypto kernels.
 pub trait DspAccel: Copy {
     /// Compile-time flag indicating whether [`Self::aes128_encrypt_block_opt`]
@@ -346,7 +414,7 @@ pub trait DspAccel: Copy {
     }
 
     /// Streams `net_id`-seeded PN9 whitening + `K = 7` convolutional encoding + coprime
-    /// bit-packed interleaving directly into `inter_bits` (IRAM-resident on `ESP32-S3`).
+    /// bit-packed interleaving directly into `inter_bits` (uses a DRAM `K=7` LUT on `ESP32-S3`).
     #[allow(clippy::too_many_lines)]
     #[inline]
     fn ofdm_encode_interleave(
@@ -581,72 +649,6 @@ pub trait DspAccel: Copy {
     ) -> (i32, i32, i32) {
         const PILOT_BINS: [usize; 4] = [43, 57, 7, 21];
         const PILOT_SIGNS: [i32; 4] = [1, 1, 1, -1];
-        const CORDIC_ATAN: [i32; 16] = [
-            536_870_912,
-            316_933_406,
-            167_458_907,
-            85_004_756,
-            42_667_331,
-            21_354_465,
-            10_679_838,
-            5_340_245,
-            2_670_163,
-            1_335_087,
-            667_544,
-            333_772,
-            166_886,
-            83_443,
-            41_722,
-            20_861,
-        ];
-        #[inline]
-        fn atan2_cordic(im: i64, re: i64) -> i32 {
-            if re == 0 && im == 0 {
-                return 0;
-            }
-            let mut rx = re;
-            let mut ry = im;
-            let peak = rx.unsigned_abs().max(ry.unsigned_abs());
-            if peak > (1u64 << 28) {
-                let sh = (64 - peak.leading_zeros()) - 28;
-                rx >>= sh;
-                ry >>= sh;
-            } else if peak < (1u64 << 20) && peak > 0 {
-                let sh = 20 - (64 - peak.leading_zeros());
-                rx <<= sh;
-                ry <<= sh;
-            }
-            let mut x = rx as i32;
-            let mut y = ry as i32;
-            let mut ang = 0i32;
-            if x < 0 {
-                if y >= 0 {
-                    let nx = y;
-                    y = -x;
-                    x = nx;
-                    ang = 1 << 30;
-                } else {
-                    let nx = -y;
-                    y = x;
-                    x = nx;
-                    ang = -(1 << 30);
-                }
-            }
-            for (i, &step_ang) in CORDIC_ATAN.iter().enumerate() {
-                let dx = x >> i;
-                let dy = y >> i;
-                if y > 0 {
-                    x += dy;
-                    y -= dx;
-                    ang = ang.wrapping_add(step_ang);
-                } else {
-                    x -= dy;
-                    y += dx;
-                    ang = ang.wrapping_sub(step_ang);
-                }
-            }
-            ang
-        }
         let shift = i32::from(w_shift) - (i32::from(exp_y) - i32::from(exp_ltf));
         let mut p = [Complex32::ZERO; 4];
         for i in 0..4 {
@@ -681,19 +683,19 @@ pub trait DspAccel: Copy {
             i64::from(p[0].re) + i64::from(p[1].re) + i64::from(p[2].re) + i64::from(p[3].re);
         let sum_im =
             i64::from(p[0].im) + i64::from(p[1].im) + i64::from(p[2].im) + i64::from(p[3].im);
-        let cpe = atan2_cordic(sum_im, sum_re);
+        let cpe = atan2_cordic_q32(sum_im, sum_re);
         let l_re = i64::from(p[0].re) + i64::from(p[1].re);
         let l_im = i64::from(p[0].im) + i64::from(p[1].im);
         let r_re = i64::from(p[2].re) + i64::from(p[3].re);
         let r_im = i64::from(p[2].im) + i64::from(p[3].im);
         let cross_re = r_re * l_re + r_im * l_im;
         let cross_im = r_im * l_re - r_re * l_im;
-        let slope_per_k = atan2_cordic(cross_im, cross_re) / 28;
+        let slope_per_k = atan2_cordic_q32(cross_im, cross_re) / 28;
         (shift, cpe, slope_per_k)
     }
 
     /// Converts one `64`-pt IFFT symbol (`buf`, `exp`) into an `80`-sample `8.0 MS/s`
-    /// cyclic-prefixed OFDM symbol scaled by `amp` (IRAM-resident on `ESP32-S3`).
+    /// cyclic-prefixed OFDM symbol scaled by `amp`.
     #[inline]
     fn ofdm_render_sym_8m(self, buf: &[Complex32; 64], exp: u8, amp: i16, out: &mut [Sample; 80]) {
         let a = i32::from(amp);
@@ -710,19 +712,236 @@ pub trait DspAccel: Copy {
         }
     }
 
-    /// Computes fine 2-symbol LTF phase correlation `(pf_re, pf_im)` and coherently averages
-    /// all 4 LTF symbols into `avg_out` (`[Complex32; 64]`) in IRAM on `ESP32-S3`.
+    /// Performs OFDM DC estimation, Schmidl-Cox STF coarse CFO sync, and LTF fine timing
+    /// correlation over `16 MS/s` packed `iq10` words (`2x`-boxcar decimated to `8 MS/s`),
+    /// returning `Some((dc_i, dc_q, cfo_coarse, peak_pos, best_ltf_idx))`.
+    /// Runs in IRAM with DRAM sine tables on `ESP32-S3`.
+    #[allow(clippy::too_many_lines)]
+    #[inline]
+    fn ofdm_sync_iq10(
+        self,
+        words: &[u32],
+        ltf_time_ref: &[(i16, i16); 64],
+    ) -> Option<(i32, i32, i32, usize, usize)> {
+        const OFDM_N: usize = 64;
+        const OFDM_SYM: usize = 80;
+        const NUM_LTF: usize = 4;
+
+        let n8 = words.len() / 2;
+        if n8 < 8 * OFDM_SYM {
+            return None;
+        }
+        let step = (n8 / 128).max(1);
+        let mut sum_i = 0i32;
+        let mut sum_q = 0i32;
+        let mut cnt = 0i32;
+        let mut k = 0usize;
+        while k < n8 && cnt < 128 {
+            let s0 = Sample::from_esp_iq10(words[k << 1]);
+            let s1 = Sample::from_esp_iq10(words[(k << 1) + 1]);
+            sum_i += i32::from(s0.re) + i32::from(s1.re);
+            sum_q += i32::from(s0.im) + i32::from(s1.im);
+            cnt += 1;
+            k += step;
+        }
+        let dc_i = sum_i / cnt.max(1);
+        let dc_q = sum_q / cnt.max(1);
+
+        let rx8 = |idx: usize| -> (i32, i32) {
+            let s0 = Sample::from_esp_iq10(words[idx << 1]);
+            let s1 = Sample::from_esp_iq10(words[(idx << 1) + 1]);
+            (
+                i32::from(s0.re) + i32::from(s1.re) - dc_i,
+                i32::from(s0.im) + i32::from(s1.im) - dc_q,
+            )
+        };
+
+        let stf_search_end = (n8 - 64).min(240);
+        let mut best_d = 0usize;
+        let mut best_num = 0u32;
+        let mut best_den = 1u32;
+        let mut best_p = (0i32, 0i32);
+        let mut d = 0usize;
+        while d < stf_search_end {
+            let mut p_re = 0i32;
+            let mut p_im = 0i32;
+            let mut r_pwr = 0u32;
+            let mut m = 0usize;
+            while m < 32 {
+                let (ar, ai) = rx8(d + m);
+                let (br, bi) = rx8(d + m + 32);
+                p_re += ar * br + ai * bi;
+                p_im += ar * bi - ai * br;
+                r_pwr = r_pwr.saturating_add((br * br + bi * bi) as u32);
+                m += 2;
+            }
+            if r_pwr > 16_384 {
+                let re32 = p_re >> 10;
+                let im32 = p_im >> 10;
+                let num = (re32 * re32 + im32 * im32) as u32;
+                let e32 = r_pwr >> 10;
+                let den = e32.saturating_mul(e32).max(1);
+                if u64::from(num) * u64::from(best_den) > u64::from(best_num) * u64::from(den) {
+                    best_num = num;
+                    best_den = den;
+                    best_d = d;
+                    best_p = (p_re, p_im);
+                }
+            }
+            d += 16;
+        }
+        if u64::from(best_num) * 20 < u64::from(best_den) * 7 {
+            return None;
+        }
+        let cfo_coarse = atan2_cordic_q32(i64::from(best_p.1), i64::from(best_p.0)) / 32;
+
+        let ltf_lo = best_d.saturating_add(136);
+        let ltf_hi = best_d
+            .saturating_add(240)
+            .min(n8.saturating_sub(OFDM_N + 4));
+        if ltf_lo >= ltf_hi {
+            return None;
+        }
+        let win_len = (ltf_hi - ltf_lo + OFDM_N).min(176);
+        let mut derot = [(0i16, 0i16); 176];
+        let step_u = cfo_coarse as u32;
+        let mut ph = ((ltf_lo as i32 - best_d as i32).wrapping_mul(cfo_coarse)) as u32;
+        for (idx, slot) in derot[..win_len].iter_mut().enumerate() {
+            let (sr, si) = rx8(ltf_lo + idx);
+            let (sn, c) = sincos_interp_q15(ph);
+            let dr = ((sr * c + si * sn + 16_384) >> 15) as i16;
+            let di = ((si * c - sr * sn + 16_384) >> 15) as i16;
+            *slot = (dr, di);
+            ph = ph.wrapping_add(step_u);
+        }
+
+        let eval_ltf_corr = |rel: usize, tap_step: usize| -> u32 {
+            let mut cr = 0i32;
+            let mut ci = 0i32;
+            let mut n = 0usize;
+            while n < OFDM_N {
+                let samp = derot[rel + n];
+                let rf = ltf_time_ref[n];
+                let x_re = i32::from(samp.0);
+                let x_im = i32::from(samp.1);
+                let r_re = i32::from(rf.0);
+                let r_im = i32::from(rf.1);
+                cr += x_re * r_re + x_im * r_im;
+                ci += x_im * r_re - x_re * r_im;
+                n += tap_step;
+            }
+            let sr = cr >> 9;
+            let si = ci >> 9;
+            (sr * sr + si * si) as u32
+        };
+
+        let rel_max = win_len.saturating_sub(OFDM_N);
+        let mut peak_rel = 0usize;
+        let mut peak_val = 0u32;
+        let mut rel = 0usize;
+        while rel < rel_max {
+            let v = eval_ltf_corr(rel, 4);
+            if v > peak_val {
+                peak_val = v;
+                peak_rel = rel;
+            }
+            rel += 2;
+        }
+        let ref_lo = peak_rel.saturating_sub(3);
+        let ref_hi = (peak_rel + 3).min(rel_max.saturating_sub(1));
+        peak_val = 0;
+        for r in ref_lo..=ref_hi {
+            let v = eval_ltf_corr(r, 1);
+            if v > peak_val {
+                peak_val = v;
+                peak_rel = r;
+            }
+        }
+        let peak_pos = ltf_lo + peak_rel;
+
+        let eval_ltf_abs = |pos: usize| -> u32 {
+            let mut cr = 0i32;
+            let mut ci = 0i32;
+            let mut ph_c = ((pos as i32 - best_d as i32).wrapping_mul(cfo_coarse)) as u32;
+            let mut n = 0usize;
+            while n < OFDM_N {
+                let (sr, si) = rx8(pos + n);
+                let (sn, c) = sincos_interp_q15(ph_c);
+                let x_re = (sr * c + si * sn + 16_384) >> 15;
+                let x_im = (si * c - sr * sn + 16_384) >> 15;
+                let rf = ltf_time_ref[n];
+                let r_re = i32::from(rf.0);
+                let r_im = i32::from(rf.1);
+                cr += x_re * r_re + x_im * r_im;
+                ci += x_im * r_re - x_re * r_im;
+                ph_c = ph_c.wrapping_add(step_u.wrapping_mul(2));
+                n += 2;
+            }
+            let sr = cr >> 8;
+            let si = ci >> 8;
+            (sr * sr + si * si) as u32
+        };
+
+        let mut best_ltf_idx = 0usize;
+        for step_back in 1..NUM_LTF {
+            if let Some(prev_pos) = peak_pos.checked_sub(step_back * OFDM_SYM)
+                && prev_pos >= 12
+                && u64::from(eval_ltf_abs(prev_pos)) * 20 >= u64::from(peak_val) * 7
+            {
+                best_ltf_idx = step_back;
+            }
+        }
+        Some((dc_i, dc_q, cfo_coarse, peak_pos, best_ltf_idx))
+    }
+
+    /// Refines fine CFO across a 2-symbol LTF lag (`160` samples) and coherently averages
+    /// all 4 LTF symbols into `avg_out` (`[Complex32; 64]`), returning `cfo_total`.
+    /// Runs in IRAM with DRAM sine tables on `ESP32-S3`.
     #[allow(clippy::too_many_arguments)]
     #[inline]
     fn ofdm_ltf_avg_iq10(
         self,
         words: &[u32],
         ltf0_start: usize,
-        cfo_total: i32,
+        cfo_coarse: i32,
         dc_i: i32,
         dc_q: i32,
         avg_out: &mut [Complex32; 64],
-    ) {
+    ) -> i32 {
+        let mut pf_re = 0i32;
+        let mut pf_im = 0i32;
+        let step_u = cfo_coarse as u32;
+        let a_base = ltf0_start;
+        let b_base = ltf0_start + 160;
+        let mut ph_a = 0u32;
+        let mut ph_b = 160i32.wrapping_mul(cfo_coarse) as u32;
+        for n in 0..64usize {
+            let ka = a_base + n;
+            let sa0 = Sample::from_esp_iq10(words[ka << 1]);
+            let sa1 = Sample::from_esp_iq10(words[(ka << 1) + 1]);
+            let sar = i32::from(sa0.re) + i32::from(sa1.re) - dc_i;
+            let sai = i32::from(sa0.im) + i32::from(sa1.im) - dc_q;
+            let (sna, ca) = sincos_interp_q15(ph_a);
+            let ar = (sar * ca + sai * sna + 16_384) >> 15;
+            let ai = (sai * ca - sar * sna + 16_384) >> 15;
+
+            let kb = b_base + n;
+            let sb0 = Sample::from_esp_iq10(words[kb << 1]);
+            let sb1 = Sample::from_esp_iq10(words[(kb << 1) + 1]);
+            let sbr = i32::from(sb0.re) + i32::from(sb1.re) - dc_i;
+            let sbi = i32::from(sb0.im) + i32::from(sb1.im) - dc_q;
+            let (snb, cb) = sincos_interp_q15(ph_b);
+            let br = (sbr * cb + sbi * snb + 16_384) >> 15;
+            let bi = (sbi * cb - sbr * snb + 16_384) >> 15;
+
+            pf_re += ar * br + ai * bi;
+            pf_im += ar * bi - ai * br;
+            ph_a = ph_a.wrapping_add(step_u);
+            ph_b = ph_b.wrapping_add(step_u);
+        }
+        let cfo_fine = atan2_cordic_q32(i64::from(pf_im), i64::from(pf_re)) / 160;
+        let cfo_total = cfo_coarse.wrapping_add(cfo_fine);
+
         avg_out.fill(Complex32::ZERO);
         let cfo_step_u = cfo_total as u32;
         for s in 0..4usize {
@@ -740,6 +959,7 @@ pub trait DspAccel: Copy {
                 phase = phase.wrapping_add(cfo_step_u);
             }
         }
+        cfo_total
     }
 
     /// Emits one complete `80`-sample `8.0 MS/s` OFDM symbol as `400` `40.0 MS/s` `5x`

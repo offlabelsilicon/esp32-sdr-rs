@@ -401,15 +401,10 @@ impl<const MAX_VITERBI_BITS: usize, const HARQ_BITS: usize, const MAX_WIRE: usiz
         if n8 < (PREAMBLE_SYMS + 1) * OFDM_SYM {
             return OfdmDiag::TooShort;
         }
-        let (dc_i, dc_q) = sync::estimate_dc_2x(words);
-
-        let Some((best_d, cfo_coarse)) = sync::find_stf_plateau(words, dc_i, dc_q) else {
-            return OfdmDiag::StfFail;
-        };
-        let Some((peak_pos, best_ltf_idx)) =
-            sync::find_ltf_peak(words, dc_i, dc_q, best_d, cfo_coarse)
+        let Some((dc_i, dc_q, cfo_coarse, peak_pos, best_ltf_idx)) =
+            accel.ofdm_sync_iq10(words, &pilots_ltf::LTF_TIME_REF)
         else {
-            return OfdmDiag::SigFail;
+            return OfdmDiag::StfFail;
         };
 
         let mut frame = LinkFrame::empty();
