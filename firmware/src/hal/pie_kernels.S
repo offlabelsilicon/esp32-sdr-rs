@@ -1972,3 +1972,621 @@ pie_ddc_shift_lpf4_iq10:
 .Lddc_done:
     retw.n
     .size   pie_ddc_shift_lpf4_iq10, .-pie_ddc_shift_lpf4_iq10
+
+/*
+ * void pie_demap_qam64_s16(
+ *     const i16 *x96,      // a2: 16-byte aligned 96 x i16 equalized [re0, im0, ..., re47, im47]
+ *     const i16 *csi96,    // a3: 16-byte aligned 96 x i16 duplicated [csi0, csi0, ..., csi47, csi47]
+ *     i8        *out_l0,   // a4: 8-byte aligned 96 x i8 bit-0 LLRs
+ *     i8        *out_l1,   // a5: 8-byte aligned 96 x i8 bit-1 LLRs
+ *     i8        *out_l2    // a6: 8-byte aligned 96 x i8 bit-2 LLRs
+ * );
+ * Branchless 128-bit PIE SIMD Max-Log-MAP 64-QAM soft-LLR demapper (S = 632, SAR = 12):
+ *   |l0| = u + max(u - 2S, 0) + max(u - 4S, 0) + max(u - 6S, 0),  l0 = sgn(x) * |l0|
+ *   l1   = (4S - u) + max(2S - u, 0) + min(6S - u, 0)
+ *   l2   = 2S - |4S - u|
+ * Processes all 48 subcarriers (96 I/Q -> 288 soft LLRs) in ~2.4 us with zero branches.
+ */
+    .align 4
+    .global pie_demap_qam64_s16
+    .type   pie_demap_qam64_s16,@function
+pie_demap_qam64_s16:
+    entry         a1, 32
+    movi          a7, 1264          /* 2S */
+    s16i          a7, a1, 0
+    movi          a7, 2528          /* 4S */
+    s16i          a7, a1, 2
+    movi          a7, 3792          /* 6S */
+    s16i          a7, a1, 4
+    movi          a7, 127
+    s16i          a7, a1, 6
+    movi          a7, -127
+    s16i          a7, a1, 8
+
+    movi.n        a8, 12
+    wsr.sar       a8                /* (l * csi) >> 12 */
+    mov.n         a9, a1            /* &2S */
+    addi.n        a10, a1, 2        /* &4S */
+    addi.n        a11, a1, 4        /* &6S */
+    addi.n        a12, a1, 6        /* &+127 */
+    addi.n        a13, a1, 8        /* &-127 */
+    ee.zero.q     q7
+
+    movi.n        a7, 12            /* 12 vectors x 8 i16 = 96 components */
+    loopnez       a7, .Ldm64_done
+    ee.vld.128.ip q0, a2, 16        /* x */
+    ee.vld.128.ip q1, a3, 16        /* csi */
+    ee.vsubs.s16  q2, q7, q0        /* -x */
+    ee.vmax.s16   q2, q0, q2        /* u = |x| */
+    ee.vcmp.gt.s16 q3, q7, q0       /* neg_mask = (0 > x) */
+
+    /* l0 */
+    ee.vldbc.16   q4, a9            /* 2S */
+    ee.vsubs.s16  q5, q2, q4        /* u - 2S */
+    ee.vmax.s16   q5, q5, q7        /* max(u - 2S, 0) */
+    ee.vadds.s16  q6, q2, q5
+    ee.vldbc.16   q4, a10           /* 4S */
+    ee.vsubs.s16  q0, q4, q2        /* q0 = 4S - u (reused for l1 & l2) */
+    ee.vsubs.s16  q5, q2, q4        /* u - 4S */
+    ee.vmax.s16   q5, q5, q7        /* max(u - 4S, 0) */
+    ee.vadds.s16  q6, q6, q5
+    ee.vldbc.16   q4, a11           /* 6S */
+    ee.vsubs.s16  q5, q2, q4        /* u - 6S */
+    ee.vmax.s16   q5, q5, q7        /* max(u - 6S, 0) */
+    ee.vadds.s16  q6, q6, q5        /* |l0| */
+    ee.xorq       q6, q6, q3
+    ee.vsubs.s16  q6, q6, q3        /* l0 = sgn(x) * |l0| */
+    ee.vmul.s16   q6, q6, q1
+    ee.vldbc.16   q4, a12           /* +127 */
+    ee.vmin.s16   q6, q6, q4
+    ee.vldbc.16   q4, a13           /* -127 */
+    ee.vmax.s16   q6, q6, q4
+    ee.vunzip.8   q6, q5
+    ee.vst.l.64.ip q6, a4, 8
+
+    /* l1 = (4S - u) + max(2S - u, 0) + min(6S - u, 0) */
+    ee.vldbc.16   q4, a9            /* 2S */
+    ee.vsubs.s16  q5, q4, q2        /* 2S - u */
+    ee.vmax.s16   q5, q5, q7        /* max(2S - u, 0) */
+    ee.vadds.s16  q6, q0, q5
+    ee.vldbc.16   q4, a11           /* 6S */
+    ee.vsubs.s16  q5, q4, q2        /* 6S - u */
+    ee.vmin.s16   q5, q5, q7        /* min(6S - u, 0) */
+    ee.vadds.s16  q6, q6, q5        /* l1 */
+    ee.vmul.s16   q6, q6, q1
+    ee.vldbc.16   q4, a12           /* +127 */
+    ee.vmin.s16   q6, q6, q4
+    ee.vldbc.16   q4, a13           /* -127 */
+    ee.vmax.s16   q6, q6, q4
+    ee.vunzip.8   q6, q5
+    ee.vst.l.64.ip q6, a5, 8
+
+    /* l2 = 2S - |4S - u| */
+    ee.vsubs.s16  q5, q7, q0        /* -(4S - u) */
+    ee.vmax.s16   q5, q0, q5        /* |4S - u| */
+    ee.vldbc.16   q4, a9            /* 2S */
+    ee.vsubs.s16  q6, q4, q5        /* l2 */
+    ee.vmul.s16   q6, q6, q1
+    ee.vldbc.16   q4, a12           /* +127 */
+    ee.vmin.s16   q6, q6, q4
+    ee.vldbc.16   q4, a13           /* -127 */
+    ee.vmax.s16   q6, q6, q4
+    ee.vunzip.8   q6, q5
+    ee.vst.l.64.ip q6, a6, 8
+.Ldm64_done:
+    retw.n
+    .size   pie_demap_qam64_s16, .-pie_demap_qam64_s16
+
+/*
+ * void pie_demap_qam16_s16(
+ *     const i16 *x96,      // a2: 16-byte aligned 96 x i16
+ *     const i16 *csi96,    // a3: 16-byte aligned 96 x i16
+ *     i8        *out_l0,   // a4: 8-byte aligned 96 x i8
+ *     i8        *out_l1    // a5: 8-byte aligned 96 x i8
+ * );
+ * Branchless 128-bit PIE SIMD Max-Log-MAP 16-QAM soft-LLR demapper (2S = 2590, SAR = 13).
+ */
+    .align 4
+    .global pie_demap_qam16_s16
+    .type   pie_demap_qam16_s16,@function
+pie_demap_qam16_s16:
+    entry         a1, 32
+    movi          a7, 2590          /* 2S */
+    s16i          a7, a1, 0
+    movi          a7, 127
+    s16i          a7, a1, 2
+    movi          a7, -127
+    s16i          a7, a1, 4
+
+    movi.n        a8, 13
+    wsr.sar       a8                /* (l * csi) >> 13 */
+    ee.vldbc.16   q4, a1            /* 2S */
+    addi.n        a9, a1, 2         /* &+127 */
+    addi.n        a10, a1, 4        /* &-127 */
+    ee.zero.q     q7
+
+    movi.n        a7, 12
+    loopnez       a7, .Ldm16_done
+    ee.vld.128.ip q0, a2, 16        /* x */
+    ee.vld.128.ip q1, a3, 16        /* csi */
+    ee.vsubs.s16  q2, q7, q0
+    ee.vmax.s16   q2, q0, q2        /* u = |x| */
+    ee.vcmp.gt.s16 q3, q7, q0       /* neg_mask = (0 > x) */
+
+    /* l0 = sgn(x) * (u + max(u - 2S, 0)) */
+    ee.vsubs.s16  q5, q2, q4
+    ee.vmax.s16   q5, q5, q7
+    ee.vadds.s16  q0, q2, q5
+    ee.xorq       q0, q0, q3
+    ee.vsubs.s16  q0, q0, q3
+    ee.vmul.s16   q0, q0, q1
+    ee.vldbc.16   q6, a9            /* +127 */
+    ee.vmin.s16   q0, q0, q6
+    ee.vldbc.16   q6, a10           /* -127 */
+    ee.vmax.s16   q0, q0, q6
+    ee.vunzip.8   q0, q5
+    ee.vst.l.64.ip q0, a4, 8
+
+    /* l1 = 2S - u */
+    ee.vsubs.s16  q0, q4, q2
+    ee.vmul.s16   q0, q0, q1
+    ee.vldbc.16   q6, a9            /* +127 */
+    ee.vmin.s16   q0, q0, q6
+    ee.vldbc.16   q6, a10           /* -127 */
+    ee.vmax.s16   q0, q0, q6
+    ee.vunzip.8   q0, q5
+    ee.vst.l.64.ip q0, a5, 8
+.Ldm16_done:
+    retw.n
+    .size   pie_demap_qam16_s16, .-pie_demap_qam16_s16
+
+/*
+ * u32 pie_scatter_qam64_llrs(
+ *     const i8  *l0,       // a2: 96 x i8
+ *     const i8  *l1,       // a3: 96 x i8
+ *     const i8  *l2,       // a4: 96 x i8
+ *     i8        *dst,      // a5: llrs_flat[0..n_coded]
+ *     const u32 *params3   // a6: [idx, inv_stride, n_coded] (idx < n_coded, inv_stride < n_coded)
+ * ) -> new_idx;
+ * Branchless IRAM ASM additive-stride deinterleave scatter for 64-QAM (288 bytes / ~6 us).
+ */
+    .align 4
+    .global pie_scatter_qam64_llrs
+    .type   pie_scatter_qam64_llrs,@function
+pie_scatter_qam64_llrs:
+    entry         a1, 32
+    l32i.n        a7, a6, 0         /* idx */
+    l32i.n        a8, a6, 4         /* inv_stride */
+    l32i.n        a9, a6, 8         /* n_coded */
+    movi          a10, 96
+    loopnez       a10, .Lsc64_done
+    l8ui          a11, a2, 0
+    add.n         a12, a5, a7
+    s8i           a11, a12, 0
+    add.n         a7, a7, a8
+    sub           a13, a7, a9
+    movgez        a7, a13, a13
+
+    l8ui          a11, a3, 0
+    add.n         a12, a5, a7
+    s8i           a11, a12, 0
+    add.n         a7, a7, a8
+    sub           a13, a7, a9
+    movgez        a7, a13, a13
+
+    l8ui          a11, a4, 0
+    add.n         a12, a5, a7
+    s8i           a11, a12, 0
+    add.n         a7, a7, a8
+    sub           a13, a7, a9
+    movgez        a7, a13, a13
+
+    addi.n        a2, a2, 1
+    addi.n        a3, a3, 1
+    addi.n        a4, a4, 1
+.Lsc64_done:
+    mov.n         a2, a7
+    retw.n
+    .size   pie_scatter_qam64_llrs, .-pie_scatter_qam64_llrs
+
+/*
+ * u32 pie_scatter_qam16_llrs(
+ *     const i8 *l0,        // a2: 96 x i8
+ *     const i8 *l1,        // a3: 96 x i8
+ *     i8       *dst,       // a4: llrs_flat[0..n_coded]
+ *     u32       idx,       // a5: initial deinterleave index (< n_coded)
+ *     u32       inv_stride,// a6: inverse stride (< n_coded)
+ *     u32       n_coded    // a7: total coded bits
+ * ) -> new_idx;
+ */
+    .align 4
+    .global pie_scatter_qam16_llrs
+    .type   pie_scatter_qam16_llrs,@function
+pie_scatter_qam16_llrs:
+    entry         a1, 32
+    movi          a8, 96
+    loopnez       a8, .Lsc16_done
+    l8ui          a9, a2, 0
+    add.n         a10, a4, a5
+    s8i           a9, a10, 0
+    add.n         a5, a5, a6
+    sub           a11, a5, a7
+    movgez        a5, a11, a11
+
+    l8ui          a9, a3, 0
+    add.n         a10, a4, a5
+    s8i           a9, a10, 0
+    add.n         a5, a5, a6
+    sub           a11, a5, a7
+    movgez        a5, a11, a11
+
+    addi.n        a2, a2, 1
+    addi.n        a3, a3, 1
+.Lsc16_done:
+    mov.n         a2, a5
+    retw.n
+    .size   pie_scatter_qam16_llrs, .-pie_scatter_qam16_llrs
+
+/*
+ * void pie_rshift_clamp15_s8_inplace(i8 *buf, u32 n_vecs16, u32 sh)
+ * 16-wide PIE SIMD arithmetic right shift with symmetric rounding ((x + bias) >> sh)
+ * and clamp to [-15, +15] for `sh in 1..=3` (~0.75 cycles/byte, 16-byte aligned `buf`).
+ */
+    .align 4
+    .global pie_rshift_clamp15_s8_inplace
+    .type   pie_rshift_clamp15_s8_inplace,@function
+pie_rshift_clamp15_s8_inplace:
+    entry         a1, 32
+    beqz.n        a3, .Lrsh15_done
+    beqz.n        a4, .Lrsh15_done
+    /* bias = 1 << (sh - 1) */
+    addi.n        a5, a4, -1
+    ssl           a5
+    movi.n        a6, 1
+    sll           a6, a6
+    s16i          a6, a1, 0
+    /* scale = 1 << (15 - sh) */
+    movi.n        a5, 15
+    sub           a5, a5, a4
+    ssl           a5
+    movi.n        a6, 1
+    sll           a6, a6
+    s16i          a6, a1, 2
+    movi.n        a6, 15
+    s8i           a6, a1, 4
+    movi.n        a6, -15
+    s8i           a6, a1, 5
+
+    movi.n        a5, 15
+    wsr.sar       a5
+    ee.vldbc.16   q5, a1            /* bias */
+    addi.n        a5, a1, 2
+    ee.vldbc.16   q6, a5            /* scale */
+    addi.n        a5, a1, 4
+    ee.vldbc.8.ip q3, a5, 0         /* +15 */
+    addi.n        a5, a1, 5
+    ee.vldbc.8.ip q4, a5, 0         /* -15 */
+    ee.zero.q     q7
+
+    loopnez       a3, .Lrsh15_done
+    ee.vld.128.ip q0, a2, 0
+    ee.vcmp.gt.s8 q1, q7, q0        /* sign-extension bytes */
+    ee.vzip.8     q0, q1            /* 16 x i8 -> q0 (8 x i16), q1 (8 x i16) */
+    ee.vadds.s16  q0, q0, q5        /* + bias */
+    ee.vadds.s16  q1, q1, q5
+    ee.vmul.s16   q0, q0, q6        /* >> sh */
+    ee.vmul.s16   q1, q1, q6
+    ee.vunzip.8   q0, q1            /* repack 16 x i8 into q0 */
+    ee.vmin.s8    q0, q0, q3        /* clamp <= +15 */
+    ee.vmax.s8    q0, q0, q4        /* clamp >= -15 */
+    ee.vst.128.ip q0, a2, 16
+.Lrsh15_done:
+    retw.n
+    .size   pie_rshift_clamp15_s8_inplace, .-pie_rshift_clamp15_s8_inplace
+
+/*
+ * void pie_viterbi_k7_i8_run_r23(
+ *     const i8  *llrs_r23, // a2: `pairs * 3` x i8 pre-scaled to [-15..+15] (punctured R=2/3)
+ *     u32        pairs,    // a3: number of 2-step pairs (total steps = 2 * pairs)
+ *     u64       *surv_out, // a4: `2 * pairs` x u64 survivor bitmasks
+ *     i8        *pm_buf,   // a5: 128 x i8 (16-byte aligned: pm_a[0..64], pm_b[64..128])
+ *     const i8  *tables    // a6: 80 x i8 in DRAM (.data)
+ * );
+ * Fused punctured R=2/3 16-wide i8 K=7 PIE Viterbi kernel for OFDM-64QAM:
+ * - Reads [l0, l1] on even step and [l0] alone on odd step (zero depuncture buffer copy)
+ * - Skips all sgn1 loads and ±l1 arithmetic on odd steps (l1 == 0)
+ * - Eliminates per-step cur/nxt pointer swaps and renorms every 2 pairs (4 steps)
+ */
+    .align 4
+    .global pie_viterbi_k7_i8_run_r23
+    .type   pie_viterbi_k7_i8_run_r23,@function
+pie_viterbi_k7_i8_run_r23:
+    entry         a1, 32
+    mov.n         a10, a6           /* tables ptr */
+    movi.n        a8, 0             /* pair idx */
+    mov.n         a9, a3            /* pairs limit */
+    mov.n         a13, a5           /* pm_a = pm_buf + 0 */
+    addi          a14, a5, 64       /* pm_b = pm_buf + 64 */
+
+.Lvr23_loop:
+    bgeu          a8, a9, .Lvr23_done
+
+    /* ==================== EVEN STEP (l0, l1; pm_a -> pm_b) ==================== */
+    ee.vldbc.8.ip q6, a2, 1         /* l0 */
+    ee.vldbc.8.ip q7, a2, 1         /* l1 */
+    mov.n         a5, a13           /* cur_lo */
+    addi          a7, a13, 32       /* cur_hi */
+    mov.n         a15, a14          /* nxt_out */
+    addi          a3, a10, 16       /* sgn ptr */
+
+    /* Chunk 0 */
+    ee.vld.128.ip q0, a3, 16        /* sgn0[0..16] */
+    ee.vld.128.ip q1, a3, 16        /* sgn1[0..16] */
+    ee.xorq       q2, q6, q0
+    ee.xorq       q3, q7, q1
+    ee.vsubs.s8   q2, q2, q0
+    ee.vsubs.s8   q3, q3, q1
+    ee.vld.128.ip q0, a5, 16
+    ee.vld.128.ip q1, a7, 16
+    ee.vadds.s8   q2, q2, q3        /* bm[0..16] */
+
+    ee.vadds.s8   q3, q0, q2
+    ee.vsubs.s8   q4, q1, q2
+    ee.vsubs.s8   q0, q0, q2
+    ee.vadds.s8   q1, q1, q2
+    ee.vmax.s8    q5, q3, q4
+    ee.vmax.s8    q2, q0, q1
+    ee.vcmp.gt.s8 q3, q4, q3
+    ee.vcmp.gt.s8 q4, q1, q0
+    ee.vzip.8     q5, q2
+    ee.vzip.8     q3, q4
+    ee.vld.128.ip q0, a10, 0        /* MASK_A */
+    ee.vst.128.ip q5, a15, 16
+    ee.vst.128.ip q2, a15, 16
+
+    /* Pack Chunk 0 surv_lo interleaved with Chunk 1 bm + pm loads */
+    ee.vld.128.ip q1, a3, 16        /* sgn0[16..32] */
+    ee.vld.128.ip q5, a3, 16        /* sgn1[16..32] */
+    ee.andq       q3, q3, q0
+    ee.andq       q4, q4, q0
+    ee.xorq       q2, q6, q1
+    ee.vunzip.8   q3, q4
+    ee.xorq       q0, q7, q5
+    ee.orq        q3, q3, q4
+    ee.vsubs.s8   q2, q2, q1
+    ee.vunzip.8   q3, q4
+    ee.vsubs.s8   q0, q0, q5
+    ee.orq        q3, q3, q4
+    ee.vadds.s8   q2, q2, q0        /* bm[16..32] */
+    ee.vunzip.8   q3, q4
+    ee.vld.128.ip q0, a5, 16
+    ee.orq        q3, q3, q4
+    ee.vld.128.ip q1, a7, 16
+    ee.movi.32.a  q3, a6, 0
+
+    /* Chunk 1 */
+    ee.vadds.s8   q3, q0, q2
+    ee.vsubs.s8   q4, q1, q2
+    s32i.n        a6, a4, 0         /* even surv->lo */
+    ee.vsubs.s8   q0, q0, q2
+    ee.vadds.s8   q1, q1, q2
+    ee.vmax.s8    q5, q3, q4
+    ee.vmax.s8    q2, q0, q1
+    ee.vcmp.gt.s8 q3, q4, q3
+    ee.vcmp.gt.s8 q4, q1, q0
+    ee.vzip.8     q5, q2
+    ee.vzip.8     q3, q4
+    ee.vld.128.ip q0, a10, 0        /* MASK_A */
+    ee.vst.128.ip q5, a15, 16
+    ee.vst.128.ip q2, a15, 16
+
+    /* Pack even surv_hi interleaved with odd-step l0 + Chunk 0 bm setup! */
+    ee.vldbc.8.ip q6, a2, 1         /* ODD STEP l0! (l1 == 0) */
+    addi          a3, a10, 16       /* sgn0[0..16] */
+    ee.vld.128.ip q1, a3, 32        /* ODD Chunk 0 sgn0[0..16] (skip sgn1!) */
+    ee.andq       q3, q3, q0
+    ee.andq       q4, q4, q0
+    ee.xorq       q2, q6, q1        /* ODD Chunk 0 ±l0 start */
+    ee.vunzip.8   q3, q4
+    mov.n         a5, a14           /* ODD cur_lo = pm_b */
+    ee.orq        q3, q3, q4
+    addi          a7, a14, 32       /* ODD cur_hi = pm_b + 32 */
+    ee.vunzip.8   q3, q4
+    ee.vsubs.s8   q2, q2, q1        /* ODD Chunk 0 bm[0..16] = ±l0 READY! */
+    ee.orq        q3, q3, q4
+    mov.n         a15, a13          /* ODD nxt_out = pm_a */
+    ee.vunzip.8   q3, q4
+    ee.vld.128.ip q0, a5, 16        /* ODD Chunk 0 pm_lo */
+    ee.orq        q3, q3, q4
+    ee.vld.128.ip q1, a7, 16        /* ODD Chunk 0 pm_hi */
+    ee.movi.32.a  q3, a6, 0
+
+    /* ==================== ODD STEP (l1 == 0; pm_b -> pm_a) ==================== */
+    /* Chunk 0 (bm=q2, pm=q0/q1 READY!) */
+    ee.vadds.s8   q3, q0, q2
+    ee.vsubs.s8   q4, q1, q2
+    s32i.n        a6, a4, 4         /* even surv->hi */
+    ee.vsubs.s8   q0, q0, q2
+    ee.vadds.s8   q1, q1, q2
+    ee.vmax.s8    q5, q3, q4
+    ee.vmax.s8    q2, q0, q1
+    ee.vcmp.gt.s8 q3, q4, q3
+    ee.vcmp.gt.s8 q4, q1, q0
+    ee.vzip.8     q5, q2
+    ee.vzip.8     q3, q4
+    ee.vld.128.ip q0, a10, 0        /* MASK_A */
+    ee.vst.128.ip q5, a15, 16
+    ee.vst.128.ip q2, a15, 16
+
+    /* Pack ODD Chunk 0 surv_lo interleaved with ODD Chunk 1 bm (±l0 only!) + pm loads */
+    ee.vld.128.ip q1, a3, 16        /* ODD Chunk 1 sgn0[16..32] */
+    ee.andq       q3, q3, q0
+    ee.andq       q4, q4, q0
+    ee.xorq       q2, q6, q1
+    ee.vunzip.8   q3, q4
+    ee.orq        q3, q3, q4
+    ee.vsubs.s8   q2, q2, q1        /* ODD Chunk 1 bm[16..32] = ±l0 READY! */
+    ee.vunzip.8   q3, q4
+    ee.orq        q3, q3, q4
+    ee.vunzip.8   q3, q4
+    ee.vld.128.ip q0, a5, 16
+    ee.orq        q3, q3, q4
+    ee.vld.128.ip q1, a7, 16
+    ee.movi.32.a  q3, a6, 0
+
+    /* ODD Chunk 1 */
+    ee.vadds.s8   q3, q0, q2
+    ee.vsubs.s8   q4, q1, q2
+    s32i.n        a6, a4, 8         /* odd surv->lo */
+    ee.vsubs.s8   q0, q0, q2
+    ee.vadds.s8   q1, q1, q2
+    ee.vmax.s8    q5, q3, q4
+    ee.vmax.s8    q2, q0, q1
+    ee.vcmp.gt.s8 q3, q4, q3
+    ee.vcmp.gt.s8 q4, q1, q0
+    ee.vzip.8     q5, q2
+    ee.vzip.8     q3, q4
+    ee.vld.128.ip q0, a10, 0        /* MASK_A */
+    ee.vst.128.ip q5, a15, 16
+    ee.vst.128.ip q2, a15, 16
+
+    ee.andq       q3, q3, q0
+    ee.andq       q4, q4, q0
+    addi.n        a8, a8, 1         /* pair++ */
+    ee.vunzip.8   q3, q4
+    extui         a11, a8, 0, 1     /* renorm every 2 pairs = 4 steps */
+    ee.orq        q3, q3, q4
+    ee.vunzip.8   q3, q4
+    ee.orq        q3, q3, q4
+    ee.vunzip.8   q3, q4
+    ee.orq        q3, q3, q4
+    ee.movi.32.a  q3, a6, 0
+    s32i.n        a6, a4, 12        /* odd surv->hi */
+    addi.n        a4, a4, 16        /* surv_out += 2 * u64 */
+
+    bnez.n        a11, .Lvr23_loop
+
+    /* Global-max renorm across all 64 i8 states in pm_a (a13) every 4 steps */
+    mov.n         a5, a13
+    ee.vld.128.ip q0, a5, 16
+    ee.vld.128.ip q1, a5, 16
+    ee.vld.128.ip q2, a5, 16
+    ee.vld.128.ip q3, a5, -48
+    ee.vmax.s8    q4, q0, q1
+    ee.vmax.s8    q5, q2, q3
+    ee.vmax.s8    q4, q4, q5
+    ee.orq        q5, q4, q4
+    ee.vunzip.8   q4, q5
+    ee.vmax.s8    q4, q4, q5
+    ee.orq        q5, q4, q4
+    ee.vunzip.8   q4, q5
+    ee.vmax.s8    q4, q4, q5
+    ee.orq        q5, q4, q4
+    ee.vunzip.8   q4, q5
+    ee.vmax.s8    q4, q4, q5
+    ee.orq        q5, q4, q4
+    ee.vunzip.8   q4, q5
+    ee.vmax.s8    q4, q4, q5
+    ee.vsubs.s8   q0, q0, q4
+    ee.vsubs.s8   q1, q1, q4
+    ee.vsubs.s8   q2, q2, q4
+    ee.vsubs.s8   q3, q3, q4
+    ee.vst.128.ip q0, a5, 16
+    ee.vst.128.ip q1, a5, 16
+    ee.vst.128.ip q2, a5, 16
+    ee.vst.128.ip q3, a5, 16
+    j             .Lvr23_loop
+
+.Lvr23_done:
+    retw.n
+    .size   pie_viterbi_k7_i8_run_r23, .-pie_viterbi_k7_i8_run_r23
+
+/*
+ * void pie_ofdm_interp5x_dac_iq10(
+ *     i32        prev_re,  // a2
+ *     i32        prev_im,  // a3
+ *     const i16 *sym80,    // a4: 80 x Sample { re: i16, im: i16 }
+ *     u32       *out400    // a5: 400 x packed 10-bit DAC words ((Q << 10) | I)
+ * );
+ */
+    .align 4
+    .global pie_ofdm_interp5x_dac_iq10
+    .type   pie_ofdm_interp5x_dac_iq10,@function
+pie_ofdm_interp5x_dac_iq10:
+    entry         a1, 32
+    movi          a11, 6554
+    movi          a12, 16384
+    movi          a6, 80
+    loopnez       a6, .Li5x_done
+    l16si         a7, a4, 0         /* n_re */
+    l16si         a8, a4, 2         /* n_im */
+    addi.n        a4, a4, 4
+    sub           a9, a7, a2        /* d_re */
+    sub           a10, a8, a3       /* d_im */
+    mull          a9, a9, a11       /* s_re */
+    mull          a10, a10, a11     /* s_im */
+    add.n         a13, a9, a12      /* a_re = s_re + 16384 */
+    add.n         a14, a10, a12     /* a_im = s_im + 16384 */
+
+    /* k = 0 */
+    srai          a15, a13, 15
+    add.n         a15, a2, a15
+    extui         a15, a15, 0, 10
+    srai          a6, a14, 15
+    add.n         a6, a3, a6
+    extui         a6, a6, 0, 10
+    slli          a6, a6, 10
+    or            a15, a15, a6
+    s32i.n        a15, a5, 0
+
+    /* k = 1 */
+    add.n         a13, a13, a9
+    add.n         a14, a14, a10
+    srai          a15, a13, 15
+    add.n         a15, a2, a15
+    extui         a15, a15, 0, 10
+    srai          a6, a14, 15
+    add.n         a6, a3, a6
+    extui         a6, a6, 0, 10
+    slli          a6, a6, 10
+    or            a15, a15, a6
+    s32i.n        a15, a5, 4
+
+    /* k = 2 */
+    add.n         a13, a13, a9
+    add.n         a14, a14, a10
+    srai          a15, a13, 15
+    add.n         a15, a2, a15
+    extui         a15, a15, 0, 10
+    srai          a6, a14, 15
+    add.n         a6, a3, a6
+    extui         a6, a6, 0, 10
+    slli          a6, a6, 10
+    or            a15, a15, a6
+    s32i.n        a15, a5, 8
+
+    /* k = 3 */
+    add.n         a13, a13, a9
+    add.n         a14, a14, a10
+    srai          a15, a13, 15
+    add.n         a15, a2, a15
+    extui         a15, a15, 0, 10
+    srai          a6, a14, 15
+    add.n         a6, a3, a6
+    extui         a6, a6, 0, 10
+    slli          a6, a6, 10
+    or            a15, a15, a6
+    s32i.n        a15, a5, 12
+
+    /* k = 4 (endpoint) */
+    extui         a15, a7, 0, 10
+    extui         a6, a8, 0, 10
+    slli          a6, a6, 10
+    or            a15, a15, a6
+    s32i.n        a15, a5, 16
+    addi          a5, a5, 20
+    mov.n         a2, a7
+    mov.n         a3, a8
+.Li5x_done:
+    retw.n
+    .size   pie_ofdm_interp5x_dac_iq10, .-pie_ofdm_interp5x_dac_iq10

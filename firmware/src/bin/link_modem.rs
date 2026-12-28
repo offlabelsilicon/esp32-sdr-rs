@@ -239,9 +239,9 @@ static SESSION_CELL: ConstStaticCell<LinkSession<MAX_WIRE, TX_SLOTS>> =
     ConstStaticCell::new(LinkSession::new(LinkSessionConfig::dual_core_adaptive(
         0x1337, 0x0012, 0x0000, 1,
     )));
-/// Core 1 static stack (`10,240 B`; live canary high-water measured at `6,860 B` across
-/// `MSK-1M-FEC` Viterbi + `MSK-4M` ASM LPF3 + `OFDM-64QAM`/`16QAM`/`QPSK` + Chase-HARQ +
-/// HW `AES-128-CCM` + SACK TX, leaving `3,380 B` / `33%` headroom above the measured peak).
+/// Core 1 static stack (`10,240 B`; live canary high-water measured at `6,972 B` across
+/// `MSK-1M-FEC` Viterbi + `MSK-4M` ASM LPF3 + PIE `OFDM-64QAM`/`16QAM`/`QPSK` + Chase-HARQ +
+/// HW `AES-128-CCM` + SACK TX, leaving `3,268 B` / `32%` headroom above the measured peak).
 static CORE1_STACK: ConstStaticCell<Stack<10_240>> = ConstStaticCell::new(Stack::new());
 
 static CCA_BUSY: AtomicBool = AtomicBool::new(false);
@@ -797,8 +797,8 @@ fn main() -> ! {
                         let max_pay = session.active_max_payload() as u16;
                         let creds = session.tx_credits() as u8;
                         session.on_rx_frame(frame, meta, rx_now_us, |pay, m| {
-                            if pay.len() <= MAX_WIRE {
-                                let _ = push_dev_event(
+                            if pay.len() <= MAX_WIRE
+                                && !push_dev_event(
                                     &mut dev_prod,
                                     DevEventKind::RxFrame {
                                         snr_db_q4: m.snr_db_q4,
@@ -808,7 +808,9 @@ fn main() -> ! {
                                         active_max_payload: max_pay,
                                     },
                                     pay,
-                                );
+                                )
+                            {
+                                SERIAL_RX_DROPS.fetch_add(1, Ordering::Relaxed);
                             }
                         });
                     };

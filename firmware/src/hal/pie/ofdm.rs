@@ -8,7 +8,9 @@ use sdr_core::{Complex32, DspAccel, OFDM_DATA_CARRIERS_64};
 use super::fft::{BFP_LIMIT, run_fft_stages_pie};
 use super::tables::{
     Align16, BITREV_BYTES_64, FFT_TWIDDLES_256_DRAM, SIN256_DRAM, pie_atan2_q32, pie_cmul_vec_s16,
+    pie_demap_qam16_s16, pie_demap_qam64_s16, pie_ofdm_interp5x_dac_iq10,
     pie_ofdm_unpack_derotate_bitrev_64_s16, pie_rshift_s16, pie_s16_unpack_c32,
+    pie_scatter_qam16_llrs, pie_scatter_qam64_llrs,
 };
 
 /// Fused IRAM ASM OFDM `2x`-boxcar + CFO derotation + bit-reversal straight into `[i16; 128]`
@@ -161,6 +163,37 @@ pub(crate) fn ofdm_equalize_48_pie(
     }
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn ofdm_eq_and_demap_scalar_fallback(
+    fft_sym: &[Complex32; 64],
+    w: &[Complex32; 64],
+    csi_q8: &[i32; 48],
+    shift: i32,
+    cpe: i32,
+    slope_per_k: i32,
+    mod_code: u8,
+    inv_stride: usize,
+    n_coded: usize,
+    deint_idx: &mut usize,
+    llrs_flat: &mut [i8],
+) {
+    sdr_core::ScalarDsp.ofdm_eq_and_demap_symbol(
+        fft_sym,
+        w,
+        csi_q8,
+        shift,
+        cpe,
+        slope_per_k,
+        mod_code,
+        inv_stride,
+        n_coded,
+        deint_idx,
+        llrs_flat,
+    );
+}
+
 /// Fused IRAM + PIE 48-carrier equalize + Max-Log-MAP soft-LLR demap + additive deinterleave.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 #[esp_hal::ram]
@@ -177,12 +210,9 @@ pub(crate) fn ofdm_eq_and_demap_symbol_iram(
     deint_idx: &mut usize,
     llrs_flat: &mut [i8],
 ) {
-    const QAM16_S: i32 = 1295;
-    const QAM64_S: i32 = 632;
-
     let mut out_48 = Align16([0i16; 96]);
     if !ofdm_equalize_48_raw_pie(fft_sym, w, shift, cpe, slope_per_k, &mut out_48) {
-        sdr_core::ScalarDsp.ofdm_eq_and_demap_symbol(
+        ofdm_eq_and_demap_scalar_fallback(
             fft_sym,
             w,
             csi_q8,
@@ -203,6 +233,51 @@ pub(crate) fn ofdm_eq_and_demap_symbol_iram(
     }
     let dst_ptr = llrs_flat.as_mut_ptr();
     let mut idx = *deint_idx;
+
+    if mod_code == 2 || mod_code == 1 {
+        let mut weights_96 = Align16(MaybeUninit::<[i16; 96]>::uninit());
+        let cp = weights_96.0.as_mut_ptr().cast::<i16>();
+        for (sc, &c) in csi_q8.iter().enumerate() {
+            let v = c.clamp(-32_767, 32_767) as i16;
+            // SAFETY: `(sc << 1) + 1 < 96` for `sc in 0..48`.
+            unsafe {
+                *cp.add(sc << 1) = v;
+                *cp.add((sc << 1) + 1) = v;
+            }
+        }
+        let mut l0 = Align16(MaybeUninit::<[i8; 96]>::uninit());
+        let mut l1 = Align16(MaybeUninit::<[i8; 96]>::uninit());
+        let p0 = l0.0.as_mut_ptr().cast::<i8>();
+        let p1 = l1.0.as_mut_ptr().cast::<i8>();
+        if mod_code == 2 {
+            let mut l2 = Align16(MaybeUninit::<[i8; 96]>::uninit());
+            let p2 = l2.0.as_mut_ptr().cast::<i8>();
+            let params: [u32; 3] = [idx as u32, inv_stride as u32, n_coded as u32];
+            // SAFETY: `out_48`, `weights_96`, `l0`, `l1`, `l2` are 16-byte aligned for 96 elements;
+            // `idx < n_coded <= llrs_flat.len()` and `inv_stride < n_coded` were validated above.
+            idx = unsafe {
+                pie_demap_qam64_s16(out_48.0.as_ptr(), cp, p0, p1, p2);
+                pie_scatter_qam64_llrs(p0, p1, p2, dst_ptr, params.as_ptr()) as usize
+            };
+        } else {
+            // SAFETY: `out_48`, `weights_96`, `l0`, `l1` are 16-byte aligned for 96 elements;
+            // `idx < n_coded <= llrs_flat.len()` and `inv_stride < n_coded` were validated above.
+            idx = unsafe {
+                pie_demap_qam16_s16(out_48.0.as_ptr(), cp, p0, p1);
+                pie_scatter_qam16_llrs(
+                    p0,
+                    p1,
+                    dst_ptr,
+                    idx as u32,
+                    inv_stride as u32,
+                    n_coded as u32,
+                ) as usize
+            };
+        }
+        *deint_idx = idx;
+        return;
+    }
+
     let out_slice = &out_48.0;
     let mut push = |val: i8| {
         // SAFETY: `idx < n_coded <= llrs_flat.len()` and `inv_stride < n_coded` ensure
@@ -213,73 +288,19 @@ pub(crate) fn ofdm_eq_and_demap_symbol_iram(
             idx -= n_coded;
         }
     };
-    match mod_code {
-        0 => {
-            for sc in 0..48 {
-                let csi = csi_q8[sc];
-                let re = i32::from(out_slice[sc << 1]);
-                let im = i32::from(out_slice[(sc << 1) + 1]);
-                push(((re * csi) >> 14).clamp(-127, 127) as i8);
-                push(((im * csi) >> 14).clamp(-127, 127) as i8);
-            }
+    if mod_code == 0 {
+        for sc in 0..48 {
+            let csi = csi_q8[sc];
+            let re = i32::from(out_slice[sc << 1]);
+            let im = i32::from(out_slice[(sc << 1) + 1]);
+            push(((re * csi) >> 14).clamp(-127, 127) as i8);
+            push(((im * csi) >> 14).clamp(-127, 127) as i8);
         }
-        1 => {
-            for sc in 0..48 {
-                let csi = csi_q8[sc];
-                let re = i32::from(out_slice[sc << 1]);
-                let im = i32::from(out_slice[(sc << 1) + 1]);
-                for x in [re, im] {
-                    let ax = x.abs();
-                    let l0 = if ax <= 2 * QAM16_S {
-                        x
-                    } else if x >= 0 {
-                        2 * x - 2 * QAM16_S
-                    } else {
-                        2 * x + 2 * QAM16_S
-                    };
-                    let l1 = 2 * QAM16_S - ax;
-                    push(((l0 * csi) >> 13).clamp(-127, 127) as i8);
-                    push(((l1 * csi) >> 13).clamp(-127, 127) as i8);
-                }
-            }
-        }
-        2 => {
-            for sc in 0..48 {
-                let csi = csi_q8[sc];
-                let re = i32::from(out_slice[sc << 1]);
-                let im = i32::from(out_slice[(sc << 1) + 1]);
-                for x in [re, im] {
-                    let ax = x.abs();
-                    let sgn = if x >= 0 { 1 } else { -1 };
-                    let l0 = if ax <= 2 * QAM64_S {
-                        x
-                    } else if ax <= 4 * QAM64_S {
-                        sgn * (2 * ax - 2 * QAM64_S)
-                    } else if ax <= 6 * QAM64_S {
-                        sgn * (3 * ax - 6 * QAM64_S)
-                    } else {
-                        sgn * (4 * ax - 12 * QAM64_S)
-                    };
-                    let l1 = if ax <= 2 * QAM64_S {
-                        2 * (3 * QAM64_S - ax)
-                    } else if ax <= 6 * QAM64_S {
-                        4 * QAM64_S - ax
-                    } else {
-                        2 * (5 * QAM64_S - ax)
-                    };
-                    let l2 = 2 * QAM64_S - (ax - 4 * QAM64_S).abs();
-                    push(((l0 * csi) >> 12).clamp(-127, 127) as i8);
-                    push(((l1 * csi) >> 12).clamp(-127, 127) as i8);
-                    push(((l2 * csi) >> 12).clamp(-127, 127) as i8);
-                }
-            }
-        }
-        _ => {
-            for sc in 0..48 {
-                let csi = csi_q8[sc];
-                let re = i32::from(out_slice[sc << 1]);
-                push(((re * csi) >> 14).clamp(-127, 127) as i8);
-            }
+    } else {
+        for sc in 0..48 {
+            let csi = csi_q8[sc];
+            let re = i32::from(out_slice[sc << 1]);
+            push(((re * csi) >> 14).clamp(-127, 127) as i8);
         }
     }
     *deint_idx = idx;
@@ -609,38 +630,18 @@ pub(crate) fn ofdm_interp5x_dac_iq10_iram(
     sym: &[sdr_core::Sample; 80],
     out: &mut [u32],
 ) {
-    #[inline]
-    fn pack_dac(re: i32, im: i32) -> u32 {
-        (((im as u32) & 0x3FF) << 10) | ((re as u32) & 0x3FF)
-    }
     if out.len() < 400 {
         return;
     }
-    let mut p_re = i32::from(prev.re);
-    let mut p_im = i32::from(prev.im);
-    for (dst, &next_s) in out[..400].as_chunks_mut::<5>().0.iter_mut().zip(sym.iter()) {
-        let n_re = i32::from(next_s.re);
-        let n_im = i32::from(next_s.im);
-        let d_re = n_re - p_re;
-        let d_im = n_im - p_im;
-        // Exact incremental Q15 stepping: 1 multiply per component instead of 4.
-        let s_re = d_re * 6_554;
-        let s_im = d_im * 6_554;
-        let mut a_re = s_re + 16_384;
-        let mut a_im = s_im + 16_384;
-        dst[0] = pack_dac(p_re + (a_re >> 15), p_im + (a_im >> 15));
-        a_re += s_re;
-        a_im += s_im;
-        dst[1] = pack_dac(p_re + (a_re >> 15), p_im + (a_im >> 15));
-        a_re += s_re;
-        a_im += s_im;
-        dst[2] = pack_dac(p_re + (a_re >> 15), p_im + (a_im >> 15));
-        a_re += s_re;
-        a_im += s_im;
-        dst[3] = pack_dac(p_re + (a_re >> 15), p_im + (a_im >> 15));
-        dst[4] = pack_dac(n_re, n_im);
-        p_re = n_re;
-        p_im = n_im;
+    // SAFETY: `Sample` is `#[repr(C)] { re: i16, im: i16 }`, `sym` has 80 samples,
+    // and `out.len() >= 400` was validated above.
+    unsafe {
+        pie_ofdm_interp5x_dac_iq10(
+            i32::from(prev.re),
+            i32::from(prev.im),
+            sym.as_ptr().cast::<i16>(),
+            out.as_mut_ptr(),
+        );
     }
 }
 

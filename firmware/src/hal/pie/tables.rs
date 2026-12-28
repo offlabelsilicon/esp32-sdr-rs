@@ -245,6 +245,48 @@ unsafe extern "C" {
         pm_buf: *mut i8,
         tables: *const i8,
     );
+    pub(crate) fn pie_viterbi_k7_i8_run_r23(
+        llrs_r23: *const i8,
+        pairs: u32,
+        surv_out: *mut u64,
+        pm_buf: *mut i8,
+        tables: *const i8,
+    );
+    pub(crate) fn pie_rshift_clamp15_s8_inplace(buf: *mut i8, n_vecs16: u32, sh: u32);
+    pub(crate) fn pie_demap_qam64_s16(
+        x96: *const i16,
+        csi96: *const i16,
+        out_l0: *mut i8,
+        out_l1: *mut i8,
+        out_l2: *mut i8,
+    );
+    pub(crate) fn pie_demap_qam16_s16(
+        x96: *const i16,
+        csi96: *const i16,
+        out_l0: *mut i8,
+        out_l1: *mut i8,
+    );
+    pub(crate) fn pie_scatter_qam64_llrs(
+        l0: *const i8,
+        l1: *const i8,
+        l2: *const i8,
+        dst: *mut i8,
+        params3: *const u32,
+    ) -> u32;
+    pub(crate) fn pie_scatter_qam16_llrs(
+        l0: *const i8,
+        l1: *const i8,
+        dst: *mut i8,
+        idx: u32,
+        inv_stride: u32,
+        n_coded: u32,
+    ) -> u32;
+    pub(crate) fn pie_ofdm_interp5x_dac_iq10(
+        prev_re: i32,
+        prev_im: i32,
+        sym80: *const i16,
+        out400: *mut u32,
+    );
     pub(crate) fn pie_cmul_vec_s16(
         a: *const i16,
         b: *const i16,

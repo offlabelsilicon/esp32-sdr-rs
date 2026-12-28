@@ -4,8 +4,9 @@
 use sdr_core::{CodeRate, VITERBI_TB_DEPTH, VITERBI_WIN_STEPS, ViterbiScratch};
 
 use super::tables::{
-    Align16, VITERBI_I8_TABLES, VITERBI_TABLES, pie_max_abs_s8_aligned, pie_vadds_s8_aligned,
-    pie_viterbi_k7_i8_run, pie_viterbi_k7_run_s16, pie_viterbi_tb_emit_bytes,
+    Align16, VITERBI_I8_TABLES, VITERBI_TABLES, pie_max_abs_s8_aligned,
+    pie_rshift_clamp15_s8_inplace, pie_vadds_s8_aligned, pie_viterbi_k7_i8_run,
+    pie_viterbi_k7_i8_run_r23, pie_viterbi_k7_run_s16, pie_viterbi_tb_emit_bytes,
 };
 
 #[inline]
@@ -115,8 +116,10 @@ fn scale_llr_i8(s: i8, bias: i32, sh: u32) -> i8 {
     ((i32::from(s) + bias) >> sh).clamp(-15, 15) as i8
 }
 
-/// Depunctures one chunk of soft LLRs into `[l0, l1]` pairs scaled to `[-15..+15]` for `i8` PIE.
-#[esp_hal::ram]
+/// Fallback depuncturer for `R3_4` and odd-length chunks (kept out of IRAM via `#[inline(never)]`;
+/// `R1_2` and `R2_3` hot paths use 16-wide PIE scaling + direct/fused IRAM ASM kernels).
+#[cold]
+#[inline(never)]
 fn depuncture_chunk_i8(
     llrs: &[i8],
     rate: CodeRate,
@@ -328,6 +331,7 @@ pub fn viterbi_decode_soft_pie_s16(
 ///
 /// Auto-ranges soft LLRs into 5-bit `[-15..+15]` (`< 0.03 dB` quantization loss vs infinite
 /// precision) and decodes arbitrary frame lengths in constant `1 KiB` survivor SRAM.
+#[allow(clippy::too_many_lines)]
 #[esp_hal::ram]
 pub fn viterbi_decode_soft_pie_i8(
     llrs: &[i8],
@@ -377,36 +381,100 @@ pub fn viterbi_decode_soft_pie_i8(
 
     let mut pm_buf = Align16([NEG_INF; 128]);
     pm_buf.0[0] = 0;
-    let mut l_pairs = [0i8; VITERBI_WIN_STEPS * 2];
+    let mut l_pairs = Align16([0i8; VITERBI_WIN_STEPS * 2]);
     let survivors = scratch.survivors_mut();
     let mut in_pos = 0usize;
     let mut hist_len = 0usize;
     let mut hist_start = 0usize;
     let mut next_step = 0usize;
-    let direct_r12 = matches!(rate, CodeRate::R1_2) && sh == 0;
 
     while next_step < total_steps {
         let chunk = (total_steps - next_step).min(VITERBI_WIN_STEPS - hist_len);
-        let pair_ptr = if direct_r12 {
-            let p = llrs[in_pos..].as_ptr();
-            in_pos += chunk * 2;
-            p
+        if matches!(rate, CodeRate::R2_3) && (chunk & 1) == 0 && (next_step & 1) == 0 {
+            let pairs = chunk >> 1;
+            let src_n = pairs * 3;
+            let r23_ptr = if sh == 0 {
+                let p = llrs[in_pos..].as_ptr();
+                in_pos += src_n;
+                p
+            } else {
+                l_pairs.0[..src_n].copy_from_slice(&llrs[in_pos..in_pos + src_n]);
+                in_pos += src_n;
+                let vecs16 = src_n.div_ceil(16);
+                // SAFETY: `l_pairs` is 16-byte aligned and `vecs16 * 16 <= 512` (since `src_n <= 384`).
+                unsafe {
+                    pie_rshift_clamp15_s8_inplace(
+                        l_pairs.0.as_mut_ptr(),
+                        vecs16 as u32,
+                        u32::from(sh),
+                    );
+                }
+                l_pairs.0.as_ptr()
+            };
+            // SAFETY: `pm_buf` and `VITERBI_I8_TABLES` are 16-byte aligned; `r23_ptr` covers
+            // `pairs * 3` bytes; `survivors[hist_len..]` has `>= 2 * pairs` elements;
+            // `2 * pairs` is even so `cur_pm` returns to `pm_buf[0..64]`.
+            unsafe {
+                pie_viterbi_k7_i8_run_r23(
+                    r23_ptr,
+                    pairs as u32,
+                    survivors[hist_len..].as_mut_ptr(),
+                    pm_buf.0.as_mut_ptr(),
+                    VITERBI_I8_TABLES.0.as_ptr(),
+                );
+            }
+        } else if matches!(rate, CodeRate::R1_2) {
+            let src_n = chunk * 2;
+            let pair_ptr = if sh == 0 {
+                let p = llrs[in_pos..].as_ptr();
+                in_pos += src_n;
+                p
+            } else {
+                l_pairs.0[..src_n].copy_from_slice(&llrs[in_pos..in_pos + src_n]);
+                in_pos += src_n;
+                let vecs16 = src_n.div_ceil(16);
+                // SAFETY: `l_pairs` is 16-byte aligned and `vecs16 * 16 <= 512`.
+                unsafe {
+                    pie_rshift_clamp15_s8_inplace(
+                        l_pairs.0.as_mut_ptr(),
+                        vecs16 as u32,
+                        u32::from(sh),
+                    );
+                }
+                l_pairs.0.as_ptr()
+            };
+            // SAFETY: `pm_buf` and `VITERBI_I8_TABLES` are 16-byte aligned; `pair_ptr` covers
+            // `chunk * 2` bytes; `survivors[hist_len..]` has `>= chunk` elements.
+            unsafe {
+                pie_viterbi_k7_i8_run(
+                    pair_ptr,
+                    chunk as u32,
+                    survivors[hist_len..].as_mut_ptr(),
+                    pm_buf.0.as_mut_ptr(),
+                    VITERBI_I8_TABLES.0.as_ptr(),
+                );
+            }
         } else {
-            depuncture_chunk_i8(llrs, rate, &mut in_pos, next_step, chunk, sh, &mut l_pairs);
-            l_pairs.as_ptr()
-        };
-
-        // SAFETY: `pm_buf` and `VITERBI_I8_TABLES` are 16-byte aligned; `pair_ptr` covers
-        // `chunk * 2` bytes; `survivors[hist_len..]` has `>= chunk` elements; every
-        // non-final `chunk` is even (`128` or `64`) so `cur_pm` returns to `pm_buf[0..64]`.
-        unsafe {
-            pie_viterbi_k7_i8_run(
-                pair_ptr,
-                chunk as u32,
-                survivors[hist_len..].as_mut_ptr(),
-                pm_buf.0.as_mut_ptr(),
-                VITERBI_I8_TABLES.0.as_ptr(),
+            depuncture_chunk_i8(
+                llrs,
+                rate,
+                &mut in_pos,
+                next_step,
+                chunk,
+                sh,
+                &mut l_pairs.0,
             );
+            // SAFETY: `pm_buf` and `VITERBI_I8_TABLES` are 16-byte aligned; `l_pairs` covers
+            // `chunk * 2` bytes; `survivors[hist_len..]` has `>= chunk` elements.
+            unsafe {
+                pie_viterbi_k7_i8_run(
+                    l_pairs.0.as_ptr(),
+                    chunk as u32,
+                    survivors[hist_len..].as_mut_ptr(),
+                    pm_buf.0.as_mut_ptr(),
+                    VITERBI_I8_TABLES.0.as_ptr(),
+                );
+            }
         }
         hist_len += chunk;
         next_step += chunk;
@@ -416,7 +484,7 @@ pub fn viterbi_decode_soft_pie_i8(
         } else {
             let mut best_state = 0usize;
             let mut best_pm = pm_buf.0[0];
-            for (s, &pm) in pm_buf.0.iter().enumerate().skip(1) {
+            for (s, &pm) in pm_buf.0[..64].iter().enumerate().skip(1) {
                 if pm > best_pm {
                     best_pm = pm;
                     best_state = s;

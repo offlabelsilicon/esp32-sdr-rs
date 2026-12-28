@@ -887,8 +887,14 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
         }
 
         // 5. Start a new TXOP burst (or single DATA frame) if queue non-empty.
+        // Never barge into an active incoming SACK burst (`in_rx_sack_burst`): wait for the
+        // terminal frame (or bounded `rx_sack_flush_us` timeout) so our SACK carries
+        // `FrameFlags::MORE_DATA` (RDG) and grants a collision-free reverse TXOP.
         if self.tx_count > 0 {
-            if now_us < self.csma_ready_us || now_us < self.rdg_yield_until_us {
+            if self.in_rx_sack_burst
+                || now_us < self.csma_ready_us
+                || now_us < self.rdg_yield_until_us
+            {
                 return SessionAction::Idle;
             }
             if channel_busy {
@@ -1016,7 +1022,7 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
             is_ack: true,
             more_in_burst: has_rdg,
             ifg_us: if has_rdg {
-                self.derived_ifg_us(tx_mcs, 48)
+                self.derived_ifg_us(tx_mcs, 180)
             } else {
                 0
             },
@@ -1444,8 +1450,8 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
             let air = mcs.frame_airtime_us(BASE_HDR_LEN + 14 + payload_len);
             let p = payload_len as u32;
             match mcs {
-                Mcs::Ofdm64Qam => 1_500 + p.saturating_mul(4),
-                Mcs::Ofdm16Qam | Mcs::OfdmQpsk => 1_400 + p.saturating_mul(3),
+                Mcs::Ofdm64Qam => 1_200 + p.saturating_mul(2),
+                Mcs::Ofdm16Qam | Mcs::OfdmQpsk => 1_200 + p.saturating_mul(3),
                 Mcs::Msk4m => 380,
                 Mcs::Msk2m => 180,
                 Mcs::Msk1mFec => 400u32.max(air / 2),
@@ -1489,7 +1495,7 @@ impl<const MAX_WIRE: usize, const TX_SLOTS: usize> LinkSession<MAX_WIRE, TX_SLOT
         let p = pay as u32;
         let frame_proc_us: u32 = if self.cfg.dual_core_rx {
             match mcs {
-                Mcs::Ofdm64Qam | Mcs::Ofdm16Qam | Mcs::OfdmQpsk => 3_200 + p.saturating_mul(14),
+                Mcs::Ofdm64Qam | Mcs::Ofdm16Qam | Mcs::OfdmQpsk => 2_400 + p.saturating_mul(9),
                 Mcs::Msk4m => 1_600 + p.saturating_mul(8),
                 Mcs::Msk2m => 2_400 + p.saturating_mul(10),
                 Mcs::Msk1mFec => 2_400 + p.saturating_mul(16),
@@ -1922,6 +1928,75 @@ mod tests {
             t += 2_000;
         }
         assert!(resumed, "A must recover after bounded RDG yield timeout");
+    }
+
+    #[test]
+    fn rx_does_not_barge_into_active_incoming_sack_burst() {
+        let mut cfg_a = LinkSessionConfig::dual_core_adaptive(0x1337, 0x0012, ROOT_ADDR, 1);
+        cfg_a.initial_mcs = Mcs::Ofdm64Qam;
+        cfg_a.link.mcs_policy = McsPolicy::Fixed(Mcs::Ofdm64Qam);
+        cfg_a.link.ack_mode = AckMode::SackWindow(4);
+        let mut cfg_b = cfg_a;
+        cfg_b.link.node_addr = ROOT_ADDR;
+        cfg_b.peer_addr = 0x0012;
+
+        let mut a: LinkSession<680, 8> = LinkSession::new(cfg_a);
+        let mut b: LinkSession<680, 8> = LinkSession::new(cfg_b);
+        a.enqueue_tx(b"pkt0").expect("a0");
+        a.enqueue_tx(b"pkt1").expect("a1");
+
+        let mut wire = [0u8; 680];
+        let mut now = 10_000u64;
+        // A sends frame 0 (FRAG=1) of its 2-frame burst.
+        let f0 = match a.poll_action(now, false, &mut wire) {
+            SessionAction::TxFrame {
+                len, more_in_burst, ..
+            } => {
+                assert!(more_in_burst);
+                decode_frame(&wire[..len], cfg_a.link.key.as_ref()).expect("dec f0")
+            }
+            other => panic!("expected frame 0, got {other:?}"),
+        };
+        now += 500;
+        b.on_rx_frame(&f0, RxMeta::default(), now, |_, _| {});
+
+        // Mid-burst, B enqueues a reverse TCP ACK; even with idle CCA, B must NOT barge in.
+        b.enqueue_tx(b"tcp-ack").expect("b ack");
+        assert!(
+            matches!(
+                b.poll_action(now + 100, false, &mut wire),
+                SessionAction::Idle
+            ),
+            "B must defer reverse TX while receiving an active SACK burst"
+        );
+
+        // A finishes frame 1 (FRAG=0); B's SACK must carry MORE_DATA (RDG) and then send its ACK.
+        now += 2_000;
+        let f1 = match a.poll_action(now, false, &mut wire) {
+            SessionAction::TxFrame {
+                len, more_in_burst, ..
+            } => {
+                assert!(!more_in_burst);
+                decode_frame(&wire[..len], cfg_a.link.key.as_ref()).expect("dec f1")
+            }
+            other => panic!("expected frame 1, got {other:?}"),
+        };
+        now += 500;
+        b.on_rx_frame(&f1, RxMeta::default(), now, |_, _| {});
+        let sack = match b.poll_action(now + 50, false, &mut wire) {
+            SessionAction::TxFrame {
+                len,
+                is_ack: true,
+                more_in_burst: true,
+                ..
+            } => decode_frame(&wire[..len], cfg_b.link.key.as_ref()).expect("dec sack"),
+            other => panic!("expected SACK with RDG, got {other:?}"),
+        };
+        assert!(sack.hdr.flags.has(FrameFlags::MORE_DATA));
+        assert!(matches!(
+            b.poll_action(now + 100, false, &mut wire),
+            SessionAction::TxFrame { is_ack: false, .. }
+        ));
     }
 
     #[test]

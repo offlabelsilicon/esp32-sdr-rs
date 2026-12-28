@@ -68,6 +68,27 @@ impl TxScheduler {
             return false;
         }
         if pkt.len() <= HI_PRIO_MAX_BYTES {
+            if let Some(new_ack) = parse_pure_tcp_ack(pkt) {
+                for i in (0..self.hi_queue.len()).rev() {
+                    let queued = &self.hi_queue[i];
+                    if tcp_flow_key(queued) != Some(new_ack.flow) {
+                        continue;
+                    }
+                    // Stop at the most recent same-flow TCP packet so we never reorder a newer
+                    // TSval ahead of an intervening DUPACK, SACK, FIN, or data segment (RFC 7323).
+                    if let Some(old_ack) = parse_pure_tcp_ack(queued)
+                        && old_ack.window == new_ack.window
+                        && new_ack
+                            .ack_seq
+                            .wrapping_sub(old_ack.ack_seq)
+                            .wrapping_sub(1)
+                            < 0x7FFF_FFFF
+                    {
+                        self.hi_queue.remove(i);
+                    }
+                    break;
+                }
+            }
             if self.hi_queue.len() >= HOST_TX_QUEUE_CAP {
                 return false;
             }
@@ -160,6 +181,103 @@ impl TxScheduler {
         }
         Some(SAR_HDR_LEN + take)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PureTcpAckInfo {
+    flow: [u8; 36],
+    ack_seq: u32,
+    window: u16,
+}
+
+/// Extracts the canonical `(src_ip, dst_ip, src_port, dst_port)` flow key for any unfragmented
+/// IPv4 or IPv6 TCP packet.
+fn tcp_flow_key(pkt: &[u8]) -> Option<[u8; 36]> {
+    let ver = pkt.first()? >> 4;
+    let mut flow = [0u8; 36];
+    let tcp_off = match ver {
+        4 => {
+            if pkt.len() < 20 || pkt[9] != 6 {
+                return None;
+            }
+            if (u16::from_be_bytes([pkt[6], pkt[7]]) & 0x3FFF) != 0 {
+                return None;
+            }
+            let ihl = usize::from(pkt[0] & 0x0F) * 4;
+            if ihl < 20 || pkt.len() < ihl + 20 {
+                return None;
+            }
+            flow[0..8].copy_from_slice(&pkt[12..20]);
+            ihl
+        }
+        6 => {
+            if pkt.len() < 60 || pkt[6] != 6 {
+                return None;
+            }
+            flow[0..32].copy_from_slice(&pkt[8..40]);
+            40
+        }
+        _ => return None,
+    };
+    flow[32..36].copy_from_slice(&pkt[tcp_off..tcp_off + 4]);
+    Some(flow)
+}
+
+/// Parses a zero-payload unfragmented pure TCP ACK (IPv4 or IPv6, flags == `ACK` only,
+/// no TCP SACK options) so redundant queued cumulative ACKs can be coalesced safely.
+fn parse_pure_tcp_ack(pkt: &[u8]) -> Option<PureTcpAckInfo> {
+    let flow = tcp_flow_key(pkt)?;
+    let (tcp_off, ip_total) = match pkt[0] >> 4 {
+        4 => {
+            let ihl = usize::from(pkt[0] & 0x0F) * 4;
+            let total = usize::from(u16::from_be_bytes([pkt[2], pkt[3]]));
+            if total > pkt.len() || total < ihl + 20 {
+                return None;
+            }
+            (ihl, total)
+        }
+        6 => {
+            let pay_len = usize::from(u16::from_be_bytes([pkt[4], pkt[5]]));
+            let total = 40 + pay_len;
+            if total > pkt.len() || pay_len < 20 {
+                return None;
+            }
+            (40, total)
+        }
+        _ => return None,
+    };
+    let tcp = &pkt[tcp_off..ip_total];
+    let data_off = usize::from(tcp[12] >> 4) * 4;
+    // Must be zero-payload with ACK-only flags (no SYN/FIN/RST/PSH/URG/ECE/CWR).
+    if data_off < 20 || data_off != tcp.len() || tcp[13] != 0x10 {
+        return None;
+    }
+    // Reject packets carrying SACK options (kind 5) so selective-ACK signaling is preserved.
+    let mut i = 20usize;
+    while i < data_off {
+        match tcp[i] {
+            0 => break,
+            1 => i += 1,
+            5 => return None,
+            _ => {
+                if i + 1 >= data_off {
+                    return None;
+                }
+                let opt_len = usize::from(tcp[i + 1]);
+                if opt_len < 2 || i + opt_len > data_off {
+                    return None;
+                }
+                i += opt_len;
+            }
+        }
+    }
+    let ack_seq = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
+    let window = u16::from_be_bytes([tcp[14], tcp[15]]);
+    Some(PureTcpAckInfo {
+        flow,
+        ack_seq,
+        window,
+    })
 }
 
 /// Race-free monotonic credit tracker with automatic serial-drop resync via `host_tx_accepted`.
@@ -965,5 +1083,59 @@ mod tests {
             ct.on_sent();
         }
         assert!(!ct.has_credit());
+    }
+
+    #[test]
+    fn tx_scheduler_coalesces_advancing_pure_tcp_acks_without_dropping_dupacks_or_sack() {
+        fn make_ipv4_tcp_ack(ack_seq: u32, flags: u8, opts: &[u8]) -> Vec<u8> {
+            let tcp_len = 20 + opts.len();
+            let total = (20 + tcp_len) as u16;
+            let mut p = vec![0u8; usize::from(total)];
+            p[0] = 0x45;
+            p[2..4].copy_from_slice(&total.to_be_bytes());
+            p[9] = 6;
+            p[12..16].copy_from_slice(&[10, 77, 0, 2]);
+            p[16..20].copy_from_slice(&[10, 77, 0, 1]);
+            p[20..22].copy_from_slice(&5201u16.to_be_bytes());
+            p[22..24].copy_from_slice(&44321u16.to_be_bytes());
+            p[28..32].copy_from_slice(&ack_seq.to_be_bytes());
+            p[32] = ((tcp_len / 4) as u8) << 4;
+            p[33] = flags;
+            p[34..36].copy_from_slice(&4096u16.to_be_bytes());
+            p[40..40 + opts.len()].copy_from_slice(opts);
+            p
+        }
+
+        let ts_opts = [1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2];
+        let sack_opts = [1, 1, 5, 10, 0, 0, 0, 1, 0, 0, 0, 2];
+        let mut sched = TxScheduler::new();
+
+        // Advancing pure TCP ACK (with Timestamps) replaces the older queued pure ACK in place.
+        let ack1 = make_ipv4_tcp_ack(1000, 0x10, &ts_opts);
+        let ack2 = make_ipv4_tcp_ack(2200, 0x10, &ts_opts);
+        assert!(sched.enqueue(&ack1));
+        assert!(sched.enqueue(&ack2));
+        assert_eq!(sched.hi_queue.len(), 1);
+        assert_eq!(sched.hi_queue[0], ack2);
+
+        // Duplicate ACK (same ack_seq) MUST NOT be coalesced (preserves fast retransmit).
+        assert!(sched.enqueue(&ack2));
+        assert_eq!(sched.hi_queue.len(), 2);
+
+        // SACK-option ACK and FIN-ACK MUST NOT be coalesced, and a later pure ACK MUST NOT
+        // jump ahead of an intervening SACK/FIN-ACK for the same flow (RFC 7323 PAWS order).
+        let sack_ack = make_ipv4_tcp_ack(3400, 0x10, &sack_opts);
+        let fin_ack = make_ipv4_tcp_ack(4600, 0x11, &ts_opts);
+        let ack3 = make_ipv4_tcp_ack(5800, 0x10, &ts_opts);
+        assert!(sched.enqueue(&sack_ack));
+        assert!(sched.enqueue(&fin_ack));
+        assert!(sched.enqueue(&ack3));
+        assert_eq!(sched.hi_queue.len(), 5);
+        assert_eq!(sched.hi_queue[4], ack3);
+
+        // Fragmented IPv4 TCP packet must be ignored by pure-ACK parser.
+        let mut frag_ack = make_ipv4_tcp_ack(7000, 0x10, &ts_opts);
+        frag_ack[6] = 0x20; // MF flag set
+        assert!(parse_pure_tcp_ack(&frag_ack).is_none());
     }
 }
