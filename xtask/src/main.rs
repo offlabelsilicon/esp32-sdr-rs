@@ -120,6 +120,14 @@ const APPS: &[AppSpec] = &[
         default_baud: "921600",
         tx_mode: TxMode::Optional,
     },
+    AppSpec {
+        cli_name: "otg-sdr",
+        bin_name: "otg_sdr",
+        soc_feature: "esp32s3",
+        target: "xtensa-esp32s3-none-elf",
+        default_baud: "921600",
+        tx_mode: TxMode::RxOnly,
+    },
     // ESP32-S3 active TX / transceiver examples (require --tx)
     AppSpec {
         cli_name: "link-modem",
@@ -385,11 +393,13 @@ fn fw_build_one(
         UsbTransport::Jtag => {
             return Err("`--usb-jtag` is only supported for `bridge` and `link-modem`".to_string());
         }
-        UsbTransport::Otg | UsbTransport::Ncm if app.bin_name == "link_modem" => {}
-        UsbTransport::Otg | UsbTransport::Ncm => {
-            return Err(
-                "`--usb-otg` / `--usb-ncm` are only supported for `link-modem`".to_string(),
-            );
+        UsbTransport::Otg if matches!(app.bin_name, "link_modem" | "otg_sdr") => {}
+        UsbTransport::Ncm if app.bin_name == "link_modem" => {}
+        UsbTransport::Otg => {
+            return Err("`--usb-otg` is only supported for `link-modem` and `otg-sdr`".to_string());
+        }
+        UsbTransport::Ncm => {
+            return Err("`--usb-ncm` is only supported for `link-modem`".to_string());
         }
     }
     let env_vars = esp_env();
@@ -398,6 +408,9 @@ fn fw_build_one(
         features.push_str(",tx");
     }
     match transport {
+        UsbTransport::Default if app.bin_name == "otg_sdr" => {
+            features.push_str(",bridge-usb-otg");
+        }
         UsbTransport::Default => {}
         UsbTransport::Jtag => features.push_str(",bridge-usb-jtag"),
         UsbTransport::Otg => features.push_str(",bridge-usb-otg"),
@@ -503,6 +516,12 @@ fn fw_clippy(root: &Path) -> Result<(), String> {
             "esp32s3,tx,bridge-usb-otg",
             Some("link_modem"),
             "cargo +esp clippy (link_modem +usb-otg)",
+        ),
+        (
+            "xtensa-esp32s3-none-elf",
+            "esp32s3,bridge-usb-otg",
+            Some("otg_sdr"),
+            "cargo +esp clippy (otg_sdr +usb-otg)",
         ),
         (
             "xtensa-esp32s3-none-elf",

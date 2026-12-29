@@ -98,6 +98,11 @@ path = "src/bin/bridge.rs"
 required-features = ["esp32s3"]
 
 [[bin]]
+name = "otg_sdr"
+path = "src/bin/otg_sdr.rs"
+required-features = ["esp32s3", "bridge-usb-otg"]
+
+[[bin]]
 name = "link_modem"
 path = "src/bin/link_modem.rs"
 required-features = ["esp32s3", "tx"]
