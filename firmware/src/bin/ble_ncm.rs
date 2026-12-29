@@ -40,7 +40,7 @@ const CRYPT_MIC_LEN: usize = 8;
 const MAX_PLAIN_PDU: usize = BLE_MAX_PDU - CRYPT_HDR_LEN - CRYPT_MIC_LEN; // 237 B
 const MAX_SAR_CHUNK: usize = MAX_PLAIN_PDU - SAR_HDR_LEN; // 231 B
 const MAX_IP_MTU: usize = 1_280;
-const PDU_RING_SLOTS: usize = 16;
+const PDU_RING_SLOTS: usize = 32;
 
 #[derive(Clone, Copy)]
 struct BlePduSlot {
@@ -421,19 +421,16 @@ fn main() -> ! {
         if last_log.elapsed() >= Duration::from_secs(2) {
             let _ = writeln!(
                 uart,
-                "[ble-ncm] up={} role={:?} ev={} rx_ev={} tx_ack={} rx_pdu={} rssi={}dBm scan={} magic={} init={} ci={} st=0x{:02x} ip_tx={} ip_rx={} mic_fail={}",
+                "[ble-ncm] up={} role={:?} phy={} ch={} ev={} rx_ev={} tx_ack={} rx_pdu={} rssi={}dBm ip_tx={} ip_rx={} mic_fail={}",
                 ble.is_connected(),
                 ble.role(),
+                if ble.is_2m_phy() { "2M" } else { "1M" },
+                ble.active_channel_count(),
                 ble.events,
                 ble.rx_events,
                 ble.tx_acked,
                 ble.rx_pdus,
                 ble.last_rssi,
-                ble.dbg_scan_rx,
-                ble.dbg_magic_rx,
-                ble.dbg_init_ok,
-                ble.dbg_ci_rx,
-                ble.dbg_adv_st,
                 STAT_IP_TX.load(Ordering::Relaxed),
                 STAT_IP_RX.load(Ordering::Relaxed),
                 STAT_MIC_FAIL.load(Ordering::Relaxed),

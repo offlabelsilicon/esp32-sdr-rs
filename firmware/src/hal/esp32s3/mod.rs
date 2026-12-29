@@ -21,6 +21,8 @@ pub mod usb_ncm;
 /// Bare-metal ESP32-S3 Full-Speed (`12 Mbps`) USB-OTG CDC-ACM serial driver.
 #[cfg(feature = "bridge-usb-otg")]
 pub mod usb_otg;
+/// Clean-room bare-metal ESP32-S3 hardware Wi-Fi MAC (`0x6003_3000`) 802.11g/n driver.
+pub mod wifi_mac;
 
 /// Minimal 1 MHz time-driver hook required by `embassy-usb-synopsys-otg`'s endpoint abort
 /// timeout helper (backed by ESP32-S3's 16 MHz crystal `SYSTIMER`, zero async runtime).

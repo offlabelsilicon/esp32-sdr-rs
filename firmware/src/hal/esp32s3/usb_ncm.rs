@@ -44,7 +44,7 @@ const INT_NOTIFY_INTERVAL_MS: u8 = 16;
 /// Maximum bus events drained per [`UsbNcmDevice::poll`] call.
 const EVENTS_PER_POLL: usize = 4;
 /// Maximum 64-byte Bulk OUT packets drained per [`UsbNcmDevice::poll`] call.
-const RX_DRAIN_LIMIT: usize = 24;
+const RX_DRAIN_LIMIT: usize = 36;
 
 /// Control IN response buffer size (holds the 94-byte Configuration Descriptor).
 const CTRL_IN_BUF_LEN: usize = 128;
@@ -83,8 +83,14 @@ const NCM_SET_MAX_DATAGRAM_SIZE: u8 = 0x88;
 
 /// DWC2 `DIEPCTL0` register offset within the OTG register block (`DIEPCTL(n) = +n*32`).
 const DIEPCTL0_OFFSET: usize = 0x0900;
+/// DWC2 `DIEPTSIZ0` register offset within the OTG register block (`DIEPTSIZ(n) = +n*32`).
+const DIEPTSIZ0_OFFSET: usize = 0x0910;
 /// DWC2 `DTXFSTS0` register offset within the OTG register block (`DTXFSTS(n) = +n*32`).
 const DTXFSTS0_OFFSET: usize = 0x0918;
+/// DWC2 `DFIFO(n)` register offset within the OTG register block (`+0x1000 + n*0x1000`).
+const DFIFO0_OFFSET: usize = 0x1000;
+/// DWC2 `DIEPCTL.CNAK` bit.
+const DIEPCTL_CNAK: u32 = 1 << 26;
 /// DWC2 `DIEPCTL.EPENA` bit.
 const DIEPCTL_EPENA: u32 = 1 << 31;
 
@@ -282,6 +288,51 @@ fn ep0_in_busy() -> bool {
     ep_in_idle_fifo_bytes(0).is_none()
 }
 
+/// Starts a single multi-packet DWC2 IN transfer of `total_len` bytes on `ep` (`EPENA` must be 0).
+#[inline]
+fn ep_in_start_transfer(ep: usize, total_len: usize) {
+    let base = core::ptr::from_ref(esp_hal::peripherals::USB_FS::regs()).cast::<u32>();
+    let packets = total_len.div_ceil(BULK_MPS).max(1) as u32;
+    let tsiz = (1u32 << 29) | ((packets & 0x3FF) << 19) | ((total_len as u32) & 0x0007_FFFF);
+    // SAFETY: `USB_FS` is initialized and `DIEPCTL(ep).EPENA == 0` was verified by the caller.
+    // Masking interrupts on the owning core prevents the DWC2 ISR from interleaving register writes.
+    esp_hal::xtensa_lx::interrupt::free(|| unsafe {
+        core::ptr::write_volatile(base.add((DIEPTSIZ0_OFFSET + ep * 32) / 4).cast_mut(), tsiz);
+        let ctl_ptr = base.add((DIEPCTL0_OFFSET + ep * 32) / 4).cast_mut();
+        let ctl = core::ptr::read_volatile(ctl_ptr);
+        core::ptr::write_volatile(ctl_ptr, ctl | DIEPCTL_CNAK | DIEPCTL_EPENA);
+    });
+}
+
+/// Pushes one `<= 64 B` packet into DWC2 `DFIFO(ep)` if enough TX FIFO words are free.
+/// Returns `true` if the packet was written, `false` if the TX FIFO does not yet have room.
+#[inline]
+fn ep_in_try_push_packet(ep: usize, pkt: &[u8]) -> bool {
+    let base = core::ptr::from_ref(esp_hal::peripherals::USB_FS::regs()).cast::<u32>();
+    let words_needed = pkt.len().div_ceil(4);
+    // SAFETY: `USB_FS` is initialized and `ep` has an active transfer started by
+    // `ep_in_start_transfer`; masking local interrupts satisfies the DWC2 FIFO-access errata.
+    unsafe {
+        let fsts = core::ptr::read_volatile(base.add((DTXFSTS0_OFFSET + ep * 32) / 4));
+        if ((fsts & 0xFFFF) as usize) < words_needed {
+            return false;
+        }
+        let fifo = base.add((DFIFO0_OFFSET + ep * 0x1000) / 4).cast_mut();
+        esp_hal::xtensa_lx::interrupt::free(|| {
+            let (chunks, rem) = pkt.as_chunks::<4>();
+            for &c in chunks {
+                core::ptr::write_volatile(fifo, u32::from_ne_bytes(c));
+            }
+            if !rem.is_empty() {
+                let mut tail = [0u8; 4];
+                tail[..rem.len()].copy_from_slice(rem);
+                core::ptr::write_volatile(fifo, u32::from_ne_bytes(tail));
+            }
+        });
+    }
+    true
+}
+
 /// Returns `true` if `addr` is an endpoint declared in [`CONFIG_DESC`].
 #[inline]
 fn is_valid_ep(addr: EndpointAddress) -> bool {
@@ -360,6 +411,7 @@ impl ControlState {
 }
 
 /// Polled USB-OTG CDC-NCM 1.0 network device with hardware NAK backpressure.
+#[allow(clippy::struct_excessive_bools)]
 pub struct UsbNcmDevice<'d> {
     bus: Bus<'d>,
     ep_int: OtgEpIn<'d>,
@@ -381,6 +433,7 @@ pub struct UsbNcmDevice<'d> {
     tx_ntb: [u8; NCM_NTB_MAX_SIZE],
     tx_ntb_len: usize,
     tx_ntb_off: usize,
+    tx_ntb_started: bool,
     tx_ntb_zlp: bool,
     ctrl: ControlState,
     ctrl_out_buf: [u8; CTRL_OUT_BUF_LEN],
@@ -491,6 +544,7 @@ impl<'d> UsbNcmDevice<'d> {
             tx_ntb: [0; NCM_NTB_MAX_SIZE],
             tx_ntb_len: 0,
             tx_ntb_off: 0,
+            tx_ntb_started: false,
             tx_ntb_zlp: false,
             ctrl: ControlState::new(),
             ctrl_out_buf: [0; CTRL_OUT_BUF_LEN],
@@ -580,6 +634,7 @@ impl<'d> UsbNcmDevice<'d> {
         self.tx_seq = self.tx_seq.wrapping_add(1);
         self.tx_ntb_len = len;
         self.tx_ntb_off = 0;
+        self.tx_ntb_started = false;
         self.tx_ntb_zlp = false;
         self.poll_tx();
     }
@@ -612,6 +667,7 @@ impl<'d> UsbNcmDevice<'d> {
         self.rx_ntb_ready = false;
         self.tx_ntb_len = 0;
         self.tx_ntb_off = 0;
+        self.tx_ntb_started = false;
         self.tx_ntb_zlp = false;
         self.ctrl.clear();
     }
@@ -682,7 +738,8 @@ impl<'d> UsbNcmDevice<'d> {
         }
     }
 
-    /// Streams the staged TX NTB-16 out `EP2 IN` up to available TX FIFO space (+ ZLP if needed).
+    /// Streams the staged TX NTB-16 out `EP2 IN` as a single continuous DWC2 multi-packet
+    /// transfer, topping up `DFIFO(2)` non-blockingly as packets clock out over USB FS.
     fn poll_tx(&mut self) {
         if self.tx_ntb_zlp {
             if ep_in_idle_fifo_bytes(2).is_some()
@@ -694,46 +751,39 @@ impl<'d> UsbNcmDevice<'d> {
                 self.tx_ntb_zlp = false;
                 self.tx_ntb_len = 0;
                 self.tx_ntb_off = 0;
+                self.tx_ntb_started = false;
             }
             return;
         }
         if self.tx_ntb_len == 0 || self.tx_ntb_off >= self.tx_ntb_len {
             self.tx_ntb_len = 0;
             self.tx_ntb_off = 0;
+            self.tx_ntb_started = false;
             return;
         }
-        let Some(avail_bytes) = ep_in_idle_fifo_bytes(2) else {
-            return;
-        };
-        let rem = self.tx_ntb_len - self.tx_ntb_off;
-        // Write only as many bytes as currently fit in the DWC2 TX FIFO (rounded to 64 B
-        // multiples while more data remains) so `write_transfer` never pends mid-transfer
-        // and drops `InXferGuard`.
-        let max_fit = if rem <= avail_bytes {
-            rem
-        } else {
-            (avail_bytes / BULK_MPS) * BULK_MPS
-        };
-        if max_fit == 0 {
-            return;
+        if !self.tx_ntb_started {
+            if ep_in_idle_fifo_bytes(2).is_none() {
+                return;
+            }
+            ep_in_start_transfer(2, self.tx_ntb_len);
+            self.tx_ntb_started = true;
         }
-        let chunk_len = max_fit.min(128);
-        let chunk = &self.tx_ntb[self.tx_ntb_off..self.tx_ntb_off + chunk_len];
-        if matches!(
-            poll_once(self.ep_in.write_transfer(chunk, false)),
-            Some(Ok(()))
-        ) {
-            self.tx_ntb_off += chunk_len;
-            if self.tx_ntb_off >= self.tx_ntb_len {
-                // Per CDC-NCM 1.0 §3.3.1, terminate exact-multiple NTBs shorter than
-                // `dwNtbInMaxSize` with a ZLP so the host does not wait for more packets.
-                if self.tx_ntb_len < self.ntb_in_max_size && (self.tx_ntb_len & (BULK_MPS - 1)) == 0
-                {
-                    self.tx_ntb_zlp = true;
-                } else {
-                    self.tx_ntb_len = 0;
-                    self.tx_ntb_off = 0;
-                }
+        while self.tx_ntb_off < self.tx_ntb_len {
+            let end = (self.tx_ntb_off + BULK_MPS).min(self.tx_ntb_len);
+            if !ep_in_try_push_packet(2, &self.tx_ntb[self.tx_ntb_off..end]) {
+                break;
+            }
+            self.tx_ntb_off = end;
+        }
+        if self.tx_ntb_off >= self.tx_ntb_len {
+            self.tx_ntb_started = false;
+            // Per CDC-NCM 1.0 §3.3.1, terminate exact-multiple NTBs shorter than
+            // `dwNtbInMaxSize` with a ZLP so the host does not wait for more packets.
+            if self.tx_ntb_len < self.ntb_in_max_size && (self.tx_ntb_len & (BULK_MPS - 1)) == 0 {
+                self.tx_ntb_zlp = true;
+            } else {
+                self.tx_ntb_len = 0;
+                self.tx_ntb_off = 0;
             }
         }
     }
@@ -933,6 +983,7 @@ impl<'d> UsbNcmDevice<'d> {
                 self.rx_ntb_ready = false;
                 self.tx_ntb_len = 0;
                 self.tx_ntb_off = 0;
+                self.tx_ntb_started = false;
                 self.tx_ntb_zlp = false;
                 let _ = poll_once(self.bus.endpoint_set_enabled(EP1_IN, false));
                 let _ = poll_once(self.bus.endpoint_set_enabled(EP2_IN, false));
@@ -972,6 +1023,7 @@ impl<'d> UsbNcmDevice<'d> {
                 self.rx_ntb_ready = false;
                 self.tx_ntb_len = 0;
                 self.tx_ntb_off = 0;
+                self.tx_ntb_started = false;
                 self.tx_ntb_zlp = false;
                 let _ = poll_once(self.bus.endpoint_set_enabled(EP2_IN, false));
                 self.issue_accept();
@@ -983,6 +1035,7 @@ impl<'d> UsbNcmDevice<'d> {
                 self.rx_ntb_ready = false;
                 self.tx_ntb_len = 0;
                 self.tx_ntb_off = 0;
+                self.tx_ntb_started = false;
                 self.tx_ntb_zlp = false;
                 // Do not re-enable `EP1_IN` here: it belongs to Comm Interface 0 and was
                 // enabled on `SET_CONFIGURATION(1)`; re-enabling resets its DATA0 toggle.

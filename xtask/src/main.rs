@@ -138,6 +138,14 @@ const APPS: &[AppSpec] = &[
         tx_mode: TxMode::Required,
     },
     AppSpec {
+        cli_name: "wifi-ncm",
+        bin_name: "wifi_ncm",
+        soc_feature: "esp32s3",
+        target: "xtensa-esp32s3-none-elf",
+        default_baud: "460800",
+        tx_mode: TxMode::Required,
+    },
+    AppSpec {
         cli_name: "link-modem",
         bin_name: "link_modem",
         soc_feature: "esp32s3",
@@ -402,12 +410,15 @@ fn fw_build_one(
             return Err("`--usb-jtag` is only supported for `bridge` and `link-modem`".to_string());
         }
         UsbTransport::Otg if matches!(app.bin_name, "link_modem" | "otg_sdr") => {}
-        UsbTransport::Ncm if matches!(app.bin_name, "link_modem" | "ble_ncm") => {}
+        UsbTransport::Ncm if matches!(app.bin_name, "link_modem" | "ble_ncm" | "wifi_ncm") => {}
         UsbTransport::Otg => {
             return Err("`--usb-otg` is only supported for `link-modem` and `otg-sdr`".to_string());
         }
         UsbTransport::Ncm => {
-            return Err("`--usb-ncm` is only supported for `link-modem` and `ble-ncm`".to_string());
+            return Err(
+                "`--usb-ncm` is only supported for `link-modem`, `ble-ncm`, and `wifi-ncm`"
+                    .to_string(),
+            );
         }
     }
     let env_vars = esp_env();
@@ -419,7 +430,7 @@ fn fw_build_one(
         UsbTransport::Default if app.bin_name == "otg_sdr" => {
             features.push_str(",bridge-usb-otg");
         }
-        UsbTransport::Default if app.bin_name == "ble_ncm" => {
+        UsbTransport::Default if matches!(app.bin_name, "ble_ncm" | "wifi_ncm") => {
             features.push_str(",bridge-usb-ncm");
         }
         UsbTransport::Default => {}
@@ -545,6 +556,12 @@ fn fw_clippy(root: &Path) -> Result<(), String> {
             "esp32s3,tx,bridge-usb-ncm",
             Some("ble_ncm"),
             "cargo +esp clippy (ble_ncm +usb-ncm)",
+        ),
+        (
+            "xtensa-esp32s3-none-elf",
+            "esp32s3,tx,bridge-usb-ncm",
+            Some("wifi_ncm"),
+            "cargo +esp clippy (wifi_ncm +usb-ncm)",
         ),
     ];
     for &(target, features, bin, label) in matrices {

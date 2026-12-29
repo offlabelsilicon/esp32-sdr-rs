@@ -108,6 +108,11 @@ path = "src/bin/ble_ncm.rs"
 required-features = ["esp32s3", "tx", "bridge-usb-ncm"]
 
 [[bin]]
+name = "wifi_ncm"
+path = "src/bin/wifi_ncm.rs"
+required-features = ["esp32s3", "tx", "bridge-usb-ncm"]
+
+[[bin]]
 name = "link_modem"
 path = "src/bin/link_modem.rs"
 required-features = ["esp32s3", "tx"]
