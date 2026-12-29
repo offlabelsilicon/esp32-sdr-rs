@@ -556,8 +556,13 @@ impl<const CAP_WORDS: usize, const SLOTS: usize> BurstRingConsumer<'_, CAP_WORDS
         // SAFETY: `&mut self` guarantees exclusive consumer ownership of `descs[tail & MASK]`
         // and its backing slice `[start..start + len]` in `buf` until `tail` advances with `Release`.
         let (start, len, win_lo) = unsafe { *self.ring.descs[tail & mask].get() };
-        // SAFETY: Producer never aliases `[start..start + len]` while `tail` has not advanced.
-        let slice = unsafe { &mut (&mut *self.ring.buf.get())[start..start + len] };
+        debug_assert!(start.saturating_add(len) <= CAP_WORDS);
+        // SAFETY: Producer never aliases `[start..start + len]` while `tail` has not advanced;
+        // creating the subslice directly from raw pointers avoids creating an aliasing `&mut`
+        // over the rest of `buf` that Core 0 may concurrently write.
+        let slice = unsafe {
+            core::slice::from_raw_parts_mut(self.ring.buf.get().cast::<u32>().add(start), len)
+        };
         f(slice, win_lo);
         self.ring
             .tail

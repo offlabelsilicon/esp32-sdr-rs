@@ -319,8 +319,8 @@ fn run_rtsa(args: &[String]) -> Result<(), String> {
     let mut parser = RtsaParser::default();
     let mut scratch = [0u8; 16_384];
     let mut frames = 0u64;
-    let mut first_seq: Option<u16> = None;
-    let mut last_seq = 0u16;
+    let mut prev_seq: Option<u16> = None;
+    let mut lost = 0u64;
     let mut max_bins = [0u8; 256];
     let mut min_bins = [255u8; 256];
     let mut last_drops = 0u16;
@@ -336,10 +336,13 @@ fn run_rtsa(args: &[String]) -> Result<(), String> {
             if n > 0 {
                 parser.push(&scratch[..n]);
                 while let Some(f) = parser.next_frame(Some(avg)) {
-                    if first_seq.is_none() {
-                        first_seq = Some(f.seq);
+                    if let Some(prev) = prev_seq {
+                        let delta = f.seq.wrapping_sub(prev);
+                        if delta > 1 {
+                            lost += u64::from(delta - 1);
+                        }
                     }
-                    last_seq = f.seq;
+                    prev_seq = Some(f.seq);
                     last_drops = f.drops;
                     frames += 1;
                     for k in 0..256 {
@@ -361,10 +364,6 @@ fn run_rtsa(args: &[String]) -> Result<(), String> {
 
     let _ = serial.send_cmd("S");
     let dt = t0.elapsed().as_secs_f64().max(1e-6);
-    let lost = first_seq.map_or(0, |s0| {
-        let span = u64::from(last_seq.wrapping_sub(s0)) + 1;
-        span.saturating_sub(frames)
-    });
     let mut sorted_floor = min_bins[16..240].to_vec();
     sorted_floor.sort_unstable();
     let floor = sorted_floor.get(32).copied().unwrap_or(0);

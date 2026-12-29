@@ -6,7 +6,10 @@
 //! `E68`, `E70`, `E83`, `E84`, `E91`, `E93`, `E114`, `E124`, `E165`, `E169`, `E170`).
 
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicBool, Ordering, fence};
+
+/// Enforces single ownership of `EM_MEM` and the RW-BLE MMIO block (`0x6003_1000`).
+static TAKEN: AtomicBool = AtomicBool::new(false);
 
 use esp_hal::delay::Delay;
 use esp_hal::time::{Duration, Instant};
@@ -235,6 +238,8 @@ pub enum BleRole {
 /// Errors returned during RW-BLE controller bring-up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RwBleError {
+    /// Another [`RwBleController`] instance already owns the hardware and Exchange Memory.
+    AlreadyInitialized,
     /// Core `VERSION` register did not match `0x0900_1B00`.
     BadVersion(u32),
     /// Static Exchange Memory buffer landed outside `0x3FC0_0000..0x3FCF_FFFC`.
@@ -269,7 +274,6 @@ pub struct RwBleController {
     q_len: [u8; TXQ_N],
     txbuf_slot: usize,
     miss_run: u16,
-    rx_nesn: u8,
     /// Total hardware connection events executed.
     pub events: u32,
     /// Total events with at least one valid hardware-CRC RX packet.
@@ -298,7 +302,8 @@ impl RwBleController {
     /// Memory page table, and initializes the RW-BLE core (`0x6003_1000`).
     ///
     /// # Errors
-    /// Returns [`RwBleError::BadVersion`] if `VERSION != 0x0900_1B00` or
+    /// Returns [`RwBleError::AlreadyInitialized`] if an instance is already live,
+    /// [`RwBleError::BadVersion`] if `VERSION != 0x0900_1B00`, or
     /// [`RwBleError::EmOutOfRange`] if Exchange Memory falls outside `0x3FC0_0000..0x3FCF_FFFC`.
     #[allow(clippy::too_many_lines)]
     pub fn new(own_addr: [u8; 6]) -> Result<Self, RwBleError> {
@@ -308,6 +313,10 @@ impl RwBleController {
         const SYSCON_WIFI_RST_EN: usize = 0x6002_6018;
         const SYS_BT_LPCK_DIV_INT: usize = 0x600C_0028;
         const SYS_BT_LPCK_DIV_FRAC: usize = 0x600C_002C;
+
+        TAKEN
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| RwBleError::AlreadyInitialized)?;
 
         // 1. Power up Wi-Fi + BT domains and release isolation.
         sys_wr(RTC_DIG_PWC, sys_rd(RTC_DIG_PWC) & !((1 << 17) | (1 << 11)));
@@ -325,6 +334,7 @@ impl RwBleController {
 
         let ver = rd(O_VERSION);
         if ver != EXPECTED_VERSION {
+            TAKEN.store(false, Ordering::Release);
             return Err(RwBleError::BadVersion(ver));
         }
 
@@ -334,6 +344,7 @@ impl RwBleController {
         // 5. Map 56 x 1 KiB Exchange Memory pages in internal DRAM.
         let em_base = em_ptr() as usize;
         if em_base < RAM_BASE || em_base + EM_BYTES > RAM_BASE + 0x0010_0000 {
+            TAKEN.store(false, Ordering::Release);
             return Err(RwBleError::EmOutOfRange(em_base));
         }
         em_zero(0, EM_BYTES);
@@ -429,7 +440,6 @@ impl RwBleController {
             q_len: [0; TXQ_N],
             txbuf_slot: 0,
             miss_run: 0,
-            rx_nesn: 0,
             events: 0,
             rx_events: 0,
             tx_acked: 0,
@@ -549,7 +559,7 @@ impl RwBleController {
     }
 
     /// Runs one symmetric peer-discovery round: scans briefly for `"ESPRWBLE"`; if a peer
-    /// with a lower MAC is seen, initiates a `7.5 ms` connection as `Central`; otherwise
+    /// with a lower MAC is seen, initiates a `15 ms` connection as `Central`; otherwise
     /// advertises `"ESPRWBLE"` to accept a connection as `Peripheral`.
     pub fn auto_discover_step(&mut self, budget_ms: u64) -> bool {
         // Stagger scan vs advertise windows using own MAC + round counter so two boards
@@ -743,14 +753,14 @@ impl RwBleController {
     }
 
     fn initiate_to_peer(&mut self, peer: [u8; 6], budget_ms: u64) -> bool {
-        // Build 22-byte LLData: AA, CRCInit, WinSize=2 (2.5 ms), WinOffset=2, Interval=6 (7.5 ms!),
+        // Build 22-byte LLData: AA, CRCInit, WinSize=2 (2.5 ms), WinOffset=2, Interval=12 (15 ms),
         // Latency=0, Timeout=100 (1.0 s), ChMap (33 clean channels), Hop=7 | SCA=0.
         let mut ll = [0u8; 22];
         ll[0..4].copy_from_slice(&self.aa.to_le_bytes());
         ll[4..7].copy_from_slice(&self.crcinit.to_le_bytes()[..3]);
         ll[7] = 2; // WinSize = 2.5 ms
         ll[8..10].copy_from_slice(&2u16.to_le_bytes()); // WinOffset
-        ll[10..12].copy_from_slice(&self.interval.to_le_bytes()); // 6 = 7.5 ms!
+        ll[10..12].copy_from_slice(&self.interval.to_le_bytes()); // 12 = 15 ms
         ll[12..14].copy_from_slice(&0u16.to_le_bytes()); // Latency = 0
         ll[14..16].copy_from_slice(&100u16.to_le_bytes()); // Supervision timeout = 1.0 s
         ll[16..21].copy_from_slice(&self.chmap);
@@ -965,7 +975,6 @@ impl RwBleController {
         self.counter = 0;
         self.synced = false;
         self.miss_run = 0;
-        self.rx_nesn = 0;
         self.events = 0;
         self.rx_events = 0;
 
@@ -1034,7 +1043,6 @@ impl RwBleController {
         self.counter = 0;
         self.synced = false;
         self.miss_run = 0;
-        self.rx_nesn = 0;
         self.events = 0;
         self.rx_events = 0;
 
@@ -1105,7 +1113,7 @@ impl RwBleController {
         true
     }
 
-    /// Runs one scheduled hardware connection event (`7.5 ms` period), pumping queued TX PDUs
+    /// Runs one scheduled hardware connection event (`15 ms` period), pumping queued TX PDUs
     /// onto the air and delivering every hardware-CRC-verified RX data PDU via `on_rx`.
     /// Returns `false` if the link timed out (caller should re-enter discovery).
     #[allow(clippy::too_many_lines)]
@@ -1120,7 +1128,7 @@ impl RwBleController {
             return false;
         }
 
-        // 1. Timer-fire handshake + announce as many queued PDUs as fit inside this 7.5 ms event.
+        // 1. Timer-fire handshake + announce as many queued PDUs as fit inside this 15 ms event.
         let _ = rd(O_INTSTAT);
         wr(O_EVTHANDSHAKE, rd(O_EVTHANDSHAKE) | 1);
         wr(O_INTACK, INT_EVT);
@@ -1259,7 +1267,7 @@ impl RwBleController {
             }
         }
 
-        // 5. Advance schedule for the next 7.5 ms connection event.
+        // 5. Advance schedule for the next 15 ms connection event.
         if got_rx {
             let d = (half_us(anchor_hs, anchor_fine) + HS_WRAP * FINE_PER_HS - self.entry_half_us)
                 % (HS_WRAP * FINE_PER_HS);
@@ -1287,5 +1295,13 @@ impl RwBleController {
         self.counter = self.counter.wrapping_add(1);
         self.arm_conn();
         true
+    }
+}
+
+impl Drop for RwBleController {
+    fn drop(&mut self) {
+        wr(O_INTCNTL, 0);
+        wr(O_INTACK, 0xFFFF_FFFF);
+        TAKEN.store(false, Ordering::Release);
     }
 }

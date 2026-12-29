@@ -2,7 +2,7 @@
 //! RW-BLE hardware link layer (`0x6003_1000`) + bare-metal HW `AES-128-CCM`.
 //!
 //! Architecture:
-//! - **Core 0 (`RwBleController`):** Hardware-timed `7.5 ms` BLE connection events with
+//! - **Core 0 (`RwBleController`):** Hardware-timed `15 ms` BLE connection events with
 //!   `251 B` DLE multi-PDU chaining (`MD = 1`), hardware GFSK + CRC-24 + whitening + SN/NESN
 //!   ARQ, and automatic Central/Peripheral discovery via eFuse MAC election.
 //! - **Core 1 (`UsbNcmDevice` + `EthL3Shim` + `SarReassembler` + HW `AES-128-CCM`):** Presents
@@ -85,6 +85,7 @@ static USB_NCM_CELL: StaticCell<UsbNcmDevice<'static>> = StaticCell::new();
 static CORE1_STACK: ConstStaticCell<Stack<8_192>> = ConstStaticCell::new(Stack::new());
 
 static LINK_UP: AtomicBool = AtomicBool::new(false);
+static LINK_GEN: AtomicU32 = AtomicU32::new(0);
 static ROLE_IS_CENTRAL: AtomicU8 = AtomicU8::new(0);
 static STAT_IP_TX: AtomicU32 = AtomicU32::new(0);
 static STAT_IP_RX: AtomicU32 = AtomicU32::new(0);
@@ -155,7 +156,8 @@ fn main() -> ! {
             let mut tx_ip_off = 0usize;
             let mut tx_msg_id = 0u16;
             let mut tx_seq = 1u32;
-            let mut last_rx_epoch = 0u16;
+            let mut seen_link_gen = 0u32;
+            let mut session_rx_epoch: Option<u16> = None;
             let mut last_rx_seq = 0u32;
             let mut rx_ntb_skip = 0usize;
             let mut local_reply_len = 0usize;
@@ -164,6 +166,20 @@ fn main() -> ! {
             loop {
                 let now_ms = t_boot.elapsed().as_millis() as u32;
                 ncm.poll(now_ms);
+
+                // Reset RX replay latch only when a fresh BLE connection starts.
+                let link_gen = LINK_GEN.load(Ordering::Acquire);
+                if link_gen != seen_link_gen {
+                    seen_link_gen = link_gen;
+                    session_rx_epoch = None;
+                    last_rx_seq = 0;
+                }
+                // Drop any in-flight IP fragmentation immediately on disconnect so local
+                // ARP/ND handling never stalls and stale tail fragments never leak on reconnect.
+                if !LINK_UP.load(Ordering::Acquire) && tx_ip_len > 0 {
+                    tx_ip_len = 0;
+                    tx_ip_off = 0;
+                }
 
                 // 1. Drain local ARP/ND replies + RX BLE PDUs -> HW AES-128-CCM -> SAR -> USB NTB IN.
                 if ncm.tx_ready() && (local_reply_len > 0 || rx_cons.is_ready()) {
@@ -212,11 +228,16 @@ fn main() -> ! {
                                     STAT_MIC_FAIL.fetch_add(1, Ordering::Relaxed);
                                     return;
                                 }
-                                // Strictly monotonic (epoch, seq) replay/duplicate filter.
-                                if epoch == last_rx_epoch && seq <= last_rx_seq {
-                                    return;
+                                // Session-latched monotonic (epoch, seq) replay/duplicate filter:
+                                // once an authenticated peer epoch is latched for this link_gen,
+                                // reject any mismatched epoch or non-increasing sequence number.
+                                if let Some(latched) = session_rx_epoch {
+                                    if epoch != latched || seq <= last_rx_seq {
+                                        return;
+                                    }
+                                } else {
+                                    session_rx_epoch = Some(epoch);
                                 }
-                                last_rx_epoch = epoch;
                                 last_rx_seq = seq;
                                 if let Some(ip_len) = c1_state.reasm.push_fragment(
                                     0,
@@ -359,7 +380,7 @@ fn main() -> ! {
         .expect("start Core 1 ble-ncm");
 
     let _ = writeln!(uart, "[ble-ncm] Core 1 CDC-NCM started; entering discovery");
-    // Core 0: zero-CPU RW-BLE link-layer discovery + 7.5 ms connection event engine.
+    // Core 0: zero-CPU RW-BLE link-layer discovery + 15 ms connection event engine.
     let mut last_log = Instant::now();
     loop {
         if ble.is_connected() {
@@ -387,6 +408,7 @@ fn main() -> ! {
             while tx_cons.try_consume(|_| {}) {}
             if ble.auto_discover_step(350) {
                 ROLE_IS_CENTRAL.store(u8::from(ble.role() == BleRole::Central), Ordering::Release);
+                LINK_GEN.fetch_add(1, Ordering::Release);
                 LINK_UP.store(true, Ordering::Release);
                 let _ = writeln!(
                     uart,
