@@ -182,6 +182,182 @@ pub fn format_sigmf_meta(freq_hz: u64, sample_rate_hz: u64, description: &str) -
     )
 }
 
+/// Wire header length for `wifi_monitor` `"WMON"` USB-OTG records.
+pub const WMON_HDR_LEN: usize = 16;
+/// Maximum supported 802.11 MPDU length in a `"WMON"` record.
+pub const WMON_MAX_MPDU: usize = 1_560;
+
+/// One decoded 802.11 frame emitted by `wifi_monitor` over USB-OTG.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WifiMonFrame {
+    pub channel: u8,
+    pub rssi: i8,
+    pub sig_mode: u8,
+    pub rate: u8,
+    pub ts_us: u32,
+    pub mpdu: Vec<u8>,
+}
+
+/// Streaming resynchronizer for `wifi_monitor` `"WMON"` frames with CRC-16 validation.
+#[derive(Default)]
+pub struct WifiMonParser {
+    buf: Vec<u8>,
+}
+
+impl WifiMonParser {
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    pub fn next_frame(&mut self) -> Option<WifiMonFrame> {
+        loop {
+            let sync_pos = self.buf.windows(4).position(|w| w == b"WMON");
+            let Some(pos) = sync_pos else {
+                if self.buf.len() > 3 {
+                    let keep = self.buf.split_off(self.buf.len() - 3);
+                    self.buf = keep;
+                }
+                return None;
+            };
+            if pos > 0 {
+                self.buf.drain(..pos);
+            }
+            if self.buf.len() < WMON_HDR_LEN {
+                return None;
+            }
+            let mpdu_len = usize::from(u16::from_le_bytes([self.buf[12], self.buf[13]]));
+            if mpdu_len == 0 || mpdu_len > WMON_MAX_MPDU {
+                self.buf.drain(..1);
+                continue;
+            }
+            let total = WMON_HDR_LEN + mpdu_len;
+            if self.buf.len() < total {
+                return None;
+            }
+            let expected_crc = u16::from_le_bytes([self.buf[14], self.buf[15]]);
+            // Firmware zeros bytes [14..16] while computing CRC-16 over [4..total].
+            let mut tmp = Vec::with_capacity(total - 4);
+            tmp.extend_from_slice(&self.buf[4..14]);
+            tmp.extend_from_slice(&[0, 0]);
+            tmp.extend_from_slice(&self.buf[16..total]);
+            if sdr_core::dsp::crc16_ccitt_bytes(&tmp) != expected_crc {
+                self.buf.drain(..1);
+                continue;
+            }
+            let frame = WifiMonFrame {
+                channel: self.buf[4],
+                rssi: self.buf[5] as i8,
+                sig_mode: self.buf[6],
+                rate: self.buf[7],
+                ts_us: u32::from_le_bytes([self.buf[8], self.buf[9], self.buf[10], self.buf[11]]),
+                mpdu: self.buf[WMON_HDR_LEN..total].to_vec(),
+            };
+            self.buf.drain(..total);
+            return Some(frame);
+        }
+    }
+}
+
+/// Maps 2.4 GHz Wi-Fi channel (`1..=13`) to center frequency in MHz (`2412..=2472`).
+#[must_use]
+pub const fn wifi_channel_mhz(ch: u8) -> u16 {
+    if ch >= 1 && ch <= 13 {
+        2407 + 5 * (ch as u16)
+    } else if ch == 14 {
+        2484
+    } else {
+        2412
+    }
+}
+
+/// Encodes a standards-compliant IEEE 802.11 Radiotap v0 header + MPDU for `LINKTYPE_IEEE802_11_RADIOTAP (127)`.
+#[must_use]
+pub fn encode_radiotap_packet(frame: &WifiMonFrame) -> Vec<u8> {
+    let is_ht = frame.sig_mode == 1;
+    let rt_len: u16 = if is_ht { 18 } else { 15 };
+    // Present flags: Flags(1) | Rate(2) | Channel(3) | dBm Antenna Signal(5) [| MCS(19)].
+    let present: u32 = if is_ht { 0x0008_002E } else { 0x0000_002E };
+    let freq_mhz = wifi_channel_mhz(frame.channel);
+    let ch_flags: u16 = 0x00A0; // 2 GHz spectrum + OFDM
+    let rate_500k: u8 = if is_ht {
+        130
+    } else {
+        match frame.rate {
+            0x0F => 18,  // 9 Mbps
+            0x0A => 24,  // 12 Mbps
+            0x0E => 36,  // 18 Mbps
+            0x09 => 48,  // 24 Mbps
+            0x0D => 72,  // 36 Mbps
+            0x08 => 96,  // 48 Mbps
+            0x0C => 108, // 54 Mbps
+            0x00 => 2,   // 1 Mbps CCK
+            0x01 => 4,   // 2 Mbps CCK
+            0x02 => 11,  // 5.5 Mbps CCK
+            0x03 => 22,  // 11 Mbps CCK
+            _ => 12,     // 6 Mbps (0x0B) & fallback
+        }
+    };
+
+    let mut out = Vec::with_capacity(usize::from(rt_len) + frame.mpdu.len());
+    out.push(0); // version
+    out.push(0); // pad
+    out.extend_from_slice(&rt_len.to_le_bytes());
+    out.extend_from_slice(&present.to_le_bytes());
+    out.push(0x00); // Flags: FCS stripped by HW MAC
+    out.push(rate_500k);
+    out.extend_from_slice(&freq_mhz.to_le_bytes());
+    out.extend_from_slice(&ch_flags.to_le_bytes());
+    out.push(frame.rssi as u8);
+    if is_ht {
+        out.push(0x07); // MCS known: BW | MCS | GI
+        out.push(0x00); // 20 MHz, long GI
+        out.push(frame.rate & 0x07);
+    }
+    out.extend_from_slice(&frame.mpdu);
+    out
+}
+
+/// Encodes PCAPNG Section Header Block (SHB) + Interface Description Block (IDB, `LINKTYPE_IEEE802_11_RADIOTAP = 127`).
+#[must_use]
+pub fn encode_pcapng_header() -> Vec<u8> {
+    let mut out = Vec::with_capacity(48);
+    // SHB (28 bytes)
+    out.extend_from_slice(&0x0A0D_0D0Au32.to_le_bytes());
+    out.extend_from_slice(&28u32.to_le_bytes());
+    out.extend_from_slice(&0x1A2B_3C4Du32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0xFFFF_FFFF_FFFF_FFFFu64.to_le_bytes());
+    out.extend_from_slice(&28u32.to_le_bytes());
+    // IDB (20 bytes, LinkType 127 = Radiotap, SnapLen = 4096)
+    out.extend_from_slice(&0x0000_0001u32.to_le_bytes());
+    out.extend_from_slice(&20u32.to_le_bytes());
+    out.extend_from_slice(&127u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&4096u32.to_le_bytes());
+    out.extend_from_slice(&20u32.to_le_bytes());
+    out
+}
+
+/// Encodes one PCAPNG Enhanced Packet Block (EPB) wrapping `payload` with microsecond timestamp `ts_us`.
+#[must_use]
+pub fn encode_pcapng_epb(ts_us: u64, payload: &[u8]) -> Vec<u8> {
+    let padded_len = (payload.len() + 3) & !3;
+    let total_len = (32 + padded_len) as u32;
+    let mut out = Vec::with_capacity(total_len as usize);
+    out.extend_from_slice(&0x0000_0006u32.to_le_bytes());
+    out.extend_from_slice(&total_len.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // interface_id = 0
+    out.extend_from_slice(&((ts_us >> 32) as u32).to_le_bytes());
+    out.extend_from_slice(&(ts_us as u32).to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    out.resize(out.len() + (padded_len - payload.len()), 0);
+    out.extend_from_slice(&total_len.to_le_bytes());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,5 +439,51 @@ mod tests {
         let meta = format_sigmf_meta(2_422_000_000, 80_000_000, "test");
         assert!(meta.contains("\"core:datatype\": \"ci8\""));
         assert!(meta.contains("80000000"));
+    }
+
+    #[test]
+    fn wmon_parser_radiotap_and_pcapng_roundtrip() {
+        // Fixed known-answer WMON wire record (independently computed CRC-16-CCITT/FALSE = 0x0BA6,
+        // matching firmware `wifi_monitor.rs` byte-for-byte):
+        // ch=6 (2437 MHz), rssi=-42 (0xD6), sig_mode=1 (HT), rate=0x17 (MCS7),
+        // ts_us=123456 (0x0001E240 LE), mpdu_len=10, crc=0x0BA6 (LE: 0xA6, 0x0B).
+        let mpdu = [0x80u8, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        let wire: [u8; 28] = [
+            0xDE, 0xAD, // leading garbage before sync
+            b'W', b'M', b'O', b'N', // magic
+            0x06, 0xD6, 0x01, 0x17, // ch=6, rssi=-42, sig=HT, rate=MCS7
+            0x40, 0xE2, 0x01, 0x00, // ts_us = 123456 LE
+            0x0A, 0x00, // mpdu_len = 10 LE
+            0xA6, 0x0B, // fixed known-answer CRC-16-CCITT/FALSE = 0x0BA6 LE
+            0x80, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+
+        let mut parser = WifiMonParser::default();
+        parser.push(&wire[..10]);
+        assert!(parser.next_frame().is_none());
+        parser.push(&wire[10..]);
+        let f = parser.next_frame().expect("parsed WMON frame");
+        assert_eq!(f.channel, 6);
+        assert_eq!(f.rssi, -42);
+        assert_eq!(f.sig_mode, 1);
+        assert_eq!(f.rate, 0x17);
+        assert_eq!(f.ts_us, 123_456);
+        assert_eq!(f.mpdu, mpdu);
+
+        let rt = encode_radiotap_packet(&f);
+        assert_eq!(u16::from_le_bytes([rt[2], rt[3]]), 18);
+        assert_eq!(u16::from_le_bytes([rt[10], rt[11]]), 2437);
+        assert_eq!(rt[14] as i8, -42);
+        assert_eq!(rt[17], 7); // MCS7
+        assert_eq!(&rt[18..], &mpdu);
+
+        let hdr = encode_pcapng_header();
+        assert_eq!(hdr.len(), 48);
+        assert_eq!(&hdr[0..4], &0x0A0D_0D0Au32.to_le_bytes());
+        assert_eq!(u16::from_le_bytes([hdr[36], hdr[37]]), 127);
+
+        let epb = encode_pcapng_epb(u64::from(f.ts_us), &rt);
+        assert_eq!(epb.len() % 4, 0);
+        assert_eq!(u32::from_le_bytes([epb[0], epb[1], epb[2], epb[3]]), 6);
     }
 }

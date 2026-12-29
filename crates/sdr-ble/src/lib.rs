@@ -13,10 +13,12 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod csa;
 pub mod endpoint;
 pub mod pdu;
 pub mod phy;
 
+pub use csa::{FULL_CHMAP_37, count_chmap_bits, csa1_remap, csa2_channel};
 pub use endpoint::{BleEndpoint, BleEndpointConfig, BleEndpointError};
 pub use pdu::{
     ADV_ACCESS_ADDR, ADV_CRC_INIT, AdvPduType, BlePacket, MAX_BLE_PDU_PAYLOAD, ble_crc24,

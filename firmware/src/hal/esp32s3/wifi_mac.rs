@@ -168,6 +168,91 @@ pub struct RxFrameMeta {
     pub rate: u8,
 }
 
+/// Dynamic 802.11 rate controller stepping across `Ofdm6M -> Ofdm24M -> HtMcs5 -> HtMcs7`
+/// based on hardware SIFS+ACK retry feedback.
+#[derive(Debug, Clone, Copy)]
+pub struct WifiRateController {
+    tier: usize,
+    fixed: Option<WifiRate>,
+    clean_streak: u8,
+    high_retry_streak: u8,
+}
+
+impl WifiRateController {
+    const LADDER: [WifiRate; 4] = [
+        WifiRate::Ofdm6M,
+        WifiRate::Ofdm24M,
+        WifiRate::HtMcs5,
+        WifiRate::HtMcs7,
+    ];
+
+    /// Creates an auto-adapting rate controller starting at `HtMcs7 (65 Mbps)`.
+    #[must_use]
+    pub const fn new_auto() -> Self {
+        Self {
+            tier: 3,
+            fixed: None,
+            clean_streak: 0,
+            high_retry_streak: 0,
+        }
+    }
+
+    /// Locks to a specific [`WifiRate`], or restores automatic adaptation when `None`.
+    pub fn set_fixed(&mut self, rate: Option<WifiRate>) {
+        self.fixed = rate;
+        if let Some(r) = rate
+            && let Some(idx) = Self::LADDER.iter().position(|&x| x == r)
+        {
+            self.tier = idx;
+        }
+        self.clean_streak = 0;
+        self.high_retry_streak = 0;
+    }
+
+    /// Returns the active [`WifiRate`] for the next unicast transmission.
+    #[must_use]
+    pub const fn current(&self) -> WifiRate {
+        if let Some(r) = self.fixed {
+            r
+        } else {
+            Self::LADDER[self.tier]
+        }
+    }
+
+    /// Updates rate tier from a completed unicast TX `(ok, attempts_used)`.
+    pub fn record_tx(&mut self, ok: bool, attempts: u8) {
+        if self.fixed.is_some() {
+            return;
+        }
+        if !ok {
+            self.tier = self.tier.saturating_sub(1);
+            self.clean_streak = 0;
+            self.high_retry_streak = 0;
+            return;
+        }
+        if attempts >= 3 {
+            self.clean_streak = 0;
+            self.high_retry_streak = self.high_retry_streak.saturating_add(1);
+            if self.high_retry_streak >= 3 {
+                self.tier = self.tier.saturating_sub(1);
+                self.high_retry_streak = 0;
+            }
+        } else if attempts == 1 {
+            self.high_retry_streak = 0;
+            self.clean_streak = self.clean_streak.saturating_add(1);
+            if self.clean_streak >= 32 {
+                if self.tier + 1 < Self::LADDER.len() {
+                    self.tier += 1;
+                }
+                self.clean_streak = 0;
+            }
+        } else {
+            self.clean_streak = 0;
+            self.high_retry_streak = 0;
+        }
+    }
+}
+
 /// Bare-metal ESP32-S3 hardware Wi-Fi MAC controller (`0x6003_3000`).
 pub struct WifiMac {
     rx_idx: usize,
@@ -176,6 +261,10 @@ pub struct WifiMac {
     pub tx_ok: u32,
     /// Total TX slot timeouts/errors.
     pub tx_err: u32,
+    /// Total hardware MAC retransmission attempts across unicast frames.
+    pub tx_retries: u32,
+    /// Number of attempts used by the most recent [`Self::tx_frame`] call (`1..=4`).
+    pub last_tx_attempts: u8,
     /// Total hardware-FCS-valid frames delivered to caller.
     pub rx_ok: u32,
     /// Total frames discarded due to bad FCS (`rx_state != 0`).
@@ -385,6 +474,8 @@ impl WifiMac {
             channel,
             tx_ok: 0,
             tx_err: 0,
+            tx_retries: 0,
+            last_tx_attempts: 0,
             rx_ok: 0,
             rx_bad_fcs: 0,
             last_rssi: -90,
@@ -527,12 +618,17 @@ impl WifiMac {
         let ack_bit = if is_unicast { 1 << 24 } else { 0 };
         let dur = u32::from(u16::from_le_bytes([frame[2], frame[3]]));
 
+        self.last_tx_attempts = 0;
         for attempt in 0..max_attempts {
-            // Fall back to ultra-robust `Ofdm24M` on final retry if `HtMcs7` missed ACK.
-            let cur_rate = if attempt + 1 == max_attempts && attempt > 0 {
-                WifiRate::Ofdm24M
-            } else {
-                rate
+            self.last_tx_attempts = attempt + 1;
+            if attempt > 0 {
+                self.tx_retries = self.tx_retries.wrapping_add(1);
+            }
+            // Progressive retry fallback: try requested rate twice, then step down to robust OFDM.
+            let cur_rate = match attempt {
+                0 | 1 => rate,
+                2 => WifiRate::Ofdm24M,
+                _ => WifiRate::Ofdm6M,
             };
             let (rate_code, is_ht, is_sgi, lsig_rate) = cur_rate.hw_fields();
 

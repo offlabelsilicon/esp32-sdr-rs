@@ -14,6 +14,7 @@ static TAKEN: AtomicBool = AtomicBool::new(false);
 use esp_hal::delay::Delay;
 use esp_hal::time::{Duration, Instant};
 use esp_phy::PhyInitGuard;
+use sdr_ble::csa::{FULL_CHMAP_37, count_chmap_bits, csa1_remap, csa2_channel};
 
 const BLECORE_BASE: usize = 0x6003_1000;
 const BTBB_BASE: usize = 0x6001_1000;
@@ -78,13 +79,17 @@ const TXQ_N: usize = 16;
 /// Maximum queued TX PDUs permitted concurrently (strictly `< TXQ_N` so ring wrap stays unambiguous).
 const TXQ_MAX_ENQUEUE: usize = 14;
 
-/// Maximum BLE DLE data-channel payload bytes per PDU.
+/// Maximum BLE DLE data-channel payload bytes per PDU (`1M`, `2M`, `Coded S=2`).
 pub const BLE_MAX_PDU: usize = 251;
+/// Maximum BLE PDU payload size on `LE Coded S=8` (`125 kbps`, `64 us/B`) that fits full-duplex
+/// (TX + `T_IFS` + peer TX) inside one `15 ms` connection event (`fire_dur <= 12.5 ms`).
+pub const BLE_MAX_PDU_S8: usize = 84;
 
 const ADV_MAGIC: &[u8; 8] = b"ESPRWBLE";
 const US_PREAMBLE_AA_1M: u64 = 40;
 const US_PREAMBLE_AA_2M: u64 = 24;
-const FULL_CHMAP_37: [u8; 5] = [0xFF, 0xFF, 0xFF, 0xFF, 0x1F];
+/// LE Coded PHY preamble (80 us) + Access Address (256 us) + CI (16 us) + TERM1 (24 us).
+const US_PREAMBLE_AA_CODED: u64 = 376;
 const AFH_MIN_CHANNELS: usize = 12;
 const AFH_MISS_THRESHOLD: u8 = 4;
 const PHY_2M_SWITCH_COUNTER: u16 = 6;
@@ -242,6 +247,64 @@ pub enum BleRole {
     Peripheral,
 }
 
+/// Active Bluetooth 5.x physical layer modulation for [`RwBleController`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BleLinkPhy {
+    /// LE 1M (`1 Mbps` uncoded GFSK; `CS + 0x04 = 0x1100`).
+    Le1M,
+    /// LE 2M (`2 Mbps` uncoded GFSK; `CS + 0x04 = 0x1105`).
+    Le2M,
+    /// LE Coded `S=2` (`500 kbps` FEC Long Range; `CS + 0x04 = 0x110B`: `TXRATE=3 (S=2), RXRATE=2 (Coded)`).
+    LeCodedS2,
+    /// LE Coded `S=8` (`125 kbps` FEC Long Range; `CS + 0x04 = 0x110A`: `TXRATE=2 (S=8), RXRATE=2 (Coded)`).
+    LeCodedS8,
+}
+
+impl BleLinkPhy {
+    /// Hardware RW-BLE v9 `CS + 0x04` (`THRCFG`/`TXRATE`/`RXRATE`) word.
+    #[must_use]
+    const fn cs_word(self) -> u16 {
+        match self {
+            Self::Le1M => 0x1100,
+            Self::Le2M => 0x1105,
+            Self::LeCodedS8 => 0x110A,
+            Self::LeCodedS2 => 0x110B,
+        }
+    }
+
+    #[must_use]
+    const fn wire_code(self) -> u8 {
+        match self {
+            Self::Le1M => 0x01,
+            Self::Le2M => 0x02,
+            Self::LeCodedS8 => 0x04,
+            Self::LeCodedS2 => 0x08,
+        }
+    }
+
+    #[must_use]
+    const fn from_wire_code(code: u8) -> Option<Self> {
+        match code {
+            0x01 => Some(Self::Le1M),
+            0x02 => Some(Self::Le2M),
+            0x04 => Some(Self::LeCodedS8),
+            0x08 => Some(Self::LeCodedS2),
+            _ => None,
+        }
+    }
+
+    /// Human-readable PHY label for telemetry.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Le1M => "1M",
+            Self::Le2M => "2M",
+            Self::LeCodedS2 => "S2",
+            Self::LeCodedS8 => "S8",
+        }
+    }
+}
+
 /// Errors returned during RW-BLE controller bring-up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RwBleError {
@@ -275,12 +338,16 @@ pub struct RwBleController {
     csa1_unmapped: u8,
     /// Per-channel consecutive miss streak (`0..36`) for environment-agnostic dynamic AFH.
     ch_miss: [u8; 37],
-    /// Pending `LL_CHANNEL_MAP_IND` update `(new_chmap, instant)` applied at `counter == instant`.
-    pending_afh: Option<([u8; 5], u16)>,
-    /// True once hardware switches to LE 2M PHY (`CS + 0x04 = 0x1105`).
-    phy_2m_active: bool,
-    /// Allow LE 2M upgrade at `PHY_2M_SWITCH_COUNTER`.
-    enable_2m: bool,
+    /// Pending `LL_CHANNEL_MAP_IND` update `(new_chmap, instant, min_tx_acked)`.
+    pending_afh: Option<([u8; 5], u16, u32)>,
+    /// Pending `LL_PHY_UPDATE_IND` update `(new_phy, instant, min_tx_acked)`.
+    pending_phy: Option<(BleLinkPhy, u16, u32)>,
+    /// Currently active hardware PHY (`Le1M`, `Le2M`, `LeCodedS2`, or `LeCodedS8`).
+    active_phy: BleLinkPhy,
+    /// Preferred post-connect PHY (defaults to `Le2M`).
+    target_phy: BleLinkPhy,
+    /// Event counter when the active non-1M PHY was entered (for safe fallback to 1M on failure).
+    phy_switch_counter: u16,
     entry_half_us: u64,
     next_t: u32,
     next_fine: u16,
@@ -454,8 +521,10 @@ impl RwBleController {
             csa1_unmapped: 0,
             ch_miss: [0; 37],
             pending_afh: None,
-            phy_2m_active: false,
-            enable_2m: true,
+            pending_phy: None,
+            active_phy: BleLinkPhy::Le1M,
+            target_phy: BleLinkPhy::Le2M,
+            phy_switch_counter: 0,
             entry_half_us: 0,
             next_t: 0,
             next_fine: 0x0270,
@@ -515,7 +584,88 @@ impl RwBleController {
     /// True if the hardware link is currently running on LE 2M PHY (`2 Mbps` GFSK).
     #[must_use]
     pub const fn is_2m_phy(&self) -> bool {
-        self.phy_2m_active
+        matches!(self.active_phy, BleLinkPhy::Le2M)
+    }
+
+    /// Returns the currently active hardware PHY (`Le1M`, `Le2M`, `LeCodedS2`, or `LeCodedS8`).
+    #[must_use]
+    pub const fn active_phy(&self) -> BleLinkPhy {
+        self.active_phy
+    }
+
+    /// Returns the PHY that TX packetization should size PDUs for: returns the pending Coded PHY
+    /// (`S=2` or `S=8`) as soon as a switch is scheduled so Core 1 shrinks fragments before the instant.
+    #[must_use]
+    pub const fn effective_tx_phy(&self) -> BleLinkPhy {
+        match self.pending_phy {
+            Some((p @ (BleLinkPhy::LeCodedS2 | BleLinkPhy::LeCodedS8), _, _)) => p,
+            _ => self.active_phy,
+        }
+    }
+
+    /// Computes a future connection-event instant guaranteed to leave >= 12 events of retry
+    /// headroom after every currently queued TX PDU drains (even at 1 PDU/event on Coded PHYs).
+    #[inline]
+    fn ctrl_instant(&self, extra_events: u16) -> u16 {
+        let min_drain = (self.q_n as u16).saturating_add(1);
+        self.counter
+            .wrapping_add(min_drain.saturating_add(12).saturating_add(extra_events))
+    }
+
+    /// Requests a synchronized hardware PHY switch (`LL_PHY_UPDATE_IND`, opcode `0x18`)
+    /// to `phy` (`1M`, `2M`, `Coded S=2`, or `Coded S=8`).
+    ///
+    /// On the Central side while connected, enqueues an `LL_PHY_UPDATE_IND` control PDU
+    /// into the reserved LL-control capacity with an instant derived from current TX queue
+    /// depth so both ends switch `CS + 0x04` on the exact same event even under Coded TX load.
+    pub fn request_phy(&mut self, phy: BleLinkPhy) -> bool {
+        self.target_phy = phy;
+        if !self.connected || self.role != BleRole::Central || self.pending_phy.is_some() {
+            return false;
+        }
+        if self.active_phy == phy {
+            return true;
+        }
+        let instant = self.ctrl_instant(0);
+        let code = phy.wire_code();
+        let mut pdu = [0u8; 5];
+        pdu[0] = 0x18; // LL_PHY_UPDATE_IND
+        pdu[1] = code;
+        pdu[2] = code;
+        pdu[3..5].copy_from_slice(&instant.to_le_bytes());
+        if self.enqueue_pdu_llid(0x0003, &pdu) {
+            let ack_target = self.tx_acked.wrapping_add(self.q_n as u32);
+            self.pending_phy = Some((phy, instant, ack_target));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Applies ESP32-S3's RW-BLE Coded PHY hardware ECO register (`0x6003_132C + 4 * link_id`,
+    /// decoded from `r_lld_con_evt_start_cbk_eco`): sets bits `[3:0]=0xE` and `bit 29=1` for
+    /// `LeCodedS2`/`LeCodedS8`, and clears them for `Le1M`/`Le2M`.
+    fn apply_phy_hw(&mut self, phy: BleLinkPhy) {
+        em_w16(self.cs + 0x04, phy.cs_word());
+        let link_id = usize::from(self.role == BleRole::Peripheral);
+        let reg_off = 0x32C + 4 * link_id;
+        let cur = rd(reg_off) & !0x2000_000F;
+        let coded_bits = match phy {
+            BleLinkPhy::LeCodedS2 | BleLinkPhy::LeCodedS8 => 0x2000_000E,
+            BleLinkPhy::Le1M | BleLinkPhy::Le2M => 0,
+        };
+        wr(reg_off, cur | coded_bits);
+        self.active_phy = phy;
+    }
+
+    fn on_disconnect(&mut self) {
+        self.connected = false;
+        self.apply_phy_hw(BleLinkPhy::Le1M);
+        self.pending_phy = None;
+        self.pending_afh = None;
+        self.chmap = FULL_CHMAP_37;
+        self.ch_miss = [0; 37];
+        self.init_rx_ring();
     }
 
     fn init_rx_ring(&mut self) {
@@ -1018,7 +1168,8 @@ impl RwBleController {
         self.csa1_unmapped = 0;
         self.ch_miss = [0; 37];
         self.pending_afh = None;
-        self.phy_2m_active = false;
+        self.pending_phy = None;
+        self.phy_switch_counter = 0;
         self.counter = 0;
         self.synced = false;
         self.miss_run = 0;
@@ -1029,7 +1180,7 @@ impl RwBleController {
         self.csa2 = !csa1;
         let twoint = 2u16.wrapping_mul(interval).wrapping_sub(4);
         em_w16(self.cs, 0x0003);
-        em_w16(self.cs + 0x04, 0x1100);
+        self.apply_phy_hw(BleLinkPhy::Le1M);
         em_w16(self.cs + 0x02, 0x0801);
         em_w16(self.cs + 0x0C, aa as u16);
         em_w16(self.cs + 0x0E, (aa >> 16) as u16);
@@ -1092,7 +1243,9 @@ impl RwBleController {
         self.csa1_unmapped = 0;
         self.ch_miss = [0; 37];
         self.pending_afh = None;
-        self.phy_2m_active = false;
+        self.pending_phy = None;
+        self.active_phy = BleLinkPhy::Le1M;
+        self.phy_switch_counter = 0;
         self.counter = 0;
         self.synced = false;
         self.miss_run = 0;
@@ -1115,7 +1268,7 @@ impl RwBleController {
         }
         let twoint = 2u16.wrapping_mul(self.interval).wrapping_sub(4);
         em_w16(self.cs, 0x0002);
-        em_w16(self.cs + 0x04, 0x1100);
+        self.apply_phy_hw(BleLinkPhy::Le1M);
         em_w16(self.cs + 0x0C, self.aa as u16);
         em_w16(self.cs + 0x0E, (self.aa >> 16) as u16);
         em_w16(self.cs + 0x10, self.crcinit as u16);
@@ -1144,11 +1297,14 @@ impl RwBleController {
     }
 
     fn enqueue_pdu_llid(&mut self, llid: u16, payload: &[u8]) -> bool {
-        if !self.connected
-            || payload.is_empty()
-            || payload.len() > BLE_MAX_PDU
-            || self.q_n >= TXQ_MAX_ENQUEUE
-        {
+        // Reserve slot 15 (`TXQ_N - 1`) strictly for LL control PDUs (`LLID = 3`) so PHY and
+        // AFH updates can always enqueue even when data PDUs saturate `TXQ_MAX_ENQUEUE` (14).
+        let cap = if (llid & 0x03) == 3 {
+            TXQ_N - 1
+        } else {
+            TXQ_MAX_ENQUEUE
+        };
+        if !self.connected || payload.is_empty() || payload.len() > BLE_MAX_PDU || self.q_n >= cap {
             return false;
         }
         let buf = EM_TXBUF + self.txbuf_slot * EM_TXBUF_STRIDE;
@@ -1160,10 +1316,6 @@ impl RwBleController {
         let desc = txd(idx);
         em_w16(desc + 2, ((payload.len() as u16) << 8) | (llid & 0x03));
         em_w16(desc + 4, buf as u16);
-        if self.q_n > 0 {
-            let prev = txd((idx + TXQ_N - 1) % TXQ_N);
-            em_w16(prev + 2, em_r16(prev + 2) | 0x0010);
-        }
         self.q_n += 1;
         true
     }
@@ -1183,8 +1335,7 @@ impl RwBleController {
         }
         let interval_us = u32::from(self.interval) * 1_250;
         if !Self::wait_int(INT_EVT, u64::from(interval_us) + 25_000) {
-            self.connected = false;
-            self.init_rx_ring();
+            self.on_disconnect();
             return false;
         }
 
@@ -1196,25 +1347,49 @@ impl RwBleController {
         wr(O_INTCNTL, cntl);
         wr(O_INTACK2, 0x800);
 
-        // Apply any scheduled dynamic AFH channel-map update at its exact connection instant.
-        if let Some((new_map, instant)) = self.pending_afh
-            && self.counter == instant
+        // Apply any scheduled dynamic AFH channel-map update at its exact connection instant,
+        // ONLY if the peer has ACKed `LL_CHANNEL_MAP_IND` (on Central `ack_target != 0`).
+        if let Some((new_map, instant, ack_target)) = self.pending_afh
+            && instant.wrapping_sub(self.counter).cast_signed() <= 0
         {
-            self.chmap = new_map;
             self.pending_afh = None;
-            em_w16(self.cs + 0x22, u16::from_le_bytes([new_map[0], new_map[1]]));
-            em_w16(self.cs + 0x24, u16::from_le_bytes([new_map[2], new_map[3]]));
-            em_w16(
-                self.cs + 0x26,
-                u16::from(new_map[4]) | (u16::from(self.hop) << 8),
-            );
+            if self.counter == instant
+                && (ack_target == 0 || self.tx_acked.wrapping_sub(ack_target) < 0x8000_0000)
+            {
+                self.chmap = new_map;
+                em_w16(self.cs + 0x22, u16::from_le_bytes([new_map[0], new_map[1]]));
+                em_w16(self.cs + 0x24, u16::from_le_bytes([new_map[2], new_map[3]]));
+                em_w16(
+                    self.cs + 0x26,
+                    u16::from(new_map[4]) | (u16::from(self.hop) << 8),
+                );
+            }
         }
 
-        // Synchronous hardware LE 2M PHY upgrade (`CS + 0x04 = 0x1105`: TXRATE=1, RXRATE=1)
-        // derived from ESP32-S3 `r_lld_con_evt_start_cbk` (`0x342..0x3e5`).
-        if self.enable_2m && !self.phy_2m_active && self.counter == PHY_2M_SWITCH_COUNTER {
-            em_w16(self.cs + 0x04, 0x1105);
-            self.phy_2m_active = true;
+        // Apply any scheduled synchronized `LL_PHY_UPDATE_IND` (`1M`, `2M`, `Coded S=2`, `Coded S=8`),
+        // ONLY if the peer has ACKed `LL_PHY_UPDATE_IND` (on Central `ack_target != 0`).
+        if let Some((new_phy, instant, ack_target)) = self.pending_phy
+            && instant.wrapping_sub(self.counter).cast_signed() <= 0
+        {
+            self.pending_phy = None;
+            if self.counter == instant
+                && (ack_target == 0 || self.tx_acked.wrapping_sub(ack_target) < 0x8000_0000)
+            {
+                self.apply_phy_hw(new_phy);
+                self.phy_switch_counter = self.counter;
+            }
+        }
+
+        // Initial synchronous hardware PHY upgrade at `PHY_2M_SWITCH_COUNTER` (default `Le2M`,
+        // derived from ESP32-S3 `r_lld_con_evt_start_cbk` `0x342..0x3e5`).
+        if self.target_phy != BleLinkPhy::Le1M
+            && self.active_phy == BleLinkPhy::Le1M
+            && self.pending_phy.is_none()
+            && self.counter == PHY_2M_SWITCH_COUNTER
+        {
+            let target = self.target_phy;
+            self.apply_phy_hw(target);
+            self.phy_switch_counter = self.counter;
         }
 
         // Track current data channel (CSA #2 on `ChSel=1` links, CSA #1 fallback) for AFH assessment.
@@ -1226,12 +1401,29 @@ impl RwBleController {
             csa1_remap(unmapped, &self.chmap) as usize
         };
 
+        // On Coded S=8 (125 kbps = 64 us/B), a stale >84 B PDU queued before the switch instant
+        // cannot fit full-duplex in a 15 ms event; drop it cleanly instead of stalling the TX ring.
+        if self.active_phy == BleLinkPhy::LeCodedS8 {
+            while self.q_n > 0 && usize::from(self.q_len[self.q_head]) > BLE_MAX_PDU_S8 {
+                let idx = self.q_head;
+                em_w16(txd(idx), 0x8000);
+                em_w16(txd(idx) + 2, 0);
+                self.q_head = (idx + 1) % TXQ_N;
+                self.q_n -= 1;
+                self.q_com = self.q_com.saturating_sub(1);
+            }
+        }
+
         let room = interval_us.saturating_sub(ROOM_MARGIN_US);
         let mut dur = u32::from(self.dur_us);
         let mut n_commit = usize::from(self.q_n > 0);
-        let max_chain = if self.phy_2m_active { 10 } else { 6 };
-        let us_per_byte: u32 = if self.phy_2m_active { 4 } else { 8 };
-        let peer_reply_us: u32 = if self.phy_2m_active { 1_060 } else { 2_120 };
+        let (max_chain, us_per_byte, peer_reply_us): (usize, u32, u32) = match self.active_phy {
+            BleLinkPhy::Le2M => (10, 4, 1_060),
+            BleLinkPhy::Le1M => (6, 8, 2_120),
+            // S=2 251 B PDU is 4.50 ms one-way (9.15 ms full-duplex): 1 PDU/direction fits 15 ms cleanly.
+            BleLinkPhy::LeCodedS2 => (1, 16, 4_600),
+            BleLinkPhy::LeCodedS8 => (1, 64, 6_000),
+        };
         for k in 1..self.q_n.min(max_chain) {
             let idx = (self.q_head + k) % TXQ_N;
             // Conservative full-duplex air time per chained PDU (TX PDU + 2*T_IFS + worst-case 251 B peer reply).
@@ -1248,6 +1440,17 @@ impl RwBleController {
         for k in self.q_com..n_commit {
             let i = (self.q_head + k) % TXQ_N;
             em_w16(txd(i), txd((i + 1) % TXQ_N) as u16);
+        }
+        // Set `MD=1` ONLY on descriptors followed by another committed PDU in this event, and
+        // strictly clear `MD=0` on the final committed PDU so Coded S=2 / S=8 close cleanly on time!
+        for k in 0..n_commit {
+            let i = (self.q_head + k) % TXQ_N;
+            let hdr = em_r16(txd(i) + 2);
+            if k + 1 < n_commit {
+                em_w16(txd(i) + 2, hdr | 0x0010);
+            } else {
+                em_w16(txd(i) + 2, hdr & !0x0010);
+            }
         }
         self.q_act = n_commit;
         self.q_com = n_commit;
@@ -1277,6 +1480,11 @@ impl RwBleController {
                 em_w16(self.cs, cs0_w);
                 let rxwin = if !self.synced {
                     0x0787
+                } else if matches!(
+                    self.active_phy,
+                    BleLinkPhy::LeCodedS2 | BleLinkPhy::LeCodedS8
+                ) {
+                    0x00A0
                 } else if (self.counter & 1) != 0 {
                     0x0045
                 } else {
@@ -1293,8 +1501,8 @@ impl RwBleController {
         em_w16(off + 4, ((self.next_t >> 16) & 0x07FF) as u16);
         em_w16(off + 6, self.next_fine);
         em_w16(off + 8, (self.cs / 2) as u16);
-        // Allow full multi-PDU MD=1 bursts in either direction while keeping >= 2.2 ms margin before EVTNEXT.
-        let fire_dur = room.max(u32::from(self.dur_us)).min(12_000) as u16;
+        // Allow full multi-PDU MD=1 bursts (or full-duplex S=8 76 B PDUs) while keeping >= 2.5 ms before EVTNEXT.
+        let fire_dur = room.max(u32::from(self.dur_us)).min(12_500) as u16;
         em_w16(off + 10, fire_dur);
         em_w16(off + 12, 0x0000);
         em_w16(off + 14, 0x0F00);
@@ -1309,8 +1517,7 @@ impl RwBleController {
 
         // 4. Wait for event end, drain RX descriptors (delivering non-empty data PDUs), and retire ACKed TXDs.
         if !Self::wait_int(INT_EVTEND, u64::from(interval_us) + 15_000) {
-            self.connected = false;
-            self.init_rx_ring();
+            self.on_disconnect();
             return false;
         }
         wr(O_EVTHANDSHAKE, rd(O_EVTHANDSHAKE) | 1);
@@ -1321,6 +1528,7 @@ impl RwBleController {
         let mut anchor_fine = 0u16;
         let mut rx_data_cnt = 0u32;
         let mut rx_afh: Option<([u8; 5], u16)> = None;
+        let mut rx_phy: Option<(BleLinkPhy, u16)> = None;
         self.drain_rx_raw(|hdr, _chrssi, rx_hs, rx_fine, body| {
             if !got_rx {
                 got_rx = true;
@@ -1334,13 +1542,31 @@ impl RwBleController {
                 m.copy_from_slice(&body[1..6]);
                 let inst = u16::from_le_bytes([body[6], body[7]]);
                 rx_afh = Some((m, inst));
+            } else if llid == 3
+                && body.len() >= 5
+                && body[0] == 0x18
+                && let Some(p) = BleLinkPhy::from_wire_code(body[1])
+            {
+                // Synchronized `LL_PHY_UPDATE_IND`: opcode 0x18, TX_PHY, RX_PHY, Instant[2].
+                let inst = u16::from_le_bytes([body[3], body[4]]);
+                rx_phy = Some((p, inst));
             } else if (llid == 1 || llid == 2) && !body.is_empty() {
                 on_rx(body);
                 rx_data_cnt += 1;
             }
         });
-        if let Some(upd) = rx_afh {
-            self.pending_afh = Some(upd);
+        // BLE Core Spec Vol 6, Part B, §5.5.1: ignore any control instant that has already
+        // passed (`(inst - counter) as i16 <= 0`, since `counter` increments at the end of this
+        // event so `counter + 1` is the earliest upcoming event).
+        if let Some((m, inst)) = rx_afh
+            && inst.wrapping_sub(self.counter).cast_signed() > 0
+        {
+            self.pending_afh = Some((m, inst, 0));
+        }
+        if let Some((p, inst)) = rx_phy
+            && inst.wrapping_sub(self.counter).cast_signed() > 0
+        {
+            self.pending_phy = Some((p, inst, 0));
         }
         self.rx_pdus = self.rx_pdus.wrapping_add(rx_data_cnt);
 
@@ -1366,15 +1592,13 @@ impl RwBleController {
             }
         } else {
             self.miss_run = self.miss_run.saturating_add(1);
-            // If LE 2M PHY failed to receive on its first 4 events, fall back cleanly to LE 1M!
-            if self.phy_2m_active
-                && self.counter >= PHY_2M_SWITCH_COUNTER
-                && self.counter < PHY_2M_SWITCH_COUNTER + 6
+            // If a newly switched non-1M PHY fails to receive on its first 4 events, fall back cleanly to LE 1M!
+            if self.active_phy != BleLinkPhy::Le1M
+                && self.counter >= self.phy_switch_counter
+                && self.counter < self.phy_switch_counter.wrapping_add(6)
                 && self.miss_run >= 4
             {
-                em_w16(self.cs + 0x04, 0x1100);
-                self.phy_2m_active = false;
-                self.enable_2m = false;
+                self.apply_phy_hw(BleLinkPhy::Le1M);
             }
             if active_ch < 37 && self.rx_events >= 20 {
                 self.ch_miss[active_ch] = self.ch_miss[active_ch].saturating_add(1);
@@ -1385,20 +1609,21 @@ impl RwBleController {
                 {
                     let mut next_map = self.chmap;
                     next_map[active_ch / 8] &= !(1u8 << (active_ch % 8));
-                    let instant = self.counter.wrapping_add(10);
+                    // `+1` accounts for the end-of-event `self.counter += 1` immediately below.
+                    let instant = self.ctrl_instant(1);
                     let mut pdu = [0u8; 8];
                     pdu[0] = 0x01; // LL_CHANNEL_MAP_IND
                     pdu[1..6].copy_from_slice(&next_map);
                     pdu[6..8].copy_from_slice(&instant.to_le_bytes());
                     if self.enqueue_pdu_llid(0x0003, &pdu) {
-                        self.pending_afh = Some((next_map, instant));
+                        let ack_target = self.tx_acked.wrapping_add(self.q_n as u32);
+                        self.pending_afh = Some((next_map, instant, ack_target));
                         self.ch_miss[active_ch] = 0;
                     }
                 }
             }
             if self.miss_run >= 80 {
-                self.connected = false;
-                self.init_rx_ring();
+                self.on_disconnect();
                 return false;
             }
         }
@@ -1407,7 +1632,12 @@ impl RwBleController {
         if got_rx {
             let d = (half_us(anchor_hs, anchor_fine) + HS_WRAP * FINE_PER_HS - self.entry_half_us)
                 % (HS_WRAP * FINE_PER_HS);
-            if d > 2 * (u64::from(fire_dur) + 1_500) {
+            let max_d = if self.synced {
+                2 * 1_200
+            } else {
+                2 * (u64::from(fire_dur) + 1_500)
+            };
+            if d > max_d {
                 got_rx = false;
             }
         }
@@ -1418,10 +1648,10 @@ impl RwBleController {
             }
             BleRole::Peripheral => {
                 if got_rx {
-                    let pre_aa = if self.phy_2m_active {
-                        US_PREAMBLE_AA_2M
-                    } else {
-                        US_PREAMBLE_AA_1M
+                    let pre_aa = match self.active_phy {
+                        BleLinkPhy::Le1M => US_PREAMBLE_AA_1M,
+                        BleLinkPhy::Le2M => US_PREAMBLE_AA_2M,
+                        BleLinkPhy::LeCodedS2 | BleLinkPhy::LeCodedS8 => US_PREAMBLE_AA_CODED,
                     };
                     let anchor = half_us(anchor_hs, anchor_fine).saturating_sub(2 * pre_aa);
                     let next = anchor + 2 * (u64::from(interval_us) - US_ENTRY_BEFORE_ANCHOR);
@@ -1437,79 +1667,6 @@ impl RwBleController {
         self.arm_conn();
         true
     }
-}
-
-fn count_chmap_bits(chmap: &[u8; 5]) -> usize {
-    let mut n = 0usize;
-    for ch in 0..37usize {
-        if (chmap[ch / 8] & (1u8 << (ch % 8))) != 0 {
-            n += 1;
-        }
-    }
-    n
-}
-
-#[inline]
-fn perm16(v: u16) -> u16 {
-    let lo = (v as u8).reverse_bits();
-    let hi = ((v >> 8) as u8).reverse_bits();
-    u16::from(lo) | (u16::from(hi) << 8)
-}
-
-#[inline]
-fn mam16(a: u16, b: u16) -> u16 {
-    a.wrapping_mul(17).wrapping_add(b)
-}
-
-/// Bluetooth Core Spec Vol 6, Part B, §4.5.8.3.2 Channel Selection Algorithm #2 (Event Mapping).
-fn csa2_channel(counter: u16, aa: u32, chmap: &[u8; 5]) -> u8 {
-    let ch_id = ((aa >> 16) as u16) ^ (aa as u16);
-    let mut x = counter ^ ch_id;
-    for _ in 0..3 {
-        x = mam16(perm16(x), ch_id);
-    }
-    let prn_e = x ^ ch_id;
-    let unmapped = (prn_e % 37) as u8;
-    if (chmap[usize::from(unmapped) / 8] & (1u8 << (usize::from(unmapped) % 8))) != 0 {
-        return unmapped;
-    }
-    let used = count_chmap_bits(chmap);
-    if used == 0 {
-        return unmapped;
-    }
-    let idx = ((used * usize::from(prn_e)) >> 16) % used;
-    let mut seen = 0usize;
-    for ch in 0..37usize {
-        if (chmap[ch / 8] & (1u8 << (ch % 8))) != 0 {
-            if seen == idx {
-                return ch as u8;
-            }
-            seen += 1;
-        }
-    }
-    unmapped
-}
-
-fn csa1_remap(unmapped: u8, chmap: &[u8; 5]) -> u8 {
-    let u = usize::from(unmapped);
-    if u < 37 && (chmap[u / 8] & (1u8 << (u % 8))) != 0 {
-        return unmapped;
-    }
-    let used = count_chmap_bits(chmap);
-    if used == 0 {
-        return 0;
-    }
-    let target = u % used;
-    let mut seen = 0usize;
-    for ch in 0..37usize {
-        if (chmap[ch / 8] & (1u8 << (ch % 8))) != 0 {
-            if seen == target {
-                return ch as u8;
-            }
-            seen += 1;
-        }
-    }
-    0
 }
 
 impl Drop for RwBleController {

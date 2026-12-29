@@ -83,4 +83,34 @@ jobs:
       - name: Clippy ESP32-S3 (bridge +usb-jtag)
         run: |
           source "$HOME/export-esp.sh"
-          cd firmware && cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-jtag --bin bridge -- -D warnings
+          cd firmware && cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,bridge-usb-jtag --bin bridge -- -D warnings
+      - name: Clippy ESP32-S3 (link_modem +usb-jtag / +usb-otg / +usb-ncm)
+        run: |
+          source "$HOME/export-esp.sh"
+          cd firmware
+          cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-jtag --bin link_modem -- -D warnings
+          cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-otg --bin link_modem -- -D warnings
+          cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-ncm --bin link_modem -- -D warnings
+      - name: Clippy ESP32-S3 (otg_sdr, wifi_monitor, ble_ncm, wifi_ncm)
+        run: |
+          source "$HOME/export-esp.sh"
+          cd firmware
+          cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,bridge-usb-otg --bin otg_sdr -- -D warnings
+          cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-otg --bin wifi_monitor -- -D warnings
+          cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-ncm --bin ble_ncm -- -D warnings
+          cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-ncm --bin wifi_ncm -- -D warnings
+      - name: Release LTO ELF Audits (_bss_end < 0x3FCB0000 and sw_aes == 0)
+        run: |
+          source "$HOME/export-esp.sh"
+          cd firmware
+          cargo +esp build --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-ncm --bin wifi_ncm --bin ble_ncm --bin link_modem
+          cargo +esp build --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-otg --bin wifi_monitor
+          for BIN in wifi_ncm ble_ncm link_modem wifi_monitor; do
+            ELF="target/xtensa-esp32s3-none-elf/release/$BIN"
+            BSS=$(xtensa-esp32s3-elf-nm "$ELF" | awk '$3=="_bss_end"{print $1}')
+            FREE=$((0x3fcb0000 - 0x$BSS))
+            SWAES=$(xtensa-esp32s3-elf-nm "$ELF" | { grep -iE 'aes::soft|fixslice' || true; } | wc -l | tr -d ' ')
+            echo "ELF $BIN: _bss_end=0x$BSS (free=${FREE} B) sw_aes=$SWAES"
+            test "$FREE" -gt 0
+            test "$SWAES" -eq 0
+          done

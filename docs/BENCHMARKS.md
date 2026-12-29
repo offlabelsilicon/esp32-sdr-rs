@@ -93,6 +93,18 @@ Measured via `scan_rtsa` boot self-test (`ScalarAccel` vs. `PieAccel` 128-bit PI
 | **`OFDM-64Q` / `16Q` / `QPSK`** | `74.2–76.6%` / `77.6–87.1%` / `80.8–88.6%` | **`74.3%`** (`312/420`) / **`83.8%`** (`327/390`) / **`87.2%`** (`340/390`) | Restored after removing `BurstExtractor` `last_stride` reset and raising recovery gate to `8x` (`+9 dB`); `5.08 / 5.84 / 6.80 ms` min RTT |
 | **`CSS-SF8`** *(open variance)* | `32.5%` | `26.9%` (`28/104`, range `0–62.5%`) | Single-core `ovr = 2–9` under whole-lap `CCOUNT` |
 
+### Bare-Metal Hardware MAC/LL Driverless CDC-NCM NICs & Monitor (`wifi_ncm`, `ble_ncm`, `wifi_monitor`)
+
+Measured on two `ESP32-S3-N8R2` boards connected to the same Linux host in isolated `ip netns` namespaces (`MTU 1280`, hardware `AES-128-CCM` + post-PHY TRNG `AES-128-CMAC` 3-message `SessionAuth`, zero `libnet80211`/`libpp`/`esp-wifi`, `mic_fail = 0`). Both boards share one `12 Mbps` Full-Speed USB hub Transaction Translator (every packet crosses that TT twice: host→TX `OUT` + RX→host `IN`). All throughputs below are **receiver goodput** (application bytes delivered to the `iperf3` server).
+
+| Firmware & PHY Mode | Ping RTT (`0%` loss) | TCP `iperf3` Receiver Goodput | UDP `iperf3` Receiver Goodput (`-l 1200`, 5 s) | Notes / Test Conditions |
+| :--- | :--- | :--- | :--- | :--- |
+| **`wifi_ncm`** (`HtMcs7 65M`, HW SIFS+ACK, dynamic `6M..MCS7`) | **`4.09 ms` min / `5.17 ms` avg** (`10/10`, `56 B`) | **`2.14–3.10 Mbps`** (`-l 16K`, 10 s; `2.08 Mbps` agg `--bidir` 5 s) | **`2.20 Mbps`, `0/1,147` (`0.00%` loss, `0.79 ms` jitter)** | Shared 12 Mbps USB TT caps host RX above ~2.5 Mbps; off-channel peer reboot recovery (`>20` missed frames) verified `10/10` (`4.06 ms` min) |
+| **`ble_ncm` LE 2M** (`2 Mbps`, 37-ch CSA #2 AFH, `251 B` DLE) | **`47.8–55.0 ms` min** (`56 B`); **`88.8 ms` min** (`1,200 B`, `6/6`) | **`526 kbps`** (`-l 16K`, 10 s; `629 kbps` sender, `13` retr) | **`478 kbps`, `0/261` (`0.00%` loss @ `500k` offer)** | `100.0%` Peripheral event lock, `0` bad MIC |
+| **`ble_ncm` Coded `S=2`** (`500 kbps` FEC, `116 B` PDU, `0x110B` + ECO `0x6003_132C`) | **`592.8 ms` min / `597.9 ms` avg** (`6/6`, **`1,200 B`**) | **`14.1 kbps`** (`-l 4K`, 8 s; `20 KB` rx, `5` retr) | **`24.2 kbps`, `0/21` (`0.00%` loss @ `40k` offer)** | `2,806/2,806` (`100.0%`) Peripheral event lock across full run (`14`-frag SAR @ `1` PDU/event) |
+| **`ble_ncm` Coded `S=8`** (`125 kbps` FEC, `76 B` PDU, `0x110A` + ECO `0x6003_132C`) | **`1,004.9 ms` min / `1,006.1 ms` avg** (`6/6`, **`1,200 B`**) | **`6.60 kbps`** (`-l 4K`, 10 s; `12 KB` rx, `4` retr) | **`14.2 kbps`, `0/11` (`0.00%` loss @ `20k` offer)** | `2,680/2,680` (`100.0%`) Peripheral event lock across full run (`23`-frag SAR @ `1` PDU/event) |
+| **`wifi_monitor`** (`0x6003_3000` raw RX + TX injector over USB-OTG) | — | — | — | Live `1.5 s` USB-OTG `"WMON"` capture: `28` CRC-16-valid 802.11 frames incl. `3/3` raw injected MPDUs (`Ofdm6M`, `Ofdm54M`, `HtMcs7`, `-23..-26 dBm`); Radiotap + PCAPNG bridge via `sdr-otg wifi-pcap` |
+
 ### Zero-Hop 4-Protocol Simultaneous FDM (`multich_rx` / `multich_tx`)
 Fixed LO `2,475 MHz` (`0` hops, `16 MS/s` RX): `CC2510 @ -5 MHz`, `Zigbee ch 25 @ 0 MHz`, `sdr-link CCM @ +1 MHz`, `BLE ch 39 @ +5 MHz`.
 - **Live (`480–600` rounds across sweeps):** **`96.9–100%`** across all 4 protocols (final `480`-round sweep: `CC2510 477/480 = 99.4%`, `BLE 476/480 = 99.2%`, `Link-CCM 471/480 = 98.1%`, `Zigbee 466/480 = 97.1%`, steady `qdrop = 1`, **`ovr = 0`**; earlier sweeps up to `100%` CC2510/BLE).
@@ -119,7 +131,7 @@ Single 64 KiB MAC dump aperture (`0x3FFE_8000`, `16,320` words = `1.020 ms` @ `1
 
 ![ESP32-S3 DRAM/DMA bank map and ELF .bss headroom](plots/sram_dma_map.png)
 
-All 22 release LTO ELFs (`cargo xtask build all --tx`) verified via `xtensa-*-elf-nm` for `_bss_end < DMA_BASE` (`0x3FFE_8000` ESP32; `0x3FCB_0000` ESP32-S3) and `0` linked software AES symbols on ESP32-S3:
+All release LTO ELFs (`cargo xtask build all --tx` plus USB-OTG / CDC-NCM targets) verified via `xtensa-*-elf-nm` for `_bss_end < DMA_BASE` (`0x3FFE_8000` ESP32; `0x3FCB_0000` ESP32-S3) and `0` linked software AES symbols on ESP32-S3:
 
 | Binary | Target | `_bss_end` | DMA Base | Free Below DMA | SW AES Syms |
 | :--- | :--- | :--- | :--- | ---: | ---: |
@@ -144,3 +156,8 @@ All 22 release LTO ELFs (`cargo xtask build all --tx`) verified via `xtensa-*-el
 | `ofdm_turbo_rx` | `esp32s3` | `0x3FCA_F0AE` | `0x3FCB_0000` | `3,922 B` | `0` |
 | `ofdm_turbo_tx` | `esp32s3` | `0x3FCA_F242` | `0x3FCB_0000` | `3,518 B` | `0` |
 | `multich_rx` | `esp32s3` | `0x3FCA_F71E` | `0x3FCB_0000` | `2,274 B` | `0` |
+| `otg_sdr` (`+bridge-usb-otg`) | `esp32s3` | `0x3FC9_6EE2` | `0x3FCB_0000` | `102,686 B` | `0` |
+| `wifi_monitor` (`+bridge-usb-otg`) | `esp32s3` | `0x3FCA_2682` | `0x3FCB_0000` | `55,678 B` | `0` |
+| `ble_ncm` (`+bridge-usb-ncm`) | `esp32s3` | `0x3FCA_4C16` | `0x3FCB_0000` | `46,058 B` | `0` |
+| `wifi_ncm` (`+bridge-usb-ncm`) | `esp32s3` | `0x3FCA_716E` | `0x3FCB_0000` | `36,498 B` | `0` |
+| `link_modem` (`+bridge-usb-ncm`) | `esp32s3` | `0x3FCA_F3E2` | `0x3FCB_0000` | `3,102 B` | `0` |

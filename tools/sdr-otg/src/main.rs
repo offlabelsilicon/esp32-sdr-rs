@@ -21,8 +21,9 @@ use std::time::{Duration, Instant};
 
 use os::{SerialPort, install_signal_handlers, poll_fd, poll_two, stop_requested};
 use proto::{
-    BURST_TOTAL_BYTES, BurstHeader, RtlTcpCmd, RtsaParser, clamp_freq_khz, cs8_to_cu8_inplace,
-    decim_for_sample_rate, encode_rtl0_header, format_sigmf_meta, gain_tenths_db_to_pct,
+    BURST_TOTAL_BYTES, BurstHeader, RtlTcpCmd, RtsaParser, WifiMonParser, clamp_freq_khz,
+    cs8_to_cu8_inplace, decim_for_sample_rate, encode_pcapng_epb, encode_pcapng_header,
+    encode_radiotap_packet, encode_rtl0_header, format_sigmf_meta, gain_tenths_db_to_pct,
 };
 
 fn usage() {
@@ -33,8 +34,10 @@ sdr-otg — ESP32-S3 native USB-OTG SDR host bridge
 USAGE:
   sdr-otg rtl-tcp --port <TTY> [--listen 127.0.0.1:1234] [--freq 2422000000]
                   [--rate 400000] [--gain 30] [--filter 63] [--allow-overdrive] [--once]
-  sdr-otg rtsa    --port <TTY> [--avg 8] [--gain 30] [--seconds 0] [--ansi]
-  sdr-otg burst   --port <TTY> [--freq 2422000000] [--gain 30] [--out capture.cs8]
+  sdr-otg rtsa      --port <TTY> [--avg 8] [--gain 30] [--seconds 0] [--ansi]
+  sdr-otg burst     --port <TTY> [--freq 2422000000] [--gain 30] [--out capture.cs8]
+  sdr-otg wifi-pcap --port <TTY> --out <capture.pcapng|-> [--channel 3] [--hop-ms 0]
+                    [--seconds 0] [--inject-hex <HEX>] [--inject-rate 0]
 "
     );
 }
@@ -510,6 +513,144 @@ fn run_burst(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+struct WifiPcapArgs {
+    port_path: String,
+    out_path: String,
+    channel: u8,
+    hop_ms: u32,
+    seconds: f64,
+    inject_hex: Option<String>,
+    inject_rate: u8,
+}
+
+fn parse_wifi_pcap_args(args: &[String]) -> Result<WifiPcapArgs, String> {
+    let mut cfg = WifiPcapArgs {
+        port_path: String::new(),
+        out_path: String::new(),
+        channel: 3,
+        hop_ms: 0,
+        seconds: 0.0,
+        inject_hex: None,
+        inject_rate: 0,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" => cfg.port_path = next_arg(args, &mut i, "--port")?,
+            "--out" => cfg.out_path = next_arg(args, &mut i, "--out")?,
+            "--channel" => {
+                cfg.channel = next_arg(args, &mut i, "--channel")?
+                    .parse::<u8>()
+                    .map_err(|_| "invalid --channel".to_string())?
+                    .clamp(1, 13);
+            }
+            "--hop-ms" => {
+                cfg.hop_ms = next_arg(args, &mut i, "--hop-ms")?
+                    .parse::<u32>()
+                    .map_err(|_| "invalid --hop-ms".to_string())?;
+            }
+            "--seconds" => {
+                cfg.seconds = next_arg(args, &mut i, "--seconds")?
+                    .parse::<f64>()
+                    .map_err(|_| "invalid --seconds".to_string())?;
+            }
+            "--inject-hex" => cfg.inject_hex = Some(next_arg(args, &mut i, "--inject-hex")?),
+            "--inject-rate" => {
+                cfg.inject_rate = next_arg(args, &mut i, "--inject-rate")?
+                    .parse::<u8>()
+                    .map_err(|_| "invalid --inject-rate".to_string())?;
+            }
+            other => return Err(format!("unknown flag `{other}`")),
+        }
+        i += 1;
+    }
+    if cfg.port_path.is_empty() {
+        return Err("--port is required".to_string());
+    }
+    if cfg.out_path.is_empty() {
+        return Err("--out is required (use `-` for stdout / Wireshark pipe)".to_string());
+    }
+    Ok(cfg)
+}
+
+fn run_wifi_pcap(args: &[String]) -> Result<(), String> {
+    let cfg = parse_wifi_pcap_args(args)?;
+    let serial =
+        SerialPort::open(&cfg.port_path).map_err(|e| format!("open {}: {e}", cfg.port_path))?;
+    let mut writer: Box<dyn io::Write> = if cfg.out_path == "-" {
+        Box::new(io::BufWriter::new(io::stdout()))
+    } else {
+        let f =
+            fs::File::create(&cfg.out_path).map_err(|e| format!("create {}: {e}", cfg.out_path))?;
+        Box::new(io::BufWriter::new(f))
+    };
+
+    writer
+        .write_all(&encode_pcapng_header())
+        .map_err(|e| format!("write pcapng header: {e}"))?;
+    writer.flush().map_err(|e| format!("flush: {e}"))?;
+
+    let init_cmd = if cfg.hop_ms > 0 {
+        format!("C {}\nH {}\nM 1\n", cfg.channel, cfg.hop_ms)
+    } else {
+        format!("H 0\nC {}\nM 1\n", cfg.channel)
+    };
+    serial
+        .write_all_blocking(init_cmd.as_bytes())
+        .map_err(|e| format!("write init cmd: {e}"))?;
+    if let Some(hex) = &cfg.inject_hex {
+        let cmd = format!("T {} {hex}\n", cfg.inject_rate);
+        serial
+            .write_all_blocking(cmd.as_bytes())
+            .map_err(|e| format!("write inject cmd: {e}"))?;
+    }
+
+    let mut parser = WifiMonParser::default();
+    let mut scratch = [0u8; 4096];
+    let t0 = Instant::now();
+    let mut pkts = 0u64;
+    let mut bytes = 0u64;
+    let mut last_ts = 0u32;
+    let mut ts_wrap = 0u64;
+
+    while !stop_requested() {
+        if cfg.seconds > 0.0 && t0.elapsed().as_secs_f64() >= cfg.seconds {
+            break;
+        }
+        if poll_fd(serial.raw_fd(), libc::POLLIN, 50).map_err(|e| e.to_string())? {
+            let n = serial.try_read(&mut scratch).map_err(|e| e.to_string())?;
+            if n > 0 {
+                parser.push(&scratch[..n]);
+                while let Some(frame) = parser.next_frame() {
+                    if frame.ts_us < last_ts {
+                        ts_wrap += 1u64 << 32;
+                    }
+                    last_ts = frame.ts_us;
+                    let ts64 = ts_wrap | u64::from(frame.ts_us);
+                    let rt = encode_radiotap_packet(&frame);
+                    let epb = encode_pcapng_epb(ts64, &rt);
+                    writer
+                        .write_all(&epb)
+                        .map_err(|e| format!("write epb: {e}"))?;
+                    pkts += 1;
+                    bytes += frame.mpdu.len() as u64;
+                }
+                if cfg.out_path == "-" {
+                    let _ = writer.flush();
+                }
+            }
+        }
+    }
+    let _ = serial.write_all_blocking(b"S\n");
+    writer.flush().map_err(|e| format!("flush pcapng: {e}"))?;
+    eprintln!(
+        "[sdr-otg wifi-pcap] captured {pkts} frames ({bytes} MPDU B) in {:.2}s -> {}",
+        t0.elapsed().as_secs_f64(),
+        cfg.out_path
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     install_signal_handlers();
     let args: Vec<String> = env::args().skip(1).collect();
@@ -521,6 +662,7 @@ fn main() -> ExitCode {
         "rtl-tcp" => run_rtl_tcp(&args[1..]),
         "rtsa" => run_rtsa(&args[1..]),
         "burst" => run_burst(&args[1..]),
+        "wifi-pcap" => run_wifi_pcap(&args[1..]),
         other => {
             usage();
             Err(format!("unknown subcommand `{other}`"))
