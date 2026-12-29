@@ -70,7 +70,7 @@ use sdr_bridge::ncm::{
 use sdr_core::dsp::BurstGateConfig;
 #[cfg(feature = "bridge-usb-ncm")]
 use sdr_core::sar::{SAR_HDR_LEN, SarHeader, SarReassembler, decode_sar_batch, is_sar_batch};
-use sdr_core::{DspAccel, Radio, RxMeta, TxModem};
+use sdr_core::{DspAccel, Radio, RxMeta, TxModem, normalize_esp_iq10_burst};
 use sdr_link::{
     AckMode, ChannelPolicy, LinkConfig, LinkFrame, LinkKey, LinkSession, LinkSessionConfig, Mcs,
     McsPolicy, MskModem, MskProfile, OfdmModem, OfdmProfile, SessionAction, SessionTxError,
@@ -874,6 +874,14 @@ impl NcmHostIo {
 #[cfg(feature = "bridge-usb-ncm")]
 static NCM_IO_CELL: ConstStaticCell<NcmHostIo> = ConstStaticCell::new(NcmHostIo::new());
 
+/// Analog `I2C_BB_FILTER` (`0x67`) RX RC code per MCS:
+/// - `63` (narrowest, ~`±2 MHz` roll-off) for narrowband MSK/CSS to reject adjacent ISM interferers;
+/// - `52` (balanced narrowing vs boot `35`) for wideband `±3.25 MHz` OFDM to reject adjacent
+///   channels while preserving outer subcarriers.
+const fn rx_filter_for_mcs(mcs: Mcs) -> u8 {
+    if mcs.is_ofdm() { 52 } else { 63 }
+}
+
 fn gate_for_mcs(mcs: Mcs, net_id: u16) -> BurstGateConfig {
     if mcs.is_ofdm() {
         let mut g = OfdmProfile::new(mcs, net_id).gate;
@@ -1055,6 +1063,7 @@ fn main() -> ! {
     });
 
     ctx.radio.set_tx_wideband(true);
+    let _ = ctx.radio.calibrate_tx_iq();
 
     #[cfg(feature = "bridge-usb-jtag")]
     let mut serial = {
@@ -1322,9 +1331,11 @@ fn main() -> ! {
                     continue;
                 }
 
-                // 2. Consume one zero-copy RF burst from Core 0 and feed into LinkSession.
+                // 2. Consume one zero-copy RF burst from Core 0, flatten any mid-burst HW AGC
+                //    gain steps in place (zero cost on manual/steady gain), and feed into LinkSession.
                 let cur_mcs = session.current_mcs();
-                let _ = burst_cons.try_consume(|words, _| {
+                let _ = burst_cons.try_consume_mut(|words, _| {
+                    let _ = normalize_esp_iq10_burst(words);
                     let mut handle = |frame: &LinkFrame, meta: RxMeta| {
                         // Timestamp AFTER demodulation finishes so `rx_sack_flush_us` and
                         // `last_rtt_us` reflect actual post-demod time (not 7 ms earlier!).
@@ -1512,6 +1523,12 @@ fn main() -> ! {
     let mut msk_tx_amp = 184i16;
     let mut ofdm_tx_amp = 340i16;
     let mut gate_cfg = gate_for_mcs(Mcs::Msk1mFec, cur_net_id);
+    // Closed-loop packet-rate software AGC when `rx_gain == None` (`--rx-gain 255`):
+    // latches exact `0..=82` PBUS gain indices between bursts (zero mid-packet gain steps or
+    // idle Wi-Fi AGC hunting), keeping OFDM-64QAM linear from 10 cm to long range.
+    let mut auto_gain = false;
+    let mut auto_gain_idx = 28u8;
+    let mut last_agc_at = Instant::now();
 
     // Warm up RingGateState DC/noise baseline (~2 ms = 125 x 256-word chunks @ 16 MS/s).
     let mut warm_chunks = 0u32;
@@ -1532,6 +1549,7 @@ fn main() -> ! {
         // 1. Service RF RX continuously; exit within <= 16 us on TX/Retune.
         // Under `bridge-usb-otg` / `bridge-usb-ncm`, all USB I/O + DWC2 IRQ run on Core 1 so
         // Core 0 stays 100% in IRAM with zero Flash/critical-section DMA overruns.
+        let mut agc_check_blocks = 0u16;
         ctx.radio.stream_gapless(256, |raw, ovr| {
             let prev_qd = q_drops;
             gate.push_chunk(raw, gate_cfg, &mut burst_prod, &mut q_drops, configured);
@@ -1543,8 +1561,45 @@ fn main() -> ! {
             }
             CCA_BUSY.store(gate.is_channel_busy(), Ordering::Relaxed);
             pump_host!();
+            if auto_gain && configured {
+                agc_check_blocks = agc_check_blocks.wrapping_add(1);
+                if agc_check_blocks >= 2_500 && !gate.is_channel_busy() {
+                    return false;
+                }
+            }
             !radio_cons.is_ready()
         });
+
+        // Closed-loop packet-rate software AGC adjustment (between bursts, ~40 ms cadence;
+        // immediate step-down on near-clipping, 250 ms cooldown after any gain change).
+        if auto_gain && configured && last_agc_at.elapsed() >= Duration::from_millis(40) {
+            let peak = gate.take_last_burst_peak();
+            let noise = gate.noise_ema();
+            let next_idx = if peak >= 430 {
+                // ADC approaching 10-bit saturation (+/-511): step down immediately for OFDM PAPR headroom.
+                auto_gain_idx.saturating_sub(6).max(8)
+            } else if last_agc_at.elapsed() >= Duration::from_millis(250) {
+                if peak >= 380 {
+                    auto_gain_idx.saturating_sub(3).max(8)
+                } else if noise > 16_000 {
+                    // Strong adjacent-channel/ambient floor: back off so noise stays quiet.
+                    auto_gain_idx.saturating_sub(4).max(12)
+                } else if peak > 0 && peak < 130 && noise < 4_000 {
+                    // Clean quiet channel with weak received bursts: boost gain toward ~220 peak.
+                    auto_gain_idx.saturating_add(4).min(68)
+                } else {
+                    auto_gain_idx
+                }
+            } else {
+                auto_gain_idx
+            };
+            if next_idx != auto_gain_idx {
+                auto_gain_idx = next_idx;
+                let _ = ctx.radio.set_rx_gain_index(auto_gain_idx);
+                gate.reset_all();
+                last_agc_at = Instant::now();
+            }
+        }
 
         // 2. Drain any RF commands from Core 1 in place (zero stack copy).
         while radio_cons.try_consume(|cmd| {
@@ -1561,11 +1616,20 @@ fn main() -> ! {
                     msk_tx_amp = m_amp;
                     ofdm_tx_amp = o_amp;
                     gate_cfg = gate_for_mcs(mcs, net_id);
-                    let _ = ctx.radio.set_rx_gain_pct(rx_gain);
+                    if let Some(pct) = rx_gain {
+                        auto_gain = false;
+                        let _ = ctx.radio.set_rx_gain_pct(Some(pct));
+                    } else {
+                        auto_gain = true;
+                        auto_gain_idx = 28;
+                        let _ = ctx.radio.set_rx_gain_index(auto_gain_idx);
+                        last_agc_at = Instant::now();
+                    }
                     if freq_khz != cur_freq_khz {
                         let _ = ctx.radio.tune_khz(freq_khz);
                         cur_freq_khz = freq_khz;
                     }
+                    ctx.radio.set_rx_filter_code(rx_filter_for_mcs(mcs));
                     q_drops = 0;
                     RX_OVERRUNS.store(0, Ordering::Relaxed);
                     RX_RING_DROPS.store(0, Ordering::Relaxed);
@@ -1579,6 +1643,7 @@ fn main() -> ! {
                         let _ = ctx.radio.fast_tune_khz(freq_khz);
                         cur_freq_khz = freq_khz;
                     }
+                    ctx.radio.set_rx_filter_code(rx_filter_for_mcs(mcs));
                     if gate_cfg.stride == prev_stride {
                         gate.reset_burst();
                     } else {

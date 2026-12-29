@@ -16,6 +16,7 @@
 //!   - `F <khz>` — Tune LO frequency (e.g. `F 2422000`)
 //!   - `G <0..100>` — Set manual RX gain % (`255` = auto AGC)
 //!   - `R <0..63>` — Set analog `I2C_BB_FILTER` RX RC code (`0` = widest, `63` = narrowest)
+//!   - `D` — One-shot RF/AGC `[27:20]` gain-index + IQ DC/RMS diagnostic dump over UART0
 
 #![no_std]
 #![no_main]
@@ -42,6 +43,7 @@ const MODE_IQ_CS8: u32 = 2;
 const MODE_RTSA_80M: u32 = 3;
 const MODE_BURST_80M: u32 = 4;
 const MODE_BURST_DRAIN: u32 = 5;
+const MODE_DIAG: u32 = 6;
 
 #[derive(Clone, Copy)]
 struct StreamChunk {
@@ -250,6 +252,11 @@ fn handle_cmd_line(line: &[u8]) {
                 CFG_GEN.fetch_add(1, Ordering::AcqRel);
             }
         }
+        b'D' => {
+            TARGET_MODE.store(MODE_DIAG, Ordering::Release);
+            FLUSH_SEQ.fetch_add(1, Ordering::AcqRel);
+            CFG_GEN.fetch_add(1, Ordering::AcqRel);
+        }
         _ => {}
     }
 }
@@ -402,7 +409,7 @@ fn main() -> ! {
 
     let _ = writeln!(
         ctx.uart,
-        "[otg-sdr] ready: commands S | T | I [decim] | W [avg] | B | F <khz> | G <pct> | R <0..63>"
+        "[otg-sdr] ready: commands S | T | I [decim] | W [avg] | B | D | F <khz> | G <pct> | R <0..63>"
     );
 
     loop {
@@ -641,6 +648,47 @@ fn main() -> ! {
                     }
                     active_mode = MODE_IDLE;
                 }
+            }
+            MODE_DIAG => {
+                let diag = ctx.radio.read_rf_diag();
+                if let Ok(raw) = ctx.radio.capture_raw(4_096) {
+                    let mut min_g = 255u8;
+                    let mut max_g = 0u8;
+                    let mut hi_or = 0u32;
+                    let mut sum_i = 0i64;
+                    let mut sum_q = 0i64;
+                    let mut sum_p = 0u64;
+                    for &w in raw {
+                        let g = ((w >> 20) & 0xFF) as u8;
+                        min_g = min_g.min(g);
+                        max_g = max_g.max(g);
+                        hi_or |= w >> 20;
+                        let s = Sample::from_esp_iq10(w);
+                        sum_i += i64::from(s.re);
+                        sum_q += i64::from(s.im);
+                        sum_p += (i64::from(s.re) * i64::from(s.re)
+                            + i64::from(s.im) * i64::from(s.im))
+                            as u64;
+                    }
+                    let n = raw.len().max(1) as i64;
+                    let dc_i = sum_i / n;
+                    let dc_q = sum_q / n;
+                    let mean_p = sum_p / (n as u64);
+                    let w0 = raw.first().copied().unwrap_or(0);
+                    let w_mid = raw.get(raw.len() / 2).copied().unwrap_or(0);
+                    let _ = writeln!(
+                        ctx.uart,
+                        "[otg-diag] freq={cur_freq} gain={cur_gain} filt={cur_filt} rssi={} nf={} pbus_rf=0x{:x} pbus_bb=0x{:x} w[27:20]={min_g}..{max_g} hi_or=0x{hi_or:03x} w0=0x{w0:08x} wmid=0x{w_mid:08x} dc=({dc_i},{dc_q}) mean_p={mean_p}",
+                        diag.rssi_raw, diag.noise_floor_raw, diag.pbus_rf_word, diag.pbus_bb_word,
+                    );
+                }
+                let _ = TARGET_MODE.compare_exchange(
+                    MODE_DIAG,
+                    MODE_IDLE,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+                active_mode = MODE_IDLE;
             }
             _ => {}
         }

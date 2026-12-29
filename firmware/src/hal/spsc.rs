@@ -543,6 +543,27 @@ impl<const CAP_WORDS: usize, const SLOTS: usize> BurstRingConsumer<'_, CAP_WORDS
             .store(tail.wrapping_add(1), Ordering::Release);
         true
     }
+
+    /// Processes the oldest queued burst mutably in place (e.g. for zero-copy per-sample
+    /// HW AGC gain normalization) and releases its ring region.
+    pub fn try_consume_mut(&mut self, f: impl FnOnce(&mut [u32], usize)) -> bool {
+        let tail = self.ring.tail.load(Ordering::Relaxed);
+        let head = self.ring.head.load(Ordering::Acquire);
+        if tail == head {
+            return false;
+        }
+        let mask = BurstRing::<CAP_WORDS, SLOTS>::MASK;
+        // SAFETY: `&mut self` guarantees exclusive consumer ownership of `descs[tail & MASK]`
+        // and its backing slice `[start..start + len]` in `buf` until `tail` advances with `Release`.
+        let (start, len, win_lo) = unsafe { *self.ring.descs[tail & mask].get() };
+        // SAFETY: Producer never aliases `[start..start + len]` while `tail` has not advanced.
+        let slice = unsafe { &mut (&mut *self.ring.buf.get())[start..start + len] };
+        f(slice, win_lo);
+        self.ring
+            .tail
+            .store(tail.wrapping_add(1), Ordering::Release);
+        true
+    }
 }
 
 /// Active zero-copy producer handle writing blocks directly into [`BurstRing`].
@@ -669,6 +690,8 @@ pub struct RingGateState<
     dc_q: i32,
     noise_ema: u32,
     last_pwr: u32,
+    burst_peak_abs: u16,
+    last_burst_peak_abs: u16,
     seeded: bool,
     hang_left: u8,
     has_preroll: bool,
@@ -707,6 +730,8 @@ impl<
             dc_q: 0,
             noise_ema: 1_000,
             last_pwr: 0,
+            burst_peak_abs: 0,
+            last_burst_peak_abs: 0,
             seeded: false,
             hang_left: 0,
             has_preroll: false,
@@ -727,6 +752,22 @@ impl<
             || (self.seeded && self.last_pwr > self.noise_ema.saturating_mul(2))
     }
 
+    /// Returns the learned idle block noise-floor EMA (for closed-loop software AGC).
+    #[must_use]
+    #[inline]
+    pub const fn noise_ema(&self) -> u32 {
+        self.noise_ema
+    }
+
+    /// Takes the peak `max(|I - dc_i|, |Q - dc_q|)` observed in the most recently completed
+    /// burst (`0` if no burst completed since the last call), for closed-loop software AGC.
+    #[inline]
+    pub fn take_last_burst_peak(&mut self) -> u16 {
+        let v = self.last_burst_peak_abs;
+        self.last_burst_peak_abs = 0;
+        v
+    }
+
     /// Aborts any in-progress burst while keeping the learned DC and noise-floor EMA.
     pub fn reset_burst(&mut self) {
         self.writer = None;
@@ -734,6 +775,7 @@ impl<
         self.hang_left = 0;
         self.tail_len = 0;
         self.has_preroll = false;
+        self.burst_peak_abs = 0;
     }
 
     /// Resets burst state AND clears the learned DC/noise EMA (call when `BurstGateConfig::stride`
@@ -742,6 +784,7 @@ impl<
         self.reset_burst();
         self.seeded = false;
         self.last_pwr = 0;
+        self.last_burst_peak_abs = 0;
     }
 
     /// Feeds an arbitrary-length chunk of `16 MS/s` packed `iq10` words into the gate.
@@ -778,6 +821,7 @@ impl<
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn process_block(
         &mut self,
         blk: &[u32],
@@ -803,10 +847,15 @@ impl<
         let mi = self.dc_i;
         let mq = self.dc_q;
         let mut pwr = 0u32;
+        let mut blk_peak = 0u16;
         for &w in blk.iter().step_by(stride) {
             let s = Sample::from_esp_iq10(w);
             let re = i32::from(s.re) - mi;
             let im = i32::from(s.im) - mq;
+            let a = re.unsigned_abs().max(im.unsigned_abs()) as u16;
+            if a > blk_peak {
+                blk_peak = a;
+            }
             pwr = pwr.saturating_add((re * re + im * im) as u32);
         }
         self.last_pwr = pwr;
@@ -819,6 +868,9 @@ impl<
                 >= self.noise_ema.saturating_mul(cfg.contrast_num);
 
         if self.writer.is_some() || self.dropped {
+            if blk_peak > self.burst_peak_abs {
+                self.burst_peak_abs = blk_peak;
+            }
             if let Some(w) = self.writer.as_mut()
                 && !w.push_block(blk)
             {
@@ -836,7 +888,11 @@ impl<
                     && w.len() >= MIN_BURST_WORDS
                 {
                     w.commit(0);
+                    if self.burst_peak_abs > self.last_burst_peak_abs {
+                        self.last_burst_peak_abs = self.burst_peak_abs;
+                    }
                 }
+                self.burst_peak_abs = 0;
                 self.dropped = false;
                 self.preroll.copy_from_slice(blk);
                 self.has_preroll = true;
@@ -848,10 +904,15 @@ impl<
             {
                 if emit && w.len() >= MIN_BURST_WORDS {
                     w.commit(0);
+                    if self.burst_peak_abs > self.last_burst_peak_abs {
+                        self.last_burst_peak_abs = self.burst_peak_abs;
+                    }
                 }
+                self.burst_peak_abs = 0;
                 self.dropped = false;
             }
         } else if active {
+            self.burst_peak_abs = blk_peak;
             self.hang_left = cfg.hang_blocks;
             if emit {
                 if let Some(mut w) = producer.begin_burst() {
