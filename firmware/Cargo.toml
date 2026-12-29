@@ -103,6 +103,11 @@ path = "src/bin/otg_sdr.rs"
 required-features = ["esp32s3", "bridge-usb-otg"]
 
 [[bin]]
+name = "ble_ncm"
+path = "src/bin/ble_ncm.rs"
+required-features = ["esp32s3", "tx", "bridge-usb-ncm"]
+
+[[bin]]
 name = "link_modem"
 path = "src/bin/link_modem.rs"
 required-features = ["esp32s3", "tx"]

@@ -8,6 +8,8 @@
 mod regs;
 mod rf_ctrl;
 mod rf_pll;
+/// Clean-room bare-metal ESP32-S3 RivieraWaves RW-BLE (`0x6003_1000`) link-layer driver.
+pub mod rw_ble;
 mod rx_dma;
 #[cfg(feature = "tx")]
 mod tx_dma;
