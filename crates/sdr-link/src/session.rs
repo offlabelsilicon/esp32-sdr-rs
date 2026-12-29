@@ -70,7 +70,7 @@ pub struct LinkSessionConfig {
 
 impl LinkSessionConfig {
     /// Returns a sensible default dual-core adaptive packet-radio configuration
-    /// (`MCS 2..=7` `Msk1mFec..=Ofdm64Qam`, SACK window 4, caller-bounded airtime).
+    /// (`MCS 2,3,5,6,7` `Msk1mFec..=Ofdm64Qam` skipping uncoded `Msk4m`, SACK window 4).
     #[must_use]
     pub const fn dual_core_adaptive(
         net_id: u16,
@@ -80,8 +80,7 @@ impl LinkSessionConfig {
     ) -> Self {
         let mut link = LinkConfig::auto_full(net_id, node_addr);
         link.mcs_policy = crate::link::McsPolicy::Auto {
-            min: Mcs::Msk1mFec,
-            max: Mcs::Ofdm64Qam,
+            mask: Mcs::MASK_PACKET_DEFAULT,
         };
         link.ack_mode = AckMode::SackWindow(4);
         link.max_retries = 3;
@@ -1830,10 +1829,7 @@ mod tests {
     #[test]
     fn two_consecutive_txop_failures_gate_anchor_fallback() {
         let mut cfg = LinkSessionConfig::dual_core_adaptive(0x1337, 0x0012, ROOT_ADDR, 1);
-        cfg.link.mcs_policy = McsPolicy::Auto {
-            min: Mcs::Msk2m,
-            max: Mcs::Ofdm64Qam,
-        };
+        cfg.link.mcs_policy = McsPolicy::auto_range(Mcs::Msk2m, Mcs::Ofdm64Qam);
         cfg.initial_mcs = Mcs::Ofdm64Qam;
         cfg.link.ack_mode = AckMode::Immediate;
         cfg.link.max_retries = 2;
@@ -2111,10 +2107,7 @@ mod tests {
     fn voluntary_step_down_drains_oversized_queue_without_loss() {
         let mut cfg_a = LinkSessionConfig::dual_core_adaptive(0x1337, 0x0012, ROOT_ADDR, 1);
         cfg_a.initial_mcs = Mcs::OfdmQpsk;
-        cfg_a.link.mcs_policy = McsPolicy::Auto {
-            min: Mcs::Msk2m,
-            max: Mcs::OfdmQpsk,
-        };
+        cfg_a.link.mcs_policy = McsPolicy::from_mask(Mcs::Msk2m.bit() | Mcs::OfdmQpsk.bit());
         cfg_a.link.ack_mode = AckMode::SackWindow(4);
         cfg_a.rx_burst_cap_words = 16_384;
         cfg_a.max_airtime_us = 1_600;

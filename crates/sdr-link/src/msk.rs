@@ -291,8 +291,18 @@ fn read_byte_msb(bits: &[u8], pos: usize, inv: u8) -> u8 {
 }
 
 /// Estimates link SNR in `Q4` (`1/16 dB`) as `min(rf_burst_snr, fm_eye_snr)`
-/// sampling the FM eye strictly at the winning symbol-center phase `ph` (pure 32-bit, zero `i64` div).
-fn estimate_burst_snr_q4(words: &[u32], fm: &[i16], thr: i16, ph: usize) -> i16 {
+/// anchored inside the decoded frame (`body_fm_start..body_fm_end`) and stratified by
+/// 3-tap neighbor class (`0`/`1`/`2` matching adjacent bits) so deterministic `LPF3`
+/// pattern ISI does not depress `MSK-4M` SNR readings below its operational floor.
+fn estimate_burst_snr_q4(
+    words: &[u32],
+    fm: &[i16],
+    thr: i16,
+    ph: usize,
+    decim: usize,
+    body_fm_start: usize,
+    body_fm_end: usize,
+) -> i16 {
     let mut rf_snr_q4 = 320i16;
     if words.len() >= 512 {
         let step = (words.len() >> 6).max(1);
@@ -323,31 +333,64 @@ fn estimate_burst_snr_q4(words: &[u32], fm: &[i16], thr: i16, ph: usize) -> i16 
         let quiet_p = blk_pwr(&words[..64])
             .min(blk_pwr(&words[words.len() - 64..]))
             .max(32);
-        let lo = (words.len() / 2).saturating_sub(32);
+        let mid_word = body_fm_start
+            .midpoint(body_fm_end)
+            .saturating_mul(decim.max(1))
+            .min(words.len().saturating_sub(32));
+        let lo = mid_word.saturating_sub(32).min(words.len() - 64);
         let sig_p = blk_pwr(&words[lo..lo + 64]).max(quiet_p);
         rf_snr_q4 = power_to_db_q4(u64::from(sig_p), 0) - power_to_db_q4(u64::from(quiet_p), 0);
     }
 
     let mut eye_snr_q4 = rf_snr_q4;
-    if fm.len() >= 128 {
-        let start = ((fm.len() / 4) & !3) + (ph & 3);
-        let end = (start + 256).min(fm.len());
+    let body_lo = body_fm_start.max(4);
+    let body_hi = body_fm_end.min(fm.len().saturating_sub(4));
+    if body_hi > body_lo + 32 {
+        // Align start to the winning symbol phase `ph` inside the decoded body.
+        let start = ((body_lo + 3 - (ph & 3)) & !3) + (ph & 3);
+        let end = (start + 256).min(body_hi);
         let thr_i = i32::from(thr);
-        let mut sum_abs = 0i32;
-        let mut cnt = 0i32;
-        for &v in fm[start..end].iter().step_by(4) {
-            sum_abs += (i32::from(v) - thr_i).abs();
-            cnt += 1;
+        let mut sum = [0i32; 3];
+        let mut cnt = [0i32; 3];
+        let mut p = start;
+        while p < end {
+            let x = i32::from(fm[p]) - thr_i;
+            let sgn = x >= 0;
+            let prev_sgn = i32::from(fm[p - 4]) - thr_i >= 0;
+            let next_sgn = i32::from(fm[p + 4]) - thr_i >= 0;
+            let b = usize::from(prev_sgn == sgn) + usize::from(next_sgn == sgn);
+            sum[b] += x.abs();
+            cnt[b] += 1;
+            p += 4;
         }
-        let mean_eye = (sum_abs / cnt.max(1)).max(1);
-        let mut var = 0u32;
-        for &v in fm[start..end].iter().step_by(4) {
-            let dev = (i32::from(v) - thr_i).abs() - mean_eye;
-            var = var.saturating_add((dev * dev) as u32);
+        let mut mean = [1i32; 3];
+        for b in 0..3 {
+            if cnt[b] > 0 {
+                mean[b] = (sum[b] / cnt[b]).max(1);
+            }
         }
-        let mean_sq = u64::from((mean_eye * mean_eye) as u32);
-        let avg_var = u64::from((var / (cnt.max(1) as u32)).max(1));
-        eye_snr_q4 = power_to_db_q4(mean_sq, 0) - power_to_db_q4(avg_var, 0);
+        let mut sig_sq = 0u64;
+        let mut var = 0u64;
+        let mut used = 0u32;
+        let mut p = start;
+        while p < end {
+            let x = i32::from(fm[p]) - thr_i;
+            let sgn = x >= 0;
+            let prev_sgn = i32::from(fm[p - 4]) - thr_i >= 0;
+            let next_sgn = i32::from(fm[p + 4]) - thr_i >= 0;
+            let b = usize::from(prev_sgn == sgn) + usize::from(next_sgn == sgn);
+            if cnt[b] >= 2 {
+                let m = i64::from(mean[b]);
+                let dev = i64::from(x.abs()) - m;
+                sig_sq += (m * m) as u64;
+                var += (dev * dev) as u64;
+                used += 1;
+            }
+            p += 4;
+        }
+        if used >= 8 {
+            eye_snr_q4 = power_to_db_q4(sig_sq, 0) - power_to_db_q4(var.max(1), 0);
+        }
     }
 
     rf_snr_q4.min(eye_snr_q4).clamp(-160, 480)
@@ -480,7 +523,9 @@ impl<
             {
                 frame.hdr = hdr;
                 if found == 0 {
-                    cached_snr_q4 = estimate_burst_snr_q4(words, fm, ctx.thr, ctx.ph);
+                    let body_fm_end = ctx.ph + (body_end << 2);
+                    cached_snr_q4 =
+                        estimate_burst_snr_q4(words, fm, ctx.thr, ctx.ph, 1, body_idx, body_fm_end);
                 }
                 on_frame(
                     &frame,
@@ -559,6 +604,7 @@ impl<
     }
 
     /// Demodulates `MCS 2` (`1M + K=7 R1/2 soft Viterbi`) or `MCS 3` (`2M`) at one symbol phase.
+    #[allow(clippy::too_many_lines)]
     fn demod_msk12_phase<A: DspAccel>(
         accel: A,
         profile: MskProfile,
@@ -653,8 +699,23 @@ impl<
             ) && hdr.net_id == profile.net_id
             {
                 frame.hdr = hdr;
-                let snr_db_q4 =
-                    estimate_burst_snr_q4(words, &scratch.fm[..ctx.fm_n], ctx.thr, ctx.ph);
+                let (b_start_bit, b_bits) = if profile.mcs == Mcs::Msk1mFec {
+                    (pos + 80, CodeRate::R1_2.coded_len(decoded_len * 8))
+                } else {
+                    (pos + 48, decoded_len * 8)
+                };
+                let body_fm_start = ctx.ph + (b_start_bit << 2);
+                let body_fm_end = ctx.ph + ((b_start_bit + b_bits) << 2);
+                let word_scale = (words.len() / ctx.fm_n.max(1)).max(1);
+                let snr_db_q4 = estimate_burst_snr_q4(
+                    words,
+                    &scratch.fm[..ctx.fm_n],
+                    ctx.thr,
+                    ctx.ph,
+                    word_scale,
+                    body_fm_start,
+                    body_fm_end,
+                );
                 on_frame(
                     &frame,
                     RxMeta {
@@ -882,7 +943,11 @@ mod tests {
             let (frame, meta) = got.unwrap_or_else(|| panic!("failed to decode {mcs:?}"));
             assert_eq!(frame.hdr.seq, 77);
             assert_eq!(frame.payload_bytes(), b"Hello sdr-link!!");
-            assert!(meta.snr_db_q4 >= 80, "{mcs:?} snr={}", meta.snr_db_q4);
+            assert!(
+                meta.snr_db_q4 >= (i16::from(mcs.min_snr_db()) + 2) * 16,
+                "{mcs:?} clean-channel SNR depressed below floor+2 dB: {} dB",
+                meta.snr_db_q4 / 16
+            );
         }
     }
 }

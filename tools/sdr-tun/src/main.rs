@@ -16,8 +16,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sdr_bridge::CobsStreamDecoder;
 use sdr_bridge::modem::{
-    MAX_MODEM_RAW_MSG, MAX_MODEM_WIRE_FRAME, ModemConfig, ModemDevMsg, ModemHostMsg, ModemStatus,
-    ModemTelemetry, decode_dev_msg, encode_host_msg,
+    MAX_MODEM_RAW_MSG, MAX_MODEM_WIRE_FRAME, ModemConfig, ModemDevMsg, ModemErrCode, ModemHostMsg,
+    ModemStatus, ModemTelemetry, decode_dev_msg, encode_host_msg,
 };
 use sdr_core::sar::{SAR_HDR_LEN, SarBatchBuilder, SarHeader, SarReassembler};
 use sdr_link::Mcs;
@@ -364,8 +364,7 @@ struct CliArgs {
     node_addr: u16,
     peer_addr: u16,
     freq_khz: u32,
-    min_mcs: u8,
-    max_mcs: u8,
+    mcs_mask: u8,
     initial_mcs: u8,
     ack_mode: u8,
     max_retries: u8,
@@ -414,8 +413,58 @@ fn parse_key_hex(s: &str) -> Result<[u8; 16], String> {
     Ok(out)
 }
 
-#[allow(clippy::too_many_lines)]
+fn parse_mcs_token(tok: &str) -> Result<Mcs, String> {
+    match tok.trim().to_ascii_lowercase().as_str() {
+        "0" | "css8" | "css-sf8" => Ok(Mcs::CssSf8),
+        "1" | "css7" | "css-sf7" => Ok(Mcs::CssSf7),
+        "2" | "msk1" | "msk1m" | "msk-1m-fec" => Ok(Mcs::Msk1mFec),
+        "3" | "msk2" | "msk2m" | "msk-2m" => Ok(Mcs::Msk2m),
+        "4" | "msk4" | "msk4m" | "msk-4m" => Ok(Mcs::Msk4m),
+        "5" | "qpsk" | "ofdm-qpsk" => Ok(Mcs::OfdmQpsk),
+        "6" | "16qam" | "ofdm-16qam" => Ok(Mcs::Ofdm16Qam),
+        "7" | "64qam" | "ofdm-64qam" => Ok(Mcs::Ofdm64Qam),
+        other => Err(format!(
+            "unknown MCS '{other}' (expected 2..=7 or msk1/msk2/msk4/qpsk/16qam/64qam)"
+        )),
+    }
+}
+
+fn parse_mcs_steps(spec: &str) -> Result<u8, String> {
+    let mut mask = 0u8;
+    for part in spec.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            return Err(format!("empty entry in --mcs-steps '{spec}'"));
+        }
+        let mcs = parse_mcs_token(trimmed)?;
+        mask |= mcs.bit();
+    }
+    if mask == 0 {
+        return Err("--mcs-steps must enable at least one MCS tier".to_string());
+    }
+    Ok(mask)
+}
+
+fn format_mcs_mask(mask: u8) -> String {
+    let mut out = String::new();
+    for idx in 0..8u8 {
+        if (mask & (1u8 << idx)) != 0 {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push(char::from(b'0' + idx));
+        }
+    }
+    out
+}
+
 fn parse_args() -> Result<CliArgs, String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    parse_args_from(&args)
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_args_from(args: &[String]) -> Result<CliArgs, String> {
     let mut a = CliArgs {
         port: String::new(),
         baud: 4_000_000,
@@ -430,9 +479,8 @@ fn parse_args() -> Result<CliArgs, String> {
         node_addr: 0x0012,
         peer_addr: 0x0000,
         freq_khz: 2_475_000,
-        min_mcs: 2,
-        max_mcs: 7,
-        initial_mcs: 2,
+        mcs_mask: Mcs::MASK_PACKET_DEFAULT,
+        initial_mcs: Mcs::Msk1mFec.as_u8(),
         ack_mode: 4,
         max_retries: 3,
         up_streak: 4,
@@ -451,7 +499,11 @@ fn parse_args() -> Result<CliArgs, String> {
         selftest_timeout_s: 20,
     };
 
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut steps_opt: Option<u8> = None;
+    let mut min_opt: Option<u8> = None;
+    let mut max_opt: Option<u8> = None;
+    let mut init_opt: Option<u8> = None;
+
     let mut i = 0usize;
     while i < args.len() {
         let flag = args[i].as_str();
@@ -475,9 +527,10 @@ fn parse_args() -> Result<CliArgs, String> {
             "--node-addr" => a.node_addr = parse_u16_auto(&next(&mut i)?)?,
             "--peer-addr" => a.peer_addr = parse_u16_auto(&next(&mut i)?)?,
             "--freq-khz" => a.freq_khz = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
-            "--min-mcs" => a.min_mcs = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
-            "--max-mcs" => a.max_mcs = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
-            "--initial-mcs" => a.initial_mcs = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
+            "--mcs-steps" => steps_opt = Some(parse_mcs_steps(&next(&mut i)?)?),
+            "--min-mcs" => min_opt = Some(parse_mcs_token(&next(&mut i)?)?.as_u8()),
+            "--max-mcs" => max_opt = Some(parse_mcs_token(&next(&mut i)?)?.as_u8()),
+            "--initial-mcs" => init_opt = Some(parse_mcs_token(&next(&mut i)?)?.as_u8()),
             "--ack-mode" => a.ack_mode = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
             "--max-retries" => a.max_retries = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
             "--up-streak" => a.up_streak = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
@@ -514,15 +567,51 @@ fn parse_args() -> Result<CliArgs, String> {
                 return Err(
                     "Usage: sdr-tun --port <tty> [--dev sdr0] [--local 10.77.0.1/30] [--peer 10.77.0.2] \
                      [--ipv6 fd77::1/64] [--mtu 1280] [--node-addr 0x0012] [--peer-addr 0x0000] \
-                     [--min-mcs 2] [--max-mcs 7] [--initial-mcs 2] [--ack-mode 4] \
-                     [--max-airtime-us 1600] [--key <32-hex> | --no-hw-crypto] [--no-bbr] [--no-tune] \
-                     [--selftest tx|rx --count 100 --size 1280]"
+                     [--mcs-steps 2,3,5,6,7 | --min-mcs 2 --max-mcs 7] [--initial-mcs 2] \
+                     [--ack-mode 4] [--max-airtime-us 1600] [--key <32-hex> | --no-hw-crypto] \
+                     [--no-bbr] [--no-tune] [--selftest tx|rx --count 100 --size 1280]"
                         .to_string(),
                 );
             }
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
+    }
+
+    if let Some(mask) = steps_opt {
+        if min_opt.is_some() || max_opt.is_some() {
+            return Err("--mcs-steps cannot be combined with --min-mcs or --max-mcs".to_string());
+        }
+        a.mcs_mask = mask;
+    } else if min_opt.is_some() || max_opt.is_some() {
+        let lo = min_opt.unwrap_or(2);
+        let hi = max_opt.unwrap_or(7);
+        if lo > hi {
+            return Err(format!("--min-mcs ({lo}) must be <= --max-mcs ({hi})"));
+        }
+        a.mcs_mask = Mcs::mask_range(Mcs::from_u8(lo), Mcs::from_u8(hi));
+    }
+
+    if (a.mcs_mask & 0b0000_0011) != 0 {
+        return Err(
+            "link_modem supports MSK/OFDM MCS tiers 2..=7; CSS tiers 0..=1 are not supported"
+                .to_string(),
+        );
+    }
+
+    let min_allowed = Mcs::min_in_mask(a.mcs_mask)
+        .ok_or_else(|| "empty MCS mask".to_string())?
+        .as_u8();
+    if let Some(init) = init_opt {
+        if (a.mcs_mask & (1u8 << init)) == 0 {
+            return Err(format!(
+                "--initial-mcs {init} is not enabled in allowed MCS steps [{}]",
+                format_mcs_mask(a.mcs_mask)
+            ));
+        }
+        a.initial_mcs = init;
+    } else {
+        a.initial_mcs = min_allowed;
     }
 
     if a.port.is_empty() {
@@ -555,10 +644,17 @@ fn configure_modem(serial: &SerialPort, cfg: ModemConfig) -> io::Result<ModemSta
             }
             let n = serial.try_read(&mut rbuf)?;
             for &b in &rbuf[..n] {
-                if let Ok(Some(rn)) = dec.push_byte(b, &mut raw)
-                    && let Some(ModemDevMsg::ConfigAck(st)) = decode_dev_msg(&raw[..rn])
-                {
-                    return Ok(st);
+                if let Ok(Some(rn)) = dec.push_byte(b, &mut raw) {
+                    match decode_dev_msg(&raw[..rn]) {
+                        Some(ModemDevMsg::ConfigAck(st)) => return Ok(st),
+                        Some(ModemDevMsg::Error(ModemErrCode::BadConfig)) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "link_modem rejected ModemConfig (BadConfig)",
+                            ));
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -619,12 +715,13 @@ fn run_tun_loop(serial: &SerialPort, args: &CliArgs, init_status: ModemStatus) -
     };
 
     eprintln!(
-        "[sdr-tun] UP dev={} local={} peer={} mtu={} hw_aes={} mcs={} rf_mtu={}B cred={}",
+        "[sdr-tun] UP dev={} local={} peer={} mtu={} hw_aes={} steps=[{}] mcs={} rf_mtu={}B cred={}",
         tun.name(),
         args.local_cidr,
         args.peer_ip,
         args.mtu,
         args.hw_crypto,
+        format_mcs_mask(args.mcs_mask),
         Mcs::from_u8(init_status.current_mcs).name(),
         init_status.active_max_payload,
         init_status.tx_credits,
@@ -757,7 +854,7 @@ fn run_selftest(serial: &SerialPort, args: &CliArgs, init_status: ModemStatus) -
     let mut last_log = Instant::now();
 
     eprintln!(
-        "[selftest] mode={} count={} size={}B hw_aes={} init_mcs={} rf_mtu={}B cred={}",
+        "[selftest] mode={} count={} size={}B hw_aes={} steps=[{}] init_mcs={} rf_mtu={}B cred={}",
         if args.mode == RunMode::SelftestTx {
             "TX"
         } else {
@@ -766,6 +863,7 @@ fn run_selftest(serial: &SerialPort, args: &CliArgs, init_status: ModemStatus) -
         args.selftest_count,
         args.selftest_size,
         args.hw_crypto,
+        format_mcs_mask(args.mcs_mask),
         Mcs::from_u8(init_status.current_mcs).name(),
         active_max_payload,
         credits.max_credits
@@ -926,8 +1024,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         node_addr: args.node_addr,
         peer_addr: args.peer_addr,
         freq_khz: args.freq_khz,
-        min_mcs: args.min_mcs,
-        max_mcs: args.max_mcs,
+        mcs_mask: args.mcs_mask,
         initial_mcs: args.initial_mcs,
         ack_mode: args.ack_mode,
         max_retries: args.max_retries,
@@ -1137,5 +1234,81 @@ mod tests {
         let mut frag_ack = make_ipv4_tcp_ack(7000, 0x10, &ts_opts);
         frag_ack[6] = 0x20; // MF flag set
         assert!(parse_pure_tcp_ack(&frag_ack).is_none());
+    }
+
+    #[test]
+    fn cli_mcs_steps_and_range_validation() {
+        let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        // Default mask skips uncoded MSK-4M: 2,3,5,6,7.
+        let def = parse_args_from(&s(&["--port", "/dev/ttyACM0"])).expect("default");
+        assert_eq!(def.mcs_mask, Mcs::MASK_PACKET_DEFAULT);
+        assert_eq!(def.initial_mcs, 2);
+        assert_eq!(format_mcs_mask(def.mcs_mask), "2,3,5,6,7");
+
+        // Explicit low-latency MSK ladder (2,3,4).
+        let msk = parse_args_from(&s(&["--port", "/dev/ttyACM0", "--mcs-steps", "2,3,4"]))
+            .expect("msk steps");
+        assert_eq!(msk.mcs_mask, Mcs::MASK_LOW_LATENCY_MSK);
+        assert_eq!(msk.initial_mcs, 2);
+
+        // Named tokens + auto initial_mcs = lowest enabled bit.
+        let named = parse_args_from(&s(&[
+            "--port",
+            "/dev/ttyACM0",
+            "--mcs-steps",
+            "msk2,qpsk,64qam",
+        ]))
+        .expect("named steps");
+        assert_eq!(
+            named.mcs_mask,
+            Mcs::Msk2m.bit() | Mcs::OfdmQpsk.bit() | Mcs::Ofdm64Qam.bit()
+        );
+        assert_eq!(named.initial_mcs, 3);
+
+        // Single-tier --mcs-steps auto-sets initial_mcs to that tier.
+        let fixed =
+            parse_args_from(&s(&["--port", "/dev/ttyACM0", "--mcs-steps", "7"])).expect("fixed");
+        assert_eq!(fixed.mcs_mask, Mcs::Ofdm64Qam.bit());
+        assert_eq!(fixed.initial_mcs, 7);
+
+        // --min-mcs / --max-mcs range shorthand works and auto-sets initial_mcs.
+        let range = parse_args_from(&s(&[
+            "--port",
+            "/dev/ttyACM0",
+            "--min-mcs",
+            "4",
+            "--max-mcs",
+            "4",
+        ]))
+        .expect("range");
+        assert_eq!(range.mcs_mask, Mcs::Msk4m.bit());
+        assert_eq!(range.initial_mcs, 4);
+
+        // Reject conflicting flags, CSS tiers, disallowed initial_mcs, and empty items.
+        assert!(
+            parse_args_from(&s(&[
+                "--port",
+                "/dev/ttyACM0",
+                "--mcs-steps",
+                "2,3,4",
+                "--max-mcs",
+                "7"
+            ]))
+            .is_err()
+        );
+        assert!(parse_args_from(&s(&["--port", "/dev/ttyACM0", "--mcs-steps", "0,2,3"])).is_err());
+        assert!(
+            parse_args_from(&s(&[
+                "--port",
+                "/dev/ttyACM0",
+                "--mcs-steps",
+                "2,3,5,6,7",
+                "--initial-mcs",
+                "4"
+            ]))
+            .is_err()
+        );
+        assert!(parse_args_from(&s(&["--port", "/dev/ttyACM0", "--mcs-steps", "2,,7"])).is_err());
     }
 }

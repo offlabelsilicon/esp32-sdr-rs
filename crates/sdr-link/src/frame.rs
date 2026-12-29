@@ -110,6 +110,21 @@ pub enum Mcs {
 }
 
 impl Mcs {
+    /// Bitmask enabling all 8 MCS tiers (`MCS 0..=7`).
+    pub const MASK_ALL: u8 = 0xFF;
+
+    /// Default packet-radio bitmask (`MCS 2,3,5,6,7`: `MSK-1M-FEC`, `MSK-2M`, and
+    /// coded `OFDM QPSK/16QAM/64QAM`, skipping uncoded `MSK-4M`).
+    pub const MASK_PACKET_DEFAULT: u8 = Self::Msk1mFec.bit()
+        | Self::Msk2m.bit()
+        | Self::OfdmQpsk.bit()
+        | Self::Ofdm16Qam.bit()
+        | Self::Ofdm64Qam.bit();
+
+    /// Low-latency constant-envelope MSK bitmask (`MCS 2,3,4`: tops out at `MSK-4M`).
+    pub const MASK_LOW_LATENCY_MSK: u8 =
+        Self::Msk1mFec.bit() | Self::Msk2m.bit() | Self::Msk4m.bit();
+
     /// Decodes a 3-bit wire MCS index (`0..=7`).
     #[must_use]
     pub const fn from_u8(v: u8) -> Self {
@@ -129,6 +144,80 @@ impl Mcs {
     #[must_use]
     pub const fn as_u8(self) -> u8 {
         self as u8
+    }
+
+    /// Returns the single-bit mask (`1 << (self as u8)`) for this MCS tier.
+    #[must_use]
+    pub const fn bit(self) -> u8 {
+        1u8 << (self as u8)
+    }
+
+    /// Returns an inclusive bitmask covering all tiers in `min..=max` (swapping if `min > max`).
+    #[must_use]
+    pub const fn mask_range(min: Self, max: Self) -> u8 {
+        let (lo, hi) = if (min as u8) <= (max as u8) {
+            (min as u8, max as u8)
+        } else {
+            (max as u8, min as u8)
+        };
+        (((1u16 << (hi - lo + 1)) - 1) as u8) << lo
+    }
+
+    /// Lowest enabled MCS tier in `mask`, or `None` if `mask == 0`.
+    #[must_use]
+    pub const fn min_in_mask(mask: u8) -> Option<Self> {
+        if mask == 0 {
+            None
+        } else {
+            Some(Self::from_u8(mask.trailing_zeros() as u8))
+        }
+    }
+
+    /// Highest enabled MCS tier in `mask`, or `None` if `mask == 0`.
+    #[must_use]
+    pub const fn max_in_mask(mask: u8) -> Option<Self> {
+        if mask == 0 {
+            None
+        } else {
+            Some(Self::from_u8(7 - mask.leading_zeros() as u8))
+        }
+    }
+
+    /// Next lower enabled MCS tier in `mask`, if any.
+    #[must_use]
+    pub const fn step_down_in_mask(self, mask: u8) -> Option<Self> {
+        let cur = self as u8;
+        if cur == 0 {
+            return None;
+        }
+        let below = mask & ((1u8 << cur) - 1);
+        Self::max_in_mask(below)
+    }
+
+    /// Next higher enabled MCS tier in `mask`, if any.
+    #[must_use]
+    pub const fn step_up_in_mask(self, mask: u8) -> Option<Self> {
+        let cur = self as u8;
+        if cur >= 7 {
+            return None;
+        }
+        let above = mask & !((1u8 << (cur + 1)) - 1);
+        Self::min_in_mask(above)
+    }
+
+    /// Clamps `self` to a tier permitted by `mask`: returns `self` if enabled, else the
+    /// highest enabled tier below `self`, else the lowest enabled tier in `mask`.
+    #[must_use]
+    pub const fn clamp_to_mask(self, mask: u8) -> Self {
+        if (mask & self.bit()) != 0 {
+            self
+        } else if let Some(lower) = self.step_down_in_mask(mask) {
+            lower
+        } else if let Some(min) = Self::min_in_mask(mask) {
+            min
+        } else {
+            self
+        }
     }
 
     /// Returns `true` for sub-noise CSS tiers (`MCS 0` / `MCS 1`).

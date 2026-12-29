@@ -28,13 +28,73 @@ use crate::frame::{LinkKey, Mcs};
 pub enum McsPolicy {
     /// Lock the link to one fixed MCS (zero switching overhead).
     Fixed(Mcs),
-    /// Negotiated adaptive rate ladder within `[min, max]`.
+    /// Negotiated adaptive rate ladder restricted to the set bits of `mask`
+    /// (`bit k` = `MCS k`, `k in 0..=7`). The lowest set bit is the fallback anchor;
+    /// the highest set bit is the ceiling.
     Auto {
-        /// Anchor / recovery MCS (`min <= max`).
-        min: Mcs,
-        /// Highest permitted MCS (up to `Mcs::Ofdm64Qam`).
-        max: Mcs,
+        /// Non-empty bitmask of permitted MCS tiers (`1 << (mcs as u8)`).
+        mask: u8,
     },
+}
+
+impl McsPolicy {
+    /// Builds a policy from an 8-bit MCS bitmask (`Fixed` if exactly one bit is set,
+    /// `Auto { mask }` otherwise; an empty `0` mask falls back to `Mcs::CssSf8`).
+    #[must_use]
+    pub const fn from_mask(mask: u8) -> Self {
+        if mask == 0 {
+            Self::Fixed(Mcs::CssSf8)
+        } else if mask.is_power_of_two() {
+            match Mcs::min_in_mask(mask) {
+                Some(m) => Self::Fixed(m),
+                None => Self::Fixed(Mcs::CssSf8),
+            }
+        } else {
+            Self::Auto { mask }
+        }
+    }
+
+    /// Builds a policy covering the inclusive contiguous range `min..=max`.
+    #[must_use]
+    pub const fn auto_range(min: Mcs, max: Mcs) -> Self {
+        Self::from_mask(Mcs::mask_range(min, max))
+    }
+
+    /// Returns the non-zero 8-bit bitmask of permitted MCS tiers.
+    #[must_use]
+    pub const fn mask(self) -> u8 {
+        match self {
+            Self::Fixed(m) => m.bit(),
+            Self::Auto { mask } => {
+                if mask == 0 {
+                    Mcs::CssSf8.bit()
+                } else {
+                    mask
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if `mcs` is permitted by this policy.
+    #[must_use]
+    pub const fn allows(self, mcs: Mcs) -> bool {
+        (self.mask() & mcs.bit()) != 0
+    }
+
+    /// Returns `(min_mcs, max_mcs)` anchor and ceiling for this policy.
+    #[must_use]
+    pub const fn bounds(self) -> (Mcs, Mcs) {
+        let mask = self.mask();
+        let min = match Mcs::min_in_mask(mask) {
+            Some(m) => m,
+            None => Mcs::CssSf8,
+        };
+        let max = match Mcs::max_in_mask(mask) {
+            Some(m) => m,
+            None => Mcs::CssSf8,
+        };
+        (min, max)
+    }
 }
 
 /// Acknowledgement and reliability mode.
@@ -92,10 +152,7 @@ impl LinkConfig {
         Self {
             net_id,
             node_addr,
-            mcs_policy: McsPolicy::Auto {
-                min: Mcs::CssSf8,
-                max: Mcs::Ofdm64Qam,
-            },
+            mcs_policy: McsPolicy::auto_range(Mcs::CssSf8, Mcs::Ofdm64Qam),
             ack_mode: AckMode::Immediate,
             channel_policy: ChannelPolicy::Fixed(2_475_000),
             max_retries: 3,
@@ -110,10 +167,7 @@ impl LinkConfig {
         Self {
             net_id,
             node_addr,
-            mcs_policy: McsPolicy::Auto {
-                min: Mcs::CssSf8,
-                max: Mcs::Msk4m,
-            },
+            mcs_policy: McsPolicy::auto_range(Mcs::CssSf8, Mcs::Msk4m),
             ack_mode: AckMode::Immediate,
             channel_policy: ChannelPolicy::Fixed(2_475_000),
             max_retries: 3,
@@ -137,18 +191,21 @@ impl LinkConfig {
         }
     }
 
-    /// Returns `(min_mcs, max_mcs)` bounds for this config.
+    /// Returns the non-zero 8-bit bitmask of permitted MCS tiers (`bit k` = `MCS k`).
+    #[must_use]
+    pub const fn mcs_mask(&self) -> u8 {
+        self.mcs_policy.mask()
+    }
+
+    /// Returns `true` if `mcs` is permitted by this config's MCS policy.
+    #[must_use]
+    pub const fn mcs_allows(&self, mcs: Mcs) -> bool {
+        self.mcs_policy.allows(mcs)
+    }
+
+    /// Returns `(min_mcs, max_mcs)` anchor and ceiling bounds for this config.
     #[must_use]
     pub const fn mcs_bounds(&self) -> (Mcs, Mcs) {
-        match self.mcs_policy {
-            McsPolicy::Fixed(m) => (m, m),
-            McsPolicy::Auto { min, max } => {
-                if (min as u8) <= (max as u8) {
-                    (min, max)
-                } else {
-                    (max, min)
-                }
-            }
-        }
+        self.mcs_policy.bounds()
     }
 }

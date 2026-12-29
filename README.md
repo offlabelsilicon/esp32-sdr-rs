@@ -150,6 +150,8 @@ cargo run --release -p sdr-tun -- \
   --ipv6 fd77::2/64 --node-addr 0x0002 --peer-addr 0x0001
 ```
 
+By default, `sdr-tun` (and driverless `--usb-ncm`) uses `--mcs-steps 2,3,5,6,7` (`MSK-1M-FEC → MSK-2M → OFDM QPSK/16QAM/64QAM`, skipping uncoded `MSK-4M`). Pass `--mcs-steps 2,3,4` for ultra-low-latency short-range MSK (`~1.9 ms` RTT at `MSK-4M`), `--mcs-steps 2,3,4,5,6,7` for the full ladder, or a single tier like `--mcs-steps 64qam` to lock a fixed MCS.
+
 ---
 
 ## Firmware Applications

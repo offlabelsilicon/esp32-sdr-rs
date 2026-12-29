@@ -95,7 +95,7 @@ impl ModemErrCode {
     }
 }
 
-/// Compact 47-byte link configuration pushed by the host on startup (or live reconfig).
+/// Compact 46-byte link configuration pushed by the host on startup (or live reconfig).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModemConfig {
     /// 16-bit network isolation identifier.
@@ -106,11 +106,10 @@ pub struct ModemConfig {
     pub peer_addr: u16,
     /// LO frequency in kHz (`2_400_000..=2_482_000`).
     pub freq_khz: u32,
-    /// Minimum / anchor MCS (`0..=7`).
-    pub min_mcs: u8,
-    /// Maximum MCS (`0..=7`, `>= min_mcs`; equal to `min_mcs` for `Fixed` policy).
-    pub max_mcs: u8,
-    /// Initial MCS (`min_mcs..=max_mcs`).
+    /// Non-zero bitmask of permitted MCS tiers (`bit k` = `MCS k`, `k in 0..=7`).
+    /// One bit locks a `Fixed` MCS; multiple bits define the adaptive ladder.
+    pub mcs_mask: u8,
+    /// Initial MCS (`0..=7`; clamped to a permitted tier in `mcs_mask`).
     pub initial_mcs: u8,
     /// ACK mode (`0 = None, 1 = Immediate, 2..=16 = SackWindow(n)`).
     pub ack_mode: u8,
@@ -140,7 +139,7 @@ pub struct ModemConfig {
 
 impl ModemConfig {
     /// Encoded payload length (excluding the 1-byte `ModemMsgKind`).
-    pub const WIRE_LEN: usize = 47;
+    pub const WIRE_LEN: usize = 46;
 
     /// Encodes into `out[..Self::WIRE_LEN]`.
     pub fn encode_into(self, out: &mut [u8]) -> bool {
@@ -151,21 +150,20 @@ impl ModemConfig {
         out[2..4].copy_from_slice(&self.node_addr.to_le_bytes());
         out[4..6].copy_from_slice(&self.peer_addr.to_le_bytes());
         out[6..10].copy_from_slice(&self.freq_khz.to_le_bytes());
-        out[10] = self.min_mcs & 7;
-        out[11] = self.max_mcs & 7;
-        out[12] = self.initial_mcs & 7;
-        out[13] = self.ack_mode;
-        out[14] = self.max_retries;
-        out[15] = self.up_streak;
-        out[16] = self.rx_gain;
-        out[17] = self.msk_tx_amp;
-        out[18..20].copy_from_slice(&self.ofdm_tx_amp.to_le_bytes());
-        out[20..24].copy_from_slice(&self.max_airtime_us.to_le_bytes());
-        out[24] = self.tx_burst_max;
-        out[25] = self.csa_home_ch;
-        out[26..30].copy_from_slice(&self.initial_epoch.to_le_bytes());
-        out[30] = u8::from(self.key_present != 0);
-        out[31..47].copy_from_slice(&self.key);
+        out[10] = self.mcs_mask;
+        out[11] = self.initial_mcs & 7;
+        out[12] = self.ack_mode;
+        out[13] = self.max_retries;
+        out[14] = self.up_streak;
+        out[15] = self.rx_gain;
+        out[16] = self.msk_tx_amp;
+        out[17..19].copy_from_slice(&self.ofdm_tx_amp.to_le_bytes());
+        out[19..23].copy_from_slice(&self.max_airtime_us.to_le_bytes());
+        out[23] = self.tx_burst_max;
+        out[24] = self.csa_home_ch;
+        out[25..29].copy_from_slice(&self.initial_epoch.to_le_bytes());
+        out[29] = u8::from(self.key_present != 0);
+        out[30..46].copy_from_slice(&self.key);
         true
     }
 
@@ -176,26 +174,25 @@ impl ModemConfig {
             return None;
         }
         let mut key = [0u8; 16];
-        key.copy_from_slice(&b[31..47]);
+        key.copy_from_slice(&b[30..46]);
         Some(Self {
             net_id: u16::from_le_bytes([b[0], b[1]]),
             node_addr: u16::from_le_bytes([b[2], b[3]]),
             peer_addr: u16::from_le_bytes([b[4], b[5]]),
             freq_khz: u32::from_le_bytes([b[6], b[7], b[8], b[9]]),
-            min_mcs: b[10] & 7,
-            max_mcs: b[11] & 7,
-            initial_mcs: b[12] & 7,
-            ack_mode: b[13],
-            max_retries: b[14],
-            up_streak: b[15],
-            rx_gain: b[16],
-            msk_tx_amp: b[17],
-            ofdm_tx_amp: u16::from_le_bytes([b[18], b[19]]),
-            max_airtime_us: u32::from_le_bytes([b[20], b[21], b[22], b[23]]),
-            tx_burst_max: b[24],
-            csa_home_ch: b[25],
-            initial_epoch: u32::from_le_bytes([b[26], b[27], b[28], b[29]]),
-            key_present: b[30],
+            mcs_mask: b[10],
+            initial_mcs: b[11] & 7,
+            ack_mode: b[12],
+            max_retries: b[13],
+            up_streak: b[14],
+            rx_gain: b[15],
+            msk_tx_amp: b[16],
+            ofdm_tx_amp: u16::from_le_bytes([b[17], b[18]]),
+            max_airtime_us: u32::from_le_bytes([b[19], b[20], b[21], b[22]]),
+            tx_burst_max: b[23],
+            csa_home_ch: b[24],
+            initial_epoch: u32::from_le_bytes([b[25], b[26], b[27], b[28]]),
+            key_present: b[29],
             key,
         })
     }
@@ -573,8 +570,7 @@ mod tests {
             node_addr: 0x0012,
             peer_addr: 0x0000,
             freq_khz: 2_475_000,
-            min_mcs: 2,
-            max_mcs: 7,
+            mcs_mask: 0b1110_1100,
             initial_mcs: 2,
             ack_mode: 4,
             max_retries: 3,

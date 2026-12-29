@@ -736,20 +736,12 @@ fn build_session_config(cfg: ModemConfig) -> Option<LinkSessionConfig> {
     if !(2_400_000..=2_482_000).contains(&cfg.freq_khz) {
         return None;
     }
-    let min_mcs = Mcs::from_u8(cfg.min_mcs);
-    let max_mcs = Mcs::from_u8(cfg.max_mcs);
-    let init_mcs = Mcs::from_u8(cfg.initial_mcs);
-    if min_mcs.is_css() || max_mcs.is_css() || (min_mcs as u8) > (max_mcs as u8) {
+    // `link_modem` compiles MSK (`MCS 2..=4`) and OFDM (`MCS 5..=7`); reject empty or CSS masks.
+    if cfg.mcs_mask == 0 || (cfg.mcs_mask & 0b0000_0011) != 0 {
         return None;
     }
-    let mcs_policy = if min_mcs == max_mcs {
-        McsPolicy::Fixed(min_mcs)
-    } else {
-        McsPolicy::Auto {
-            min: min_mcs,
-            max: max_mcs,
-        }
-    };
+    let mcs_policy = McsPolicy::from_mask(cfg.mcs_mask);
+    let init_mcs = Mcs::from_u8(cfg.initial_mcs).clamp_to_mask(cfg.mcs_mask);
     let ack_mode = match cfg.ack_mode {
         0 => AckMode::None,
         1 => AckMode::Immediate,
@@ -945,9 +937,8 @@ fn main() -> ! {
             node_addr,
             peer_addr: sdr_link::BROADCAST_ADDR,
             freq_khz: 2_475_000,
-            min_mcs: Mcs::Msk2m.as_u8(),
-            max_mcs: Mcs::Ofdm64Qam.as_u8(),
-            initial_mcs: Mcs::Msk2m.as_u8(),
+            mcs_mask: Mcs::MASK_PACKET_DEFAULT,
+            initial_mcs: Mcs::Msk1mFec.as_u8(),
             ack_mode: 4,
             max_retries: 4,
             up_streak: 4,

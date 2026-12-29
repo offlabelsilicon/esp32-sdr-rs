@@ -728,10 +728,7 @@ fn run_adaptive_link_demo() -> Result<AdaptiveLinkDemoOut, String> {
     let base_cfg = |addr: u16| LinkConfig {
         net_id: 0x1337,
         node_addr: addr,
-        mcs_policy: McsPolicy::Auto {
-            min: Mcs::CssSf8,
-            max: Mcs::Ofdm64Qam,
-        },
+        mcs_policy: McsPolicy::auto_range(Mcs::CssSf8, Mcs::Ofdm64Qam),
         ack_mode: AckMode::Immediate,
         channel_policy: ChannelPolicy::Adaptive {
             home_ch: HOME_CH,

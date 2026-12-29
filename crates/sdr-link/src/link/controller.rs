@@ -49,18 +49,11 @@ pub struct LinkController {
 }
 
 impl LinkController {
-    /// Creates a new `LinkController` starting at `initial_mcs` (clamped to `cfg.mcs_bounds()`)
+    /// Creates a new `LinkController` starting at `initial_mcs` (clamped to `cfg.mcs_mask()`)
     /// and persisted `initial_epoch` (incremented on boot when `crypto-ccm` is enabled).
     #[must_use]
     pub const fn new(cfg: LinkConfig, initial_mcs: Mcs, initial_epoch: u32) -> Self {
-        let (min_m, max_m) = cfg.mcs_bounds();
-        let clamped = if (initial_mcs as u8) < (min_m as u8) {
-            min_m
-        } else if (initial_mcs as u8) > (max_m as u8) {
-            max_m
-        } else {
-            initial_mcs
-        };
+        let clamped = initial_mcs.clamp_to_mask(cfg.mcs_mask());
         let active_ch = match cfg.channel_policy {
             ChannelPolicy::Fixed(freq_khz) => khz_to_ism_ch(freq_khz),
             ChannelPolicy::Adaptive { home_ch, .. } => {
@@ -365,11 +358,11 @@ impl LinkController {
         }
     }
 
-    /// Computes the desired next MCS based on smoothed bidirectional SNR and policy.
+    /// Computes the desired next MCS based on smoothed bidirectional SNR and policy mask.
     #[must_use]
     pub fn desired_mcs(&self) -> Mcs {
-        let (min_m, max_m) = self.cfg.mcs_bounds();
-        if min_m == max_m {
+        let mask = self.cfg.mcs_mask();
+        if mask.count_ones() <= 1 {
             return self.current_mcs;
         }
         let eff_snr = match (self.last_rx_snr_db, self.last_peer_snr_db) {
@@ -380,34 +373,29 @@ impl LinkController {
         };
 
         // Fast step-down if smoothed effective SNR drops below current MCS floor.
-        // When stepping down from coded `OfdmQpsk` (12 dB floor), skip uncoded `Msk4m`
-        // (14 dB floor) straight to `Msk2m` (9 dB floor) if `Msk2m` is allowed.
+        // Avoid stepping into a lower-index tier whose SNR floor is strictly higher
+        // than the failing tier (e.g., coded `OfdmQpsk` 12 dB -> uncoded `Msk4m` 14 dB
+        // when both are enabled in `mask`) if an even lower-floor tier is permitted.
         if eff_snr < self.current_mcs.min_snr_db()
-            && let Some(mut lower) = self.current_mcs.step_down(min_m)
+            && let Some(mut lower) = self.current_mcs.step_down_in_mask(mask)
         {
-            if lower == Mcs::Msk4m
-                && self.current_mcs == Mcs::OfdmQpsk
-                && (min_m as u8) <= (Mcs::Msk2m as u8)
-            {
-                lower = Mcs::Msk2m;
+            while lower.min_snr_db() > self.current_mcs.min_snr_db() {
+                if let Some(next_lower) = lower.step_down_in_mask(mask) {
+                    lower = next_lower;
+                } else {
+                    return self.current_mcs;
+                }
             }
             return lower;
         }
 
         // Conservative step-up: require `up_streak` clean ACKs + `>= 3 dB` hysteresis above
-        // next tier's operational floor (3 dB deadband prevents tier oscillation).
-        // When OFDM tiers are enabled (`max_m >= OfdmQpsk`), step from `Msk2m` directly into
-        // coded `OfdmQpsk` (4.8 Mbps + K=7 R1/2 + HARQ, 12 dB floor) rather than stopping on
-        // uncoded `Msk4m` (4.0 Mbps, 14 dB floor).
+        // the next enabled tier's operational floor (3 dB deadband prevents oscillation).
         if self.up_streak >= self.cfg.up_streak_threshold
-            && let Some(mut higher) = self.current_mcs.step_up(max_m)
+            && let Some(higher) = self.current_mcs.step_up_in_mask(mask)
+            && eff_snr >= higher.min_snr_db().saturating_add(3)
         {
-            if higher == Mcs::Msk4m && (max_m as u8) >= (Mcs::OfdmQpsk as u8) {
-                higher = Mcs::OfdmQpsk;
-            }
-            if eff_snr >= higher.min_snr_db().saturating_add(3) {
-                return higher;
-            }
+            return higher;
         }
 
         self.current_mcs
@@ -477,9 +465,8 @@ impl LinkController {
         self.stats.rx_ok = self.stats.rx_ok.wrapping_add(1);
         self.stats.last_meta = rx_meta;
 
-        let (min_m, max_m) = self.cfg.mcs_bounds();
         let req = rx_frame.hdr.peer_mcs_hint;
-        let req_valid = (req as u8) >= (min_m as u8) && (req as u8) <= (max_m as u8);
+        let req_valid = self.cfg.mcs_allows(req);
 
         let mut flags = FrameFlags::ACK;
         let mut commit_next = None;
@@ -546,8 +533,7 @@ impl LinkController {
     /// Commits a negotiated MCS transition (called immediately after transmitting the
     /// agreeing ACK or receiving an `MCS_COMMIT` ACK from the peer).
     pub fn apply_committed_mcs(&mut self, next: Mcs) {
-        let (min_m, max_m) = self.cfg.mcs_bounds();
-        if (next as u8) >= (min_m as u8) && (next as u8) <= (max_m as u8) {
+        if self.cfg.mcs_allows(next) {
             self.current_mcs = next;
             self.up_streak = 0;
             self.fail_streak = 0;
@@ -578,7 +564,7 @@ impl LinkController {
 
         if ack_frame.hdr.flags.has(FrameFlags::MCS_COMMIT) {
             let next = ack_frame.hdr.peer_mcs_hint;
-            if next != self.current_mcs {
+            if next != self.current_mcs && self.cfg.mcs_allows(next) {
                 self.apply_committed_mcs(next);
                 return Some(next);
             }
@@ -595,8 +581,7 @@ impl LinkController {
         if self.fail_streak >= self.cfg.max_retries {
             self.stats.tx_fail = self.stats.tx_fail.wrapping_add(1);
             self.fail_streak = 0;
-            let (min_m, _) = self.cfg.mcs_bounds();
-            if let Some(lower) = self.current_mcs.step_down(min_m) {
+            if let Some(lower) = self.current_mcs.step_down_in_mask(self.cfg.mcs_mask()) {
                 self.current_mcs = lower;
                 return Some(lower);
             }
@@ -761,13 +746,11 @@ impl LinkController {
         let snr_db = self.last_rx_snr_db;
         self.stats.last_meta = rx_meta;
 
-        let (min_m, max_m) = self.cfg.mcs_bounds();
         let mut flags = FrameFlags::ACK | FrameFlags::SACK;
         let mut commit_next = None;
         let reply_hint = if let Some(req) = peer_mcs_hint
             && req != self.current_mcs
-            && (req as u8) >= (min_m as u8)
-            && (req as u8) <= (max_m as u8)
+            && self.cfg.mcs_allows(req)
         {
             flags |= FrameFlags::MCS_COMMIT;
             commit_next = Some(req);
@@ -835,7 +818,7 @@ impl LinkController {
         let mut committed_mcs = None;
         if sack_frame.hdr.flags.has(FrameFlags::MCS_COMMIT) {
             let next = sack_frame.hdr.peer_mcs_hint;
-            if next != self.current_mcs {
+            if next != self.current_mcs && self.cfg.mcs_allows(next) {
                 self.apply_committed_mcs(next);
                 committed_mcs = Some(next);
             }
