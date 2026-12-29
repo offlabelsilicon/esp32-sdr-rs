@@ -21,8 +21,9 @@ pub use modem::{
 };
 pub use ncm::{
     ETH_HDR_LEN, EthL3Action, EthL3Shim, NCM_ETH_MAX_SEGMENT, NCM_IP_MTU, NCM_MAX_DATAGRAMS,
-    NCM_NTB_MAX_SIZE, NTB_PARAMETERS_LEN, Ntb16Builder, Ntb16Decoder, Ntb16Params,
-    encode_network_connection, encode_speed_change, peek_ntb16_block_len,
+    NCM_NTB_MAX_SIZE, NTB_PARAMETERS_LEN, Ntb16Builder, Ntb16Decoder, Ntb16Params, PureTcpAck,
+    TcpFlowKey, encode_network_connection, encode_speed_change, parse_pure_tcp_ack,
+    peek_ntb16_block_len, tcp_flow_key,
 };
 
 pub use cobs::{

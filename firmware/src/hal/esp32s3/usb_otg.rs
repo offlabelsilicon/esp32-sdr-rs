@@ -21,6 +21,7 @@ use embassy_usb_driver::{
 use esp_hal::peripherals::{GPIO19, GPIO20, USB_FS};
 use esp_hal::usb::otg::Usb;
 use esp_hal::usb::otg::embassy_usb_device::{Bus, Config, Driver};
+use static_cell::StaticCell;
 
 /// Recommended caller-owned endpoint OUT buffer size for [`UsbOtgSerial::new`].
 ///
@@ -83,8 +84,10 @@ const CDC_GET_LINE_CODING: u8 = 0x21;
 const CDC_SET_CONTROL_LINE_STATE: u8 = 0x22;
 const CDC_SEND_BREAK: u8 = 0x23;
 
-/// DWC2 `DIEPCTL0` register offset within the OTG register block.
+/// DWC2 `DIEPCTL0` register offset within the OTG register block (`DIEPCTL(n) = +n*32`).
 const DIEPCTL0_OFFSET: usize = 0x0900;
+/// DWC2 `DTXFSTS0` register offset within the OTG register block (`DTXFSTS(n) = +n*32`).
+const DTXFSTS0_OFFSET: usize = 0x0918;
 /// DWC2 `DIEPCTL.EPENA` bit (endpoint enable / active).
 const DIEPCTL_EPENA: u32 = 1 << 31;
 
@@ -155,10 +158,18 @@ const PRODUCT_DESC: [u8; 34] = [
     b'S', 0, b'D', 0, b'R', 0, b' ', 0, b'C', 0, b'D', 0, b'C', 0,
 ];
 
-/// String descriptor 3: serial number `"S3-0001"`.
-const SERIAL_DESC: [u8; 16] = [
-    16, 0x03, b'S', 0, b'3', 0, b'-', 0, b'0', 0, b'0', 0, b'0', 0, b'1', 0,
-];
+/// Encodes a 6-byte MAC address as a 12-char UTF-16LE USB string descriptor (26 bytes).
+fn encode_mac_serial_desc(mac: [u8; 6]) -> [u8; 26] {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut desc = [0u8; 26];
+    desc[0] = 26;
+    desc[1] = DESC_STRING;
+    for (i, &b) in mac.iter().enumerate() {
+        desc[2 + i * 4] = HEX[(b >> 4) as usize];
+        desc[2 + i * 4 + 2] = HEX[(b & 0x0F) as usize];
+    }
+    desc
+}
 
 /// Compile-time check that the largest control IN response fits in the staging buffer.
 const _: () = assert!(CONFIG_DESC.len() <= CTRL_IN_BUF_LEN);
@@ -182,21 +193,27 @@ fn poll_once<F: Future>(future: F) -> Option<F::Output> {
     }
 }
 
-/// Returns `true` while endpoint 0 IN still has an armed packet in flight.
-///
-/// `embassy-usb-driver` does not expose the EP0 IN busy flag, so read the DWC2
-/// `DIEPCTL0.EPENA` bit directly. This mirrors the driver's own `wait_in_idle`
-/// check and is used to pace multi-packet control IN responses one packet at a time.
-fn ep0_in_busy() -> bool {
-    // SAFETY: `USB_FS::PTR` is the memory-mapped DWC2 OTG register block for the
-    // ESP32-S3. `DIEPCTL0` is a read/write register at offset `0x0900`; reading it
-    // has no side effects and is only used to inspect the `EPENA` bit.
-    let ctl = unsafe {
+/// Returns available TX FIFO bytes when IN endpoint `ep` is idle (`DIEPCTL.EPENA == 0`),
+/// or `None` while a transfer is still active.
+#[inline]
+fn ep_in_idle_fifo_bytes(ep: usize) -> Option<usize> {
+    // SAFETY: `USB_FS::PTR` is the memory-mapped DWC2 OTG register block for the ESP32-S3;
+    // `DIEPCTL(ep)` (`+0x900 + ep*32`) and `DTXFSTS(ep)` (`+0x918 + ep*32`) are 32-bit
+    // status-readable registers with no read side effects.
+    unsafe {
         let base = USB_FS::<'static>::PTR.cast_mut().cast::<u32>();
-        base.add(DIEPCTL0_OFFSET / core::mem::size_of::<u32>())
-            .read_volatile()
-    };
-    ctl & DIEPCTL_EPENA != 0
+        let ctl = base.add((DIEPCTL0_OFFSET + ep * 32) / 4).read_volatile();
+        if ctl & DIEPCTL_EPENA != 0 {
+            return None;
+        }
+        let fsts = base.add((DTXFSTS0_OFFSET + ep * 32) / 4).read_volatile();
+        Some(((fsts & 0xFFFF) as usize) * 4)
+    }
+}
+
+/// Returns `true` while endpoint 0 IN still has an armed packet in flight.
+fn ep0_in_busy() -> bool {
+    ep_in_idle_fifo_bytes(0).is_none()
 }
 
 /// Power-of-two byte ring buffer with a fixed 4 KiB backing array.
@@ -373,9 +390,48 @@ pub struct UsbOtgSerial<'d> {
     line_coding: [u8; LINE_CODING_LEN],
     control_line_state: u8,
     break_ms: u16,
+    serial_desc: [u8; 26],
     ctrl: ControlState,
     ctrl_out_buf: [u8; LINE_CODING_LEN],
     ctrl_in_buf: [u8; CTRL_IN_BUF_LEN],
+}
+
+/// Unpolled handle to a statically initialized [`UsbOtgSerial`] that may be moved across
+/// cores before the DWC2 `USB` interrupt is bound.
+///
+/// [`UsbOtgSerial`] itself is `!Send` so safe code can never call [`UsbOtgSerial::poll`] on
+/// Core 0 and then send the driver to Core 1. Calling [`Self::into_device`] on the target
+/// core yields `&mut UsbOtgSerial`, ensuring the first `poll()` binds the interrupt strictly
+/// on the owning core.
+pub struct UnstartedUsbOtg<'d>(&'d mut UsbOtgSerial<'d>);
+
+// SAFETY: `UnstartedUsbOtg` can only be constructed by [`UsbOtgSerial::init_unstarted`]
+// before any `poll()` call has run `Bus::ensure_init()` / `bind_device_interrupt()`, and it
+// owns the unique `&mut` reference to the `USB_FS` peripheral state with no active IRQ.
+unsafe impl Send for UnstartedUsbOtg<'_> {}
+
+impl<'d> UnstartedUsbOtg<'d> {
+    /// Consumes the unstarted handle on the owning core, returning the `!Send` serial driver.
+    #[must_use]
+    pub fn into_device(self) -> &'d mut UsbOtgSerial<'d> {
+        self.0
+    }
+}
+
+impl UsbOtgSerial<'static> {
+    /// Initializes a [`UsbOtgSerial`] into `cell` without polling or binding interrupts yet,
+    /// returning a [`Send`] [`UnstartedUsbOtg`] handle that can be moved to another core
+    /// without copying the struct onto that core's stack.
+    #[must_use]
+    pub fn init_unstarted(
+        cell: &'static StaticCell<Self>,
+        usb: USB_FS<'static>,
+        dp: GPIO20<'static>,
+        dm: GPIO19<'static>,
+        ep_out_buf: &'static mut [u8],
+    ) -> UnstartedUsbOtg<'static> {
+        UnstartedUsbOtg(cell.init(Self::new(usb, dp, dm, ep_out_buf)))
+    }
 }
 
 impl<'d> UsbOtgSerial<'d> {
@@ -422,6 +478,9 @@ impl<'d> UsbOtgSerial<'d> {
             .expect("USB-OTG EP2 IN bulk allocation failed");
 
         let bus = driver.start(CONTROL_MPS);
+        let raw_mac = esp_hal::efuse::base_mac_address();
+        let b = raw_mac.as_bytes();
+        let serial_desc = encode_mac_serial_desc([b[0], b[1], b[2], b[3], b[4], b[5]]);
 
         Self {
             bus,
@@ -447,6 +506,7 @@ impl<'d> UsbOtgSerial<'d> {
             line_coding: DEFAULT_LINE_CODING,
             control_line_state: 0,
             break_ms: 0,
+            serial_desc,
             ctrl: ControlState::new(),
             ctrl_out_buf: [0; LINE_CODING_LEN],
             ctrl_in_buf: [0; CTRL_IN_BUF_LEN],
@@ -471,14 +531,9 @@ impl<'d> UsbOtgSerial<'d> {
 
     /// Pops one received byte from the RX ring without blocking.
     ///
-    /// If the ring is empty, polls the USB driver once before checking again, so
-    /// callers do not have to call [`Self::poll`] separately.
+    /// Call [`Self::poll`] periodically to refill the RX ring from `EP2 OUT`.
     #[must_use]
     pub fn try_read_byte(&mut self) -> Option<u8> {
-        if let Some(byte) = self.rx.pop() {
-            return Some(byte);
-        }
-        self.poll();
         self.rx.pop()
     }
 
@@ -543,8 +598,12 @@ impl<'d> UsbOtgSerial<'d> {
         }
     }
 
-    /// Pumps one pending Bulk IN packet (or ZLP) into the hardware endpoint.
+    /// Pumps one pending Bulk IN packet (or ZLP) into the hardware endpoint once `EP2 IN`
+    /// is idle and its TX FIFO has space (preventing `InXferGuard::drop` abort stalls).
     fn poll_tx(&mut self) {
+        let Some(avail_bytes) = ep_in_idle_fifo_bytes(2) else {
+            return;
+        };
         if self.tx_stage_len == 0 {
             if !self.tx.is_empty() {
                 self.tx_stage_len = self.tx.pop_into(&mut self.tx_stage);
@@ -561,6 +620,9 @@ impl<'d> UsbOtgSerial<'d> {
         }
 
         let len = self.tx_stage_len;
+        if avail_bytes < len.div_ceil(4) * 4 {
+            return;
+        }
         let ep_in = &mut self.ep_in;
         let chunk = &self.tx_stage[..len];
         if matches!(poll_once(ep_in.write_transfer(chunk, false)), Some(Ok(()))) {
@@ -722,7 +784,11 @@ impl<'d> UsbOtgSerial<'d> {
             (DESC_STRING, 0) => &LANG_DESC,
             (DESC_STRING, 1) => &MANUFACTURER_DESC,
             (DESC_STRING, 2) => &PRODUCT_DESC,
-            (DESC_STRING, 3) => &SERIAL_DESC,
+            (DESC_STRING, 3) => {
+                let s = self.serial_desc;
+                self.queue_control_in(&s, setup.length);
+                return;
+            }
             _ => {
                 self.issue_reject();
                 return;

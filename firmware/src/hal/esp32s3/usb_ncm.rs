@@ -27,6 +27,7 @@ use sdr_bridge::ncm::{
     EthL3Shim, NCM_ETH_MAX_SEGMENT, NCM_NTB_MAX_SIZE, Ntb16Params, encode_network_connection,
     encode_speed_change, peek_ntb16_block_len,
 };
+use static_cell::StaticCell;
 
 /// Caller-owned endpoint OUT scratch buffer size for [`UsbNcmDevice::new`].
 pub const USB_NCM_EP_OUT_BUF_LEN: usize = 512;
@@ -43,7 +44,7 @@ const INT_NOTIFY_INTERVAL_MS: u8 = 16;
 /// Maximum bus events drained per [`UsbNcmDevice::poll`] call.
 const EVENTS_PER_POLL: usize = 4;
 /// Maximum 64-byte Bulk OUT packets drained per [`UsbNcmDevice::poll`] call.
-const RX_DRAIN_LIMIT: usize = 16;
+const RX_DRAIN_LIMIT: usize = 24;
 
 /// Control IN response buffer size (holds the 94-byte Configuration Descriptor).
 const CTRL_IN_BUF_LEN: usize = 128;
@@ -80,8 +81,10 @@ const NCM_SET_NTB_INPUT_SIZE: u8 = 0x86;
 const NCM_GET_MAX_DATAGRAM_SIZE: u8 = 0x87;
 const NCM_SET_MAX_DATAGRAM_SIZE: u8 = 0x88;
 
-/// DWC2 `DIEPCTL0` register offset within the OTG register block.
+/// DWC2 `DIEPCTL0` register offset within the OTG register block (`DIEPCTL(n) = +n*32`).
 const DIEPCTL0_OFFSET: usize = 0x0900;
+/// DWC2 `DTXFSTS0` register offset within the OTG register block (`DTXFSTS(n) = +n*32`).
+const DTXFSTS0_OFFSET: usize = 0x0918;
 /// DWC2 `DIEPCTL.EPENA` bit.
 const DIEPCTL_EPENA: u32 = 1 << 31;
 
@@ -251,16 +254,32 @@ fn poll_once<F: Future>(future: F) -> Option<F::Output> {
     }
 }
 
+/// Returns available TX FIFO bytes when IN endpoint `ep` is idle (`DIEPCTL.EPENA == 0`),
+/// or `None` while a transfer is still active.
+///
+/// Checking both `EPENA == 0` and `DTXFSTS.INEPTFSAV` before calling
+/// `poll_once(ep.write_transfer(..))` guarantees `wait_fifo_space` never returns `Pending`
+/// after `start_in_transfer`, preventing `InXferGuard::drop` from running `abort_in_endpoint`
+/// (which busy-waits 1–10 ms and causes Core 0 RF DMA overruns).
+#[inline]
+fn ep_in_idle_fifo_bytes(ep: usize) -> Option<usize> {
+    let base = core::ptr::from_ref(esp_hal::peripherals::USB_FS::regs()).cast::<u32>();
+    // SAFETY: `USB_FS` is initialized by `UsbNcmDevice::new`; `DIEPCTL(ep)` (`+0x900 + ep*32`)
+    // and `DTXFSTS(ep)` (`+0x918 + ep*32`) are 4-byte-aligned 32-bit DWC2 status registers.
+    unsafe {
+        let ctl = core::ptr::read_volatile(base.add((DIEPCTL0_OFFSET + ep * 32) / 4));
+        if ctl & DIEPCTL_EPENA != 0 {
+            return None;
+        }
+        let fsts = core::ptr::read_volatile(base.add((DTXFSTS0_OFFSET + ep * 32) / 4));
+        Some(((fsts & 0xFFFF) as usize) * 4)
+    }
+}
+
 /// Returns `true` while the DWC2 core is actively transmitting on `EP0` IN.
 #[inline]
 fn ep0_in_busy() -> bool {
-    let base = core::ptr::from_ref(esp_hal::peripherals::USB_FS::regs()).cast::<u32>();
-    // SAFETY: `USB_FS` is initialized by `UsbNcmDevice::new` and `DIEPCTL0` (`+0x900`) is a
-    // 4-byte-aligned 32-bit status register inside the DWC2 register block.
-    unsafe {
-        let reg = base.add(DIEPCTL0_OFFSET / 4);
-        core::ptr::read_volatile(reg) & DIEPCTL_EPENA != 0
-    }
+    ep_in_idle_fifo_bytes(0).is_none()
 }
 
 /// Returns `true` if `addr` is an endpoint declared in [`CONFIG_DESC`].
@@ -349,6 +368,7 @@ pub struct UsbNcmDevice<'d> {
     configured: bool,
     data_alt: u8,
     notify_stage: u8,
+    last_notify_ms: u32,
     link_speed_bps: u32,
     ntb_in_max_size: usize,
     max_datagram_size: u16,
@@ -365,6 +385,45 @@ pub struct UsbNcmDevice<'d> {
     ctrl: ControlState,
     ctrl_out_buf: [u8; CTRL_OUT_BUF_LEN],
     ctrl_in_buf: [u8; CTRL_IN_BUF_LEN],
+}
+
+/// Unpolled handle to a statically initialized [`UsbNcmDevice`] that may be moved across
+/// cores before the DWC2 `USB` interrupt is bound.
+///
+/// [`UsbNcmDevice`] itself is `!Send` so safe code can never call [`UsbNcmDevice::poll`] on
+/// Core 0 (binding `otg_fs_device_interrupt` there) and then send the device to Core 1.
+/// Calling [`Self::into_device`] on the target core yields `&mut UsbNcmDevice`, ensuring the
+/// first `poll()` binds the interrupt strictly on the owning core.
+pub struct UnstartedUsbNcm<'d>(&'d mut UsbNcmDevice<'d>);
+
+// SAFETY: `UnstartedUsbNcm` can only be constructed by [`UsbNcmDevice::init_unstarted`]
+// before any `poll()` call has run `Bus::ensure_init()` / `bind_device_interrupt()`, and it
+// owns the unique `&mut` reference to the `USB_FS` peripheral state with no active IRQ.
+unsafe impl Send for UnstartedUsbNcm<'_> {}
+
+impl<'d> UnstartedUsbNcm<'d> {
+    /// Consumes the unstarted handle on the owning core, returning the `!Send` device.
+    #[must_use]
+    pub fn into_device(self) -> &'d mut UsbNcmDevice<'d> {
+        self.0
+    }
+}
+
+impl UsbNcmDevice<'static> {
+    /// Initializes a [`UsbNcmDevice`] into `cell` without polling or binding interrupts yet,
+    /// returning a [`Send`] [`UnstartedUsbNcm`] handle that can be moved to another core
+    /// without copying the struct onto that core's stack.
+    #[must_use]
+    pub fn init_unstarted(
+        cell: &'static StaticCell<Self>,
+        usb: USB_FS<'static>,
+        dp: GPIO20<'static>,
+        dm: GPIO19<'static>,
+        ep_out_buf: &'static mut [u8],
+        shim: &EthL3Shim,
+    ) -> UnstartedUsbNcm<'static> {
+        UnstartedUsbNcm(cell.init(Self::new(usb, dp, dm, ep_out_buf, shim)))
+    }
 }
 
 impl<'d> UsbNcmDevice<'d> {
@@ -419,6 +478,7 @@ impl<'d> UsbNcmDevice<'d> {
             configured: false,
             data_alt: 0,
             notify_stage: 0,
+            last_notify_ms: 0,
             link_speed_bps: DEFAULT_LINK_SPEED_BPS,
             ntb_in_max_size: NCM_NTB_MAX_SIZE,
             max_datagram_size: NCM_ETH_MAX_SEGMENT,
@@ -439,13 +499,20 @@ impl<'d> UsbNcmDevice<'d> {
     }
 
     /// Advances USB enumeration, control requests, Interrupt IN notifications, and Bulk NTB I/O.
-    pub fn poll(&mut self) {
+    ///
+    /// `now_ms` is a monotonic millisecond counter used to periodically re-announce carrier
+    /// status on `EP1 IN` so host kernels latch link-up even when `ip link set up` runs well
+    /// after USB probe.
+    pub fn poll(&mut self, now_ms: u32) {
         self.poll_bus();
         self.poll_control_out();
         self.poll_control_in();
         self.poll_accept();
         if self.configured && self.data_alt == 1 {
-            self.poll_int_in();
+            if self.notify_stage >= 2 && now_ms.wrapping_sub(self.last_notify_ms) >= 1_000 {
+                self.notify_stage = 0;
+            }
+            self.poll_int_in(now_ms);
             self.poll_rx();
             self.poll_tx();
         }
@@ -504,7 +571,8 @@ impl<'d> UsbNcmDevice<'d> {
         Some((&mut self.tx_ntb[..max_sz], max_sz, seq))
     }
 
-    /// Commits `len` bytes previously written into [`Self::tx_ntb_mut`] for Bulk IN transfer.
+    /// Commits `len` bytes previously written into [`Self::tx_ntb_mut`] for Bulk IN transfer
+    /// and immediately pumps the first FIFO-sized chunk onto `EP2 IN`.
     pub fn commit_tx_ntb(&mut self, len: usize) {
         if len == 0 || len > self.ntb_in_max_size.min(NCM_NTB_MAX_SIZE) {
             return;
@@ -549,24 +617,29 @@ impl<'d> UsbNcmDevice<'d> {
     }
 
     /// Emits `NETWORK_CONNECTION(true)` and `CONNECTION_SPEED_CHANGE` on `EP1 IN`.
-    fn poll_int_in(&mut self) {
+    fn poll_int_in(&mut self, now_ms: u32) {
         match self.notify_stage {
             0 => {
                 let msg = encode_network_connection(true, 0);
-                if matches!(
-                    poll_once(self.ep_int.write_transfer(&msg, false)),
-                    Some(Ok(()))
-                ) {
+                if ep_in_idle_fifo_bytes(1).is_some_and(|avail| avail >= msg.len())
+                    && matches!(
+                        poll_once(self.ep_int.write_transfer(&msg, false)),
+                        Some(Ok(()))
+                    )
+                {
                     self.notify_stage = 1;
                 }
             }
             1 => {
                 let msg = encode_speed_change(self.link_speed_bps, self.link_speed_bps, 0);
-                if matches!(
-                    poll_once(self.ep_int.write_transfer(&msg, false)),
-                    Some(Ok(()))
-                ) {
+                if ep_in_idle_fifo_bytes(1).is_some_and(|avail| avail >= msg.len())
+                    && matches!(
+                        poll_once(self.ep_int.write_transfer(&msg, false)),
+                        Some(Ok(()))
+                    )
+                {
                     self.notify_stage = 2;
+                    self.last_notify_ms = now_ms;
                 }
             }
             _ => {}
@@ -609,13 +682,15 @@ impl<'d> UsbNcmDevice<'d> {
         }
     }
 
-    /// Streams the staged TX NTB-16 out `EP2 IN` in 64-byte Bulk packets (+ ZLP if needed).
+    /// Streams the staged TX NTB-16 out `EP2 IN` up to available TX FIFO space (+ ZLP if needed).
     fn poll_tx(&mut self) {
         if self.tx_ntb_zlp {
-            if matches!(
-                poll_once(self.ep_in.write_transfer(&[], false)),
-                Some(Ok(()))
-            ) {
+            if ep_in_idle_fifo_bytes(2).is_some()
+                && matches!(
+                    poll_once(self.ep_in.write_transfer(&[], false)),
+                    Some(Ok(()))
+                )
+            {
                 self.tx_ntb_zlp = false;
                 self.tx_ntb_len = 0;
                 self.tx_ntb_off = 0;
@@ -627,8 +702,22 @@ impl<'d> UsbNcmDevice<'d> {
             self.tx_ntb_off = 0;
             return;
         }
+        let Some(avail_bytes) = ep_in_idle_fifo_bytes(2) else {
+            return;
+        };
         let rem = self.tx_ntb_len - self.tx_ntb_off;
-        let chunk_len = rem.min(BULK_MPS);
+        // Write only as many bytes as currently fit in the DWC2 TX FIFO (rounded to 64 B
+        // multiples while more data remains) so `write_transfer` never pends mid-transfer
+        // and drops `InXferGuard`.
+        let max_fit = if rem <= avail_bytes {
+            rem
+        } else {
+            (avail_bytes / BULK_MPS) * BULK_MPS
+        };
+        if max_fit == 0 {
+            return;
+        }
+        let chunk_len = max_fit.min(128);
         let chunk = &self.tx_ntb[self.tx_ntb_off..self.tx_ntb_off + chunk_len];
         if matches!(
             poll_once(self.ep_in.write_transfer(chunk, false)),
@@ -895,7 +984,8 @@ impl<'d> UsbNcmDevice<'d> {
                 self.tx_ntb_len = 0;
                 self.tx_ntb_off = 0;
                 self.tx_ntb_zlp = false;
-                let _ = poll_once(self.bus.endpoint_set_enabled(EP1_IN, true));
+                // Do not re-enable `EP1_IN` here: it belongs to Comm Interface 0 and was
+                // enabled on `SET_CONFIGURATION(1)`; re-enabling resets its DATA0 toggle.
                 let _ = poll_once(self.bus.endpoint_set_enabled(EP2_OUT, true));
                 let _ = poll_once(self.bus.endpoint_set_enabled(EP2_IN, true));
                 // Drain any stale packet left in EP2 OUT before activation.
@@ -989,6 +1079,9 @@ impl<'d> UsbNcmDevice<'d> {
                 self.poll_control_out();
             }
             NCM_SET_ETH_PACKET_FILTER if !setup.dir_in && setup.length == 0 => {
+                if self.is_link_up() {
+                    self.notify_stage = 0;
+                }
                 self.issue_accept();
             }
             _ => self.issue_reject(),

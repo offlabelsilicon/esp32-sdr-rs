@@ -19,6 +19,7 @@ use sdr_bridge::modem::{
     MAX_MODEM_RAW_MSG, MAX_MODEM_WIRE_FRAME, ModemConfig, ModemDevMsg, ModemErrCode, ModemHostMsg,
     ModemStatus, ModemTelemetry, decode_dev_msg, encode_host_msg,
 };
+use sdr_bridge::ncm::{parse_pure_tcp_ack, tcp_flow_key};
 use sdr_core::sar::{SAR_HDR_LEN, SarBatchBuilder, SarHeader, SarReassembler};
 use sdr_link::Mcs;
 
@@ -77,12 +78,7 @@ impl TxScheduler {
                     // Stop at the most recent same-flow TCP packet so we never reorder a newer
                     // TSval ahead of an intervening DUPACK, SACK, FIN, or data segment (RFC 7323).
                     if let Some(old_ack) = parse_pure_tcp_ack(queued)
-                        && old_ack.window == new_ack.window
-                        && new_ack
-                            .ack_seq
-                            .wrapping_sub(old_ack.ack_seq)
-                            .wrapping_sub(1)
-                            < 0x7FFF_FFFF
+                        && new_ack.supersedes(old_ack)
                     {
                         self.hi_queue.remove(i);
                     }
@@ -181,103 +177,6 @@ impl TxScheduler {
         }
         Some(SAR_HDR_LEN + take)
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct PureTcpAckInfo {
-    flow: [u8; 36],
-    ack_seq: u32,
-    window: u16,
-}
-
-/// Extracts the canonical `(src_ip, dst_ip, src_port, dst_port)` flow key for any unfragmented
-/// IPv4 or IPv6 TCP packet.
-fn tcp_flow_key(pkt: &[u8]) -> Option<[u8; 36]> {
-    let ver = pkt.first()? >> 4;
-    let mut flow = [0u8; 36];
-    let tcp_off = match ver {
-        4 => {
-            if pkt.len() < 20 || pkt[9] != 6 {
-                return None;
-            }
-            if (u16::from_be_bytes([pkt[6], pkt[7]]) & 0x3FFF) != 0 {
-                return None;
-            }
-            let ihl = usize::from(pkt[0] & 0x0F) * 4;
-            if ihl < 20 || pkt.len() < ihl + 20 {
-                return None;
-            }
-            flow[0..8].copy_from_slice(&pkt[12..20]);
-            ihl
-        }
-        6 => {
-            if pkt.len() < 60 || pkt[6] != 6 {
-                return None;
-            }
-            flow[0..32].copy_from_slice(&pkt[8..40]);
-            40
-        }
-        _ => return None,
-    };
-    flow[32..36].copy_from_slice(&pkt[tcp_off..tcp_off + 4]);
-    Some(flow)
-}
-
-/// Parses a zero-payload unfragmented pure TCP ACK (IPv4 or IPv6, flags == `ACK` only,
-/// no TCP SACK options) so redundant queued cumulative ACKs can be coalesced safely.
-fn parse_pure_tcp_ack(pkt: &[u8]) -> Option<PureTcpAckInfo> {
-    let flow = tcp_flow_key(pkt)?;
-    let (tcp_off, ip_total) = match pkt[0] >> 4 {
-        4 => {
-            let ihl = usize::from(pkt[0] & 0x0F) * 4;
-            let total = usize::from(u16::from_be_bytes([pkt[2], pkt[3]]));
-            if total > pkt.len() || total < ihl + 20 {
-                return None;
-            }
-            (ihl, total)
-        }
-        6 => {
-            let pay_len = usize::from(u16::from_be_bytes([pkt[4], pkt[5]]));
-            let total = 40 + pay_len;
-            if total > pkt.len() || pay_len < 20 {
-                return None;
-            }
-            (40, total)
-        }
-        _ => return None,
-    };
-    let tcp = &pkt[tcp_off..ip_total];
-    let data_off = usize::from(tcp[12] >> 4) * 4;
-    // Must be zero-payload with ACK-only flags (no SYN/FIN/RST/PSH/URG/ECE/CWR).
-    if data_off < 20 || data_off != tcp.len() || tcp[13] != 0x10 {
-        return None;
-    }
-    // Reject packets carrying SACK options (kind 5) so selective-ACK signaling is preserved.
-    let mut i = 20usize;
-    while i < data_off {
-        match tcp[i] {
-            0 => break,
-            1 => i += 1,
-            5 => return None,
-            _ => {
-                if i + 1 >= data_off {
-                    return None;
-                }
-                let opt_len = usize::from(tcp[i + 1]);
-                if opt_len < 2 || i + opt_len > data_off {
-                    return None;
-                }
-                i += opt_len;
-            }
-        }
-    }
-    let ack_seq = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
-    let window = u16::from_be_bytes([tcp[14], tcp[15]]);
-    Some(PureTcpAckInfo {
-        flow,
-        ack_seq,
-        window,
-    })
 }
 
 /// Race-free monotonic credit tracker with automatic serial-drop resync via `host_tx_accepted`.
@@ -503,6 +402,8 @@ fn parse_args_from(args: &[String]) -> Result<CliArgs, String> {
     let mut min_opt: Option<u8> = None;
     let mut max_opt: Option<u8> = None;
     let mut init_opt: Option<u8> = None;
+    let mut freq_set = false;
+    let mut csa_set = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -526,7 +427,10 @@ fn parse_args_from(args: &[String]) -> Result<CliArgs, String> {
             "--net-id" => a.net_id = parse_u16_auto(&next(&mut i)?)?,
             "--node-addr" => a.node_addr = parse_u16_auto(&next(&mut i)?)?,
             "--peer-addr" => a.peer_addr = parse_u16_auto(&next(&mut i)?)?,
-            "--freq-khz" => a.freq_khz = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
+            "--freq-khz" => {
+                a.freq_khz = next(&mut i)?.parse().map_err(|e| format!("{e}"))?;
+                freq_set = true;
+            }
             "--mcs-steps" => steps_opt = Some(parse_mcs_steps(&next(&mut i)?)?),
             "--min-mcs" => min_opt = Some(parse_mcs_token(&next(&mut i)?)?.as_u8()),
             "--max-mcs" => max_opt = Some(parse_mcs_token(&next(&mut i)?)?.as_u8()),
@@ -543,7 +447,10 @@ fn parse_args_from(args: &[String]) -> Result<CliArgs, String> {
             "--tx-burst-max" => {
                 a.tx_burst_max = next(&mut i)?.parse().map_err(|e| format!("{e}"))?;
             }
-            "--csa-home-ch" => a.csa_home_ch = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
+            "--csa-home-ch" => {
+                a.csa_home_ch = next(&mut i)?.parse().map_err(|e| format!("{e}"))?;
+                csa_set = true;
+            }
             "--epoch" => a.initial_epoch = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
             "--no-hw-crypto" => a.hw_crypto = false,
             "--key" => {
@@ -576,6 +483,10 @@ fn parse_args_from(args: &[String]) -> Result<CliArgs, String> {
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
+    }
+
+    if freq_set && !csa_set {
+        a.csa_home_ch = 0xFF;
     }
 
     if let Some(mask) = steps_opt {
@@ -1240,11 +1151,31 @@ mod tests {
     fn cli_mcs_steps_and_range_validation() {
         let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
 
-        // Default mask skips uncoded MSK-4M: 2,3,5,6,7.
+        // Default mask skips uncoded MSK-4M: 2,3,5,6,7; default CSA home channel is 75.
         let def = parse_args_from(&s(&["--port", "/dev/ttyACM0"])).expect("default");
         assert_eq!(def.mcs_mask, Mcs::MASK_PACKET_DEFAULT);
         assert_eq!(def.initial_mcs, 2);
+        assert_eq!(def.csa_home_ch, 75);
         assert_eq!(format_mcs_mask(def.mcs_mask), "2,3,5,6,7");
+
+        // Explicit --freq-khz without --csa-home-ch switches to fixed-frequency mode (0xFF);
+        // supplying both keeps the explicit CSA home channel.
+        let fixed_freq = parse_args_from(&s(&["--port", "/dev/ttyACM0", "--freq-khz", "2480000"]))
+            .expect("freq-khz alone");
+        assert_eq!(fixed_freq.freq_khz, 2_480_000);
+        assert_eq!(fixed_freq.csa_home_ch, 0xFF);
+
+        let freq_and_csa = parse_args_from(&s(&[
+            "--port",
+            "/dev/ttyACM0",
+            "--freq-khz",
+            "2480000",
+            "--csa-home-ch",
+            "80",
+        ]))
+        .expect("freq-khz + csa-home-ch");
+        assert_eq!(freq_and_csa.freq_khz, 2_480_000);
+        assert_eq!(freq_and_csa.csa_home_ch, 80);
 
         // Explicit low-latency MSK ladder (2,3,4).
         let msk = parse_args_from(&s(&["--port", "/dev/ttyACM0", "--mcs-steps", "2,3,4"]))

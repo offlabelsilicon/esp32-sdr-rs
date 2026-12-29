@@ -37,6 +37,8 @@ use esp_hal::usb::usb_serial_jtag::{Config as UsbConfig, UsbSerialJtag};
 #[cfg(feature = "bridge-usb-ncm")]
 use esp32_sdr_fw::boot::INSECURE_EXAMPLE_AES128_KEY;
 use esp32_sdr_fw::boot::{BootConfig, init_app};
+#[cfg(feature = "bridge-usb-ncm")]
+use esp32_sdr_fw::hal::esp32s3::uart_rx::uart0_tx_try_write;
 #[cfg(not(any(
     feature = "bridge-usb-jtag",
     feature = "bridge-usb-otg",
@@ -63,6 +65,7 @@ use sdr_bridge::modem::{ModemConfig, ModemErrCode, ModemStatus, ModemTelemetry};
 #[cfg(feature = "bridge-usb-ncm")]
 use sdr_bridge::ncm::{
     ETH_HDR_LEN, EthL3Action, EthL3Shim, NCM_ETH_MAX_SEGMENT, Ntb16Builder, Ntb16Decoder,
+    PureTcpAck, parse_pure_tcp_ack,
 };
 use sdr_core::dsp::BurstGateConfig;
 #[cfg(feature = "bridge-usb-ncm")]
@@ -271,9 +274,11 @@ static SESSION_CELL: ConstStaticCell<LinkSession<MAX_WIRE, TX_SLOTS>> =
     ConstStaticCell::new(LinkSession::new(LinkSessionConfig::dual_core_adaptive(
         0x1337, 0x0012, 0x0000, 1,
     )));
-/// Core 1 static stack (`10,240 B`; live canary high-water measured at `6,972 B` across
+/// Core 1 static stack (`10,240 B`; live canary high-water marks measured across
 /// `MSK-1M-FEC` Viterbi + `MSK-4M` ASM LPF3 + PIE `OFDM-64QAM`/`16QAM`/`QPSK` + Chase-HARQ +
-/// HW `AES-128-CCM` + SACK TX, leaving `3,268 B` / `32%` headroom above the measured peak).
+/// HW `AES-128-CCM` + SACK TX: `6,972 B` on UART, `7,052 B` on `bridge-usb-otg`, and
+/// `7,196 B` on `bridge-usb-ncm` with `Priority::max()` DWC2 `otg_fs_device_interrupt` bound
+/// on Core 1 — leaving `3,044 B` / `29.7%` headroom above the highest measured peak).
 static CORE1_STACK: ConstStaticCell<Stack<10_240>> = ConstStaticCell::new(Stack::new());
 
 static CCA_BUSY: AtomicBool = AtomicBool::new(false);
@@ -399,8 +404,8 @@ impl HostIoState {
         dev_cons: &mut SpscConsumer<'_, DevEvent, 4>,
     ) {
         serial.poll_bus();
-        // 1. Drain up to 128 incoming bytes non-blocking from UART0 / USB-JTAG / USB-OTG.
-        for _ in 0..128 {
+        // 1. Drain up to 256 incoming bytes non-blocking from UART0 / USB-JTAG / USB-OTG.
+        for _ in 0..256 {
             let Some(b) = serial.try_read_byte() else {
                 break;
             };
@@ -506,6 +511,48 @@ struct NcmHostIo {
     local_reply_len: usize,
     eth_scratch: [u8; 1_300 + ETH_HDR_LEN],
     sar_frag_buf: [u8; MAX_WIRE],
+    pending_ack: [u8; 80],
+    pending_ack_len: usize,
+    pending_ack_meta: Option<PureTcpAck>,
+    last_log_ms: u32,
+}
+
+#[cfg(feature = "bridge-usb-ncm")]
+fn push_bytes(buf: &mut [u8], pos: &mut usize, s: &[u8]) {
+    let take = s.len().min(buf.len().saturating_sub(*pos));
+    buf[*pos..*pos + take].copy_from_slice(&s[..take]);
+    *pos += take;
+}
+
+#[cfg(feature = "bridge-usb-ncm")]
+fn push_u32(buf: &mut [u8], pos: &mut usize, mut v: u32) {
+    let mut tmp = [0u8; 10];
+    let mut n = 0usize;
+    loop {
+        tmp[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    while n > 0 {
+        n -= 1;
+        if *pos < buf.len() {
+            buf[*pos] = tmp[n];
+            *pos += 1;
+        }
+    }
+}
+
+#[cfg(feature = "bridge-usb-ncm")]
+fn push_i8(buf: &mut [u8], pos: &mut usize, v: i8) {
+    if v < 0 {
+        push_bytes(buf, pos, b"-");
+        push_u32(buf, pos, u32::from(v.unsigned_abs()));
+    } else {
+        push_u32(buf, pos, v as u32);
+    }
 }
 
 #[cfg(feature = "bridge-usb-ncm")]
@@ -523,11 +570,93 @@ impl NcmHostIo {
             local_reply_len: 0,
             eth_scratch: [0; 1_300 + ETH_HDR_LEN],
             sar_frag_buf: [0; MAX_WIRE],
+            pending_ack: [0; 80],
+            pending_ack_len: 0,
+            pending_ack_meta: None,
+            last_log_ms: 0,
         }
     }
 
-    fn flush_tx_ip(&mut self, host_prod: &mut SpscProducer<'_, HostCmd, 8>) {
-        while self.tx_ip_off < self.tx_ip_len && host_prod.has_space() {
+    fn maybe_log_telemetry(&mut self, t: &ModemTelemetry, now_ms: u32) {
+        if now_ms.wrapping_sub(self.last_log_ms) < 2_000 {
+            return;
+        }
+        self.last_log_ms = now_ms;
+        let mut line = [0u8; 128];
+        let mut pos = 0usize;
+        push_bytes(&mut line, &mut pos, b"[ncm] ");
+        push_bytes(
+            &mut line,
+            &mut pos,
+            Mcs::from_u8(t.current_mcs).name().as_bytes(),
+        );
+        push_bytes(&mut line, &mut pos, b" snr=");
+        push_i8(&mut line, &mut pos, t.local_snr_db);
+        push_bytes(&mut line, &mut pos, b"/");
+        push_i8(&mut line, &mut pos, t.peer_snr_db);
+        push_bytes(&mut line, &mut pos, b" tx=");
+        push_u32(&mut line, &mut pos, t.tx_ok);
+        push_bytes(&mut line, &mut pos, b" retx=");
+        push_u32(&mut line, &mut pos, t.tx_retries);
+        push_bytes(&mut line, &mut pos, b" fail=");
+        push_u32(&mut line, &mut pos, t.tx_fail);
+        push_bytes(&mut line, &mut pos, b" rx=");
+        push_u32(&mut line, &mut pos, t.rx_ok);
+        push_bytes(&mut line, &mut pos, b" csma=");
+        push_u32(&mut line, &mut pos, t.csma_defers);
+        push_bytes(&mut line, &mut pos, b" ovr=");
+        push_u32(&mut line, &mut pos, t.rx_overruns);
+        push_bytes(&mut line, &mut pos, b" qd=");
+        push_u32(&mut line, &mut pos, t.rx_ring_drops);
+        push_bytes(&mut line, &mut pos, b" dr=");
+        push_u32(&mut line, &mut pos, t.serial_rx_drops);
+        push_bytes(&mut line, &mut pos, b"\r\n");
+        let _ = uart0_tx_try_write(&line[..pos]);
+    }
+
+    fn flush_pending_ack(&mut self, host_prod: &mut SpscProducer<'_, HostCmd, 8>) -> bool {
+        if self.pending_ack_len == 0 {
+            return true;
+        }
+        let max_pay =
+            (ACTIVE_MAX_PAYLOAD.load(Ordering::Relaxed) as usize).clamp(SAR_HDR_LEN + 8, MAX_WIRE);
+        let len = self.pending_ack_len;
+        if len + SAR_HDR_LEN <= max_pay && host_prod.has_space() {
+            self.tx_msg_id = self.tx_msg_id.wrapping_add(1);
+            let hdr = SarHeader {
+                msg_id: self.tx_msg_id,
+                offset: 0,
+                total_len: len as u16,
+            };
+            hdr.encode_into(&mut self.sar_frag_buf);
+            self.sar_frag_buf[SAR_HDR_LEN..SAR_HDR_LEN + len]
+                .copy_from_slice(&self.pending_ack[..len]);
+            if push_host_cmd(
+                host_prod,
+                HostCmdKind::TxFrame,
+                &self.sar_frag_buf[..SAR_HDR_LEN + len],
+            ) {
+                self.pending_ack_len = 0;
+                self.pending_ack_meta = None;
+                return true;
+            }
+            return false;
+        }
+        if self.tx_ip_len == 0 {
+            self.tx_ip_buf[..len].copy_from_slice(&self.pending_ack[..len]);
+            self.tx_ip_len = len;
+            self.tx_ip_off = 0;
+            self.tx_msg_id = self.tx_msg_id.wrapping_add(1);
+            self.pending_ack_len = 0;
+            self.pending_ack_meta = None;
+            self.flush_tx_ip_one(host_prod);
+            return self.tx_ip_len == 0;
+        }
+        false
+    }
+
+    fn flush_tx_ip_one(&mut self, host_prod: &mut SpscProducer<'_, HostCmd, 8>) {
+        if self.tx_ip_off < self.tx_ip_len && host_prod.has_space() {
             let max_pay = (ACTIVE_MAX_PAYLOAD.load(Ordering::Relaxed) as usize)
                 .clamp(SAR_HDR_LEN + 8, MAX_WIRE);
             let max_chunk = max_pay - SAR_HDR_LEN;
@@ -546,8 +675,6 @@ impl NcmHostIo {
                 &self.sar_frag_buf[..SAR_HDR_LEN + take],
             ) {
                 self.tx_ip_off += take;
-            } else {
-                break;
             }
         }
         if self.tx_ip_off >= self.tx_ip_len {
@@ -560,6 +687,7 @@ impl NcmHostIo {
         &mut self,
         ncm: &mut UsbNcmDevice<'_>,
         host_prod: &mut SpscProducer<'_, HostCmd, 8>,
+        tx_busy: bool,
     ) {
         if self.tx_ip_len != 0 || self.local_reply_len != 0 {
             return;
@@ -577,6 +705,32 @@ impl NcmHostIo {
                     idx += 1;
                     match self.shim.handle_tx_eth(eth, &mut self.local_reply) {
                         EthL3Action::ForwardIp(ip) if ip.len() <= self.tx_ip_buf.len() => {
+                            // Coalesce strictly advancing pure TCP ACKs while the RF link is
+                            // busy (preserving chronological TSval order: any non-superseding
+                            // packet flushes the held ACK first).
+                            if ip.len() <= self.pending_ack.len()
+                                && let Some(meta) = parse_pure_tcp_ack(ip)
+                            {
+                                if let Some(prev) = self.pending_ack_meta
+                                    && meta.supersedes(prev)
+                                {
+                                    self.pending_ack[..ip.len()].copy_from_slice(ip);
+                                    self.pending_ack_len = ip.len();
+                                    self.pending_ack_meta = Some(meta);
+                                    continue;
+                                }
+                                if tx_busy && self.pending_ack_len == 0 {
+                                    self.pending_ack[..ip.len()].copy_from_slice(ip);
+                                    self.pending_ack_len = ip.len();
+                                    self.pending_ack_meta = Some(meta);
+                                    continue;
+                                }
+                            }
+                            if self.pending_ack_len > 0 && !self.flush_pending_ack(host_prod) {
+                                self.rx_ntb_dg_skip = idx - 1;
+                                paused = true;
+                                break;
+                            }
                             let max_pay = (ACTIVE_MAX_PAYLOAD.load(Ordering::Relaxed) as usize)
                                 .clamp(SAR_HDR_LEN + 8, MAX_WIRE);
                             self.tx_msg_id = self.tx_msg_id.wrapping_add(1);
@@ -600,7 +754,7 @@ impl NcmHostIo {
                             self.tx_ip_buf[..ip.len()].copy_from_slice(ip);
                             self.tx_ip_len = ip.len();
                             self.tx_ip_off = 0;
-                            self.flush_tx_ip(host_prod);
+                            self.flush_tx_ip_one(host_prod);
                             if self.tx_ip_len > 0 {
                                 self.rx_ntb_dg_skip = idx;
                                 paused = true;
@@ -651,8 +805,9 @@ impl NcmHostIo {
             // Keep >= 16 datagram slots free before popping another `dev_cons` frame so a
             // full 15-packet `SAR_BATCH` from an `sdr-tun` peer can never overflow the NTB.
             while builder.remaining_slots() >= 16 && builder.can_fit(NCM_ETH_MAX_SEGMENT as usize) {
-                let popped = dev_cons.try_consume(|ev| {
-                    if let DevEventKind::RxFrame { .. } = ev.kind {
+                let popped = dev_cons.try_consume(|ev| match &ev.kind {
+                    DevEventKind::Telemetry(t) => self.maybe_log_telemetry(t, now_ms),
+                    DevEventKind::RxFrame { .. } => {
                         let pay = &ev.data[..usize::from(ev.len)];
                         if is_sar_batch(pay) {
                             decode_sar_batch(pay, |ip| {
@@ -681,6 +836,7 @@ impl NcmHostIo {
                             }
                         }
                     }
+                    DevEventKind::ConfigAck(_) | DevEventKind::Error(_) => {}
                 });
                 if !popped {
                     break;
@@ -699,12 +855,18 @@ impl NcmHostIo {
         host_prod: &mut SpscProducer<'_, HostCmd, 8>,
         dev_cons: &mut SpscConsumer<'_, DevEvent, 4>,
         now_ms: u32,
+        tx_busy: bool,
     ) {
-        ncm.poll();
+        ncm.poll(now_ms);
         ncm.set_link_speed_bps(ACTIVE_LINK_BPS.load(Ordering::Relaxed));
         OTG_RX_DROPS.store(ncm.rx_drops(), Ordering::Relaxed);
-        self.flush_tx_ip(host_prod);
-        self.pump_rx_ntb(ncm, host_prod);
+        while self.tx_ip_len > 0 && host_prod.has_space() {
+            self.flush_tx_ip_one(host_prod);
+        }
+        self.pump_rx_ntb(ncm, host_prod, tx_busy);
+        if !tx_busy && self.tx_ip_len == 0 && self.pending_ack_len > 0 {
+            let _ = self.flush_pending_ack(host_prod);
+        }
         self.pump_tx_ntb(ncm, dev_cons, now_ms);
     }
 }
@@ -903,16 +1065,13 @@ fn main() -> ! {
         }
     };
     #[cfg(feature = "bridge-usb-otg")]
-    let mut serial = {
+    let unstarted_otg = {
         let _ = ctx.uart;
         let ep_buf = USB_OTG_EP_BUF.take();
-        let otg = USB_OTG_CELL.init(UsbOtgSerial::new(
-            ctx.usb_fs, ctx.gpio20, ctx.gpio19, ep_buf,
-        ));
-        HostSerial { otg }
+        UsbOtgSerial::init_unstarted(&USB_OTG_CELL, ctx.usb_fs, ctx.gpio20, ctx.gpio19, ep_buf)
     };
     #[cfg(feature = "bridge-usb-ncm")]
-    let (ncm, ncm_shim, ncm_boot_cfg) = {
+    let (unstarted_ncm, ncm_shim, ncm_boot_cfg) = {
         let _ = ctx.uart;
         let base_mac_slice = esp_hal::efuse::base_mac_address();
         let raw = base_mac_slice.as_bytes();
@@ -925,9 +1084,14 @@ fn main() -> ! {
             raw_addr
         };
         let ep_buf = USB_NCM_EP_BUF.take();
-        let dev = USB_NCM_CELL.init(UsbNcmDevice::new(
-            ctx.usb_fs, ctx.gpio20, ctx.gpio19, ep_buf, &shim,
-        ));
+        let dev = UsbNcmDevice::init_unstarted(
+            &USB_NCM_CELL,
+            ctx.usb_fs,
+            ctx.gpio20,
+            ctx.gpio19,
+            ep_buf,
+            &shim,
+        );
         // Seed a fresh 31-bit TRNG epoch per boot (`1..=0x7FFF_FFFF`, leaving 2^31 rollover
         // epochs before `u32::MAX`) so standalone CDC-NCM never reuses AES-128-CCM nonces
         // across board power cycles (test key only; provision a unique PSK in production).
@@ -940,13 +1104,13 @@ fn main() -> ! {
             mcs_mask: Mcs::MASK_PACKET_DEFAULT,
             initial_mcs: Mcs::Msk1mFec.as_u8(),
             ack_mode: 4,
-            max_retries: 4,
+            max_retries: 3,
             up_streak: 4,
-            rx_gain: sdr_core::DEFAULT_RX_GAIN_PCT,
-            msk_tx_amp: 184,
+            rx_gain: 60,
+            msk_tx_amp: 192,
             ofdm_tx_amp: 340,
-            max_airtime_us: 800,
-            tx_burst_max: 4,
+            max_airtime_us: 1_600,
+            tx_burst_max: 8,
             csa_home_ch: 0xFF,
             initial_epoch: boot_epoch,
             key_present: 1,
@@ -974,9 +1138,26 @@ fn main() -> ! {
         let _ = push_host_cmd(&mut host_prod, HostCmdKind::Configure(ncm_boot_cfg), &[]);
     }
 
+    #[cfg(feature = "bridge-usb-otg")]
+    let c1_host_io = HOST_IO_CELL.take();
+    #[cfg(feature = "bridge-usb-ncm")]
+    let c1_ncm_io = {
+        let io = NCM_IO_CELL.take();
+        io.shim = ncm_shim;
+        io
+    };
+
+    let core1_stack = CORE1_STACK.take();
+
     let mut cpu = CpuControl::new(ctx.cpu_ctrl);
     let _guard = cpu
-        .start_app_core(CORE1_STACK.take(), move || {
+        .start_app_core(core1_stack, move || {
+            #[cfg(feature = "bridge-usb-otg")]
+            let mut c1_serial = HostSerial {
+                otg: unstarted_otg.into_device(),
+            };
+            #[cfg(feature = "bridge-usb-ncm")]
+            let c1_ncm = unstarted_ncm.into_device();
             let modem_scratch = MODEM_SCRATCH.take();
             let session = SESSION_CELL.take();
             let ofdm_modem: OfdmModem<OFDM_VIT_BITS, OFDM_HARQ_BITS, MAX_WIRE> = OfdmModem;
@@ -994,7 +1175,19 @@ fn main() -> ! {
             let mut wire_buf = [0u8; MAX_WIRE];
 
             loop {
-                // 1. Drain host commands from Core 0 in place (zero stack copy).
+                // 0. Service native USB-OTG / CDC-NCM directly on Core 1 (zero Core 0 DMA stall).
+                #[cfg(feature = "bridge-usb-otg")]
+                c1_host_io.pump(&mut c1_serial, &mut host_prod, &mut dev_cons);
+                #[cfg(feature = "bridge-usb-ncm")]
+                c1_ncm_io.pump(
+                    c1_ncm,
+                    &mut host_prod,
+                    &mut dev_cons,
+                    t_boot.elapsed().as_millis() as u32,
+                    session.tx_credits() < TX_SLOTS || awaiting_tx_done,
+                );
+
+                // 1. Drain host commands in place (zero stack copy).
                 // Under `bridge-usb-ncm`, pause draining once `LinkSession`'s TX queue is full
                 // so `HOST_TO_C1` backs up into `NcmHostIo` and leaves `EP2 OUT` unarmed
                 // (hardware DWC2 USB NAK backpressure directly into the host OS qdisc).
@@ -1180,6 +1373,12 @@ fn main() -> ! {
                     }
                 });
 
+                // Keep USB endpoints serviced immediately after a multi-ms OFDM demod.
+                #[cfg(feature = "bridge-usb-otg")]
+                c1_serial.poll_bus();
+                #[cfg(feature = "bridge-usb-ncm")]
+                c1_ncm.poll(t_boot.elapsed().as_millis() as u32);
+
                 // 3. Complete physical TX timing handoff, then poll LinkSession MAC actions.
                 // When `more_in_burst` was true, Core 1 pipelines the next burst frame into
                 // slot 2 of `C1_TO_RADIO` while Core 0 is still transmitting frame 0; only the
@@ -1261,7 +1460,19 @@ fn main() -> ! {
                         },
                         Ordering::Relaxed,
                     );
-                    let _ = (&mut last_credits, &mut last_tel_at);
+                    let _ = &mut last_credits;
+                    if last_tel_at.elapsed() >= Duration::from_secs(2) && dev_prod.has_space() {
+                        let _ = push_dev_event(
+                            &mut dev_prod,
+                            DevEventKind::Telemetry(make_modem_telemetry(
+                                session,
+                                modem_scratch.harq_combines(),
+                                host_tx_accepted,
+                            )),
+                            &[],
+                        );
+                        last_tel_at = Instant::now();
+                    }
                 }
                 #[cfg(not(feature = "bridge-usb-ncm"))]
                 {
@@ -1289,15 +1500,9 @@ fn main() -> ! {
         })
         .expect("start Core 1");
 
-    // Core 0: real-time RF DMA capture + CCA + non-blocking host I/O + PIE TX.
-    #[cfg(not(feature = "bridge-usb-ncm"))]
+    // Core 0: real-time RF DMA capture + CCA + non-blocking UART/JTAG I/O + PIE TX.
+    #[cfg(not(any(feature = "bridge-usb-otg", feature = "bridge-usb-ncm")))]
     let host_io = HOST_IO_CELL.take();
-    #[cfg(feature = "bridge-usb-ncm")]
-    let (ncm_io, t_core0) = {
-        let io = NCM_IO_CELL.take();
-        io.shim = ncm_shim;
-        (io, Instant::now())
-    };
     let mut gate: RingGateState<'_, RX_RING_WORDS, RX_RING_SLOTS, MIN_BURST_WORDS, RX_RING_WORDS> =
         RingGateState::new();
     let mut q_drops = 0u32;
@@ -1318,20 +1523,15 @@ fn main() -> ! {
 
     macro_rules! pump_host {
         () => {{
-            #[cfg(not(feature = "bridge-usb-ncm"))]
+            #[cfg(not(any(feature = "bridge-usb-otg", feature = "bridge-usb-ncm")))]
             host_io.pump(&mut serial, &mut host_prod, &mut dev_cons);
-            #[cfg(feature = "bridge-usb-ncm")]
-            ncm_io.pump(
-                ncm,
-                &mut host_prod,
-                &mut dev_cons,
-                t_core0.elapsed().as_millis() as u32,
-            );
         }};
     }
 
     loop {
-        // 1. Service RF RX + host serial/USB continuously; exit within <= 16 us on TX/Retune.
+        // 1. Service RF RX continuously; exit within <= 16 us on TX/Retune.
+        // Under `bridge-usb-otg` / `bridge-usb-ncm`, all USB I/O + DWC2 IRQ run on Core 1 so
+        // Core 0 stays 100% in IRAM with zero Flash/critical-section DMA overruns.
         ctx.radio.stream_gapless(256, |raw, ovr| {
             let prev_qd = q_drops;
             gate.push_chunk(raw, gate_cfg, &mut burst_prod, &mut q_drops, configured);

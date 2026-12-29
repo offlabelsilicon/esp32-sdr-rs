@@ -619,6 +619,147 @@ pub const fn encode_network_connection(connected: bool, iface: u16) -> [u8; 8] {
     ]
 }
 
+/// Canonical `(version, src_ip, dst_ip, src_port, dst_port)` flow key for an unfragmented
+/// IPv4 or IPv6 TCP packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpFlowKey {
+    /// IP version (`4` or `6`).
+    pub version: u8,
+    /// Source IP (IPv4 in `[0..4]` zero-padded, IPv6 in `[0..16]`).
+    pub src_ip: [u8; 16],
+    /// Destination IP (IPv4 in `[0..4]` zero-padded, IPv6 in `[0..16]`).
+    pub dst_ip: [u8; 16],
+    /// TCP source port.
+    pub src_port: u16,
+    /// TCP destination port.
+    pub dst_port: u16,
+}
+
+/// Extracts the canonical [`TcpFlowKey`] for any unfragmented IPv4 or IPv6 TCP packet.
+#[must_use]
+pub fn tcp_flow_key(ip: &[u8]) -> Option<TcpFlowKey> {
+    let ver = (*ip.first()?) >> 4;
+    let mut src_ip = [0u8; 16];
+    let mut dst_ip = [0u8; 16];
+    let tcp_off = match ver {
+        4 => {
+            if ip.len() < 20 || ip[9] != 6 {
+                return None;
+            }
+            if (u16::from_be_bytes([ip[6], ip[7]]) & 0x3FFF) != 0 {
+                return None;
+            }
+            let ihl = usize::from(ip[0] & 0x0F) * 4;
+            if ihl < 20 || ip.len() < ihl + 20 {
+                return None;
+            }
+            src_ip[..4].copy_from_slice(&ip[12..16]);
+            dst_ip[..4].copy_from_slice(&ip[16..20]);
+            ihl
+        }
+        6 => {
+            if ip.len() < 60 || ip[6] != 6 {
+                return None;
+            }
+            src_ip.copy_from_slice(&ip[8..24]);
+            dst_ip.copy_from_slice(&ip[24..40]);
+            40
+        }
+        _ => return None,
+    };
+    Some(TcpFlowKey {
+        version: ver,
+        src_ip,
+        dst_ip,
+        src_port: u16::from_be_bytes([ip[tcp_off], ip[tcp_off + 1]]),
+        dst_port: u16::from_be_bytes([ip[tcp_off + 2], ip[tcp_off + 3]]),
+    })
+}
+
+/// Parsed metadata for a pure (0-payload, no-SACK, ACK-only) IPv4/IPv6 TCP ACK packet.
+///
+/// Shared by both the host `sdr-tun` scheduler and on-chip `bridge-usb-ncm` TX scheduling to
+/// coalesce strictly advancing pure TCP ACKs on the same flow without dropping DUPACKs,
+/// SACK blocks, window updates, or control flags (`SYN`/`FIN`/`RST`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PureTcpAck {
+    /// Canonical TCP 4-tuple + IP version.
+    pub flow: TcpFlowKey,
+    /// TCP acknowledgement number.
+    pub ack_num: u32,
+    /// Advertised TCP receive window.
+    pub window: u16,
+}
+
+impl PureTcpAck {
+    /// Returns `true` if `self` strictly supersedes `older` on the exact same TCP 4-tuple
+    /// and receive window (RFC-safe pure-ACK coalescing).
+    #[must_use]
+    pub fn supersedes(self, older: Self) -> bool {
+        if self.flow != older.flow || self.window != older.window {
+            return false;
+        }
+        let delta = self.ack_num.wrapping_sub(older.ack_num);
+        delta > 0 && delta < 0x8000_0000
+    }
+}
+
+/// Parses `ip` as a pure ACK-only TCP segment (no payload, no `SYN`/`FIN`/`RST`/`ECE`/`CWR`,
+/// no IPv4 fragmentation, and no TCP SACK options).
+#[must_use]
+pub fn parse_pure_tcp_ack(ip: &[u8]) -> Option<PureTcpAck> {
+    let flow = tcp_flow_key(ip)?;
+    let (tcp_off, ip_total) = match flow.version {
+        4 => {
+            let ihl = usize::from(ip[0] & 0x0F) * 4;
+            let total = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+            if total < ihl + 20 || total > ip.len() {
+                return None;
+            }
+            (ihl, total)
+        }
+        6 => {
+            let pay_len = usize::from(u16::from_be_bytes([ip[4], ip[5]]));
+            let total = 40 + pay_len;
+            if pay_len < 20 || total > ip.len() {
+                return None;
+            }
+            (40, total)
+        }
+        _ => return None,
+    };
+    let tcp = &ip[tcp_off..ip_total];
+    let data_off = usize::from(tcp[12] >> 4) * 4;
+    // Must be a pure zero-payload ACK (flags == 0x10, no SYN/FIN/RST/PSH/URG/ECE/CWR).
+    if data_off < 20 || data_off != tcp.len() || tcp[13] != 0x10 {
+        return None;
+    }
+    // Reject TCP SACK options (kind == 5) so selective-ACK recovery is never coalesced away.
+    let mut opt = &tcp[20..data_off];
+    while !opt.is_empty() {
+        match opt[0] {
+            0 => break,
+            1 => opt = &opt[1..],
+            5 => return None,
+            _ => {
+                if opt.len() < 2 {
+                    return None;
+                }
+                let olen = usize::from(opt[1]);
+                if olen < 2 || olen > opt.len() {
+                    return None;
+                }
+                opt = &opt[olen..];
+            }
+        }
+    }
+    Some(PureTcpAck {
+        flow,
+        ack_num: u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]),
+        window: u16::from_be_bytes([tcp[14], tcp[15]]),
+    })
+}
+
 /// Encodes the 16-byte USB CDC `CONNECTION_SPEED_CHANGE` (`0x2A`) Interrupt IN notification.
 #[must_use]
 pub const fn encode_speed_change(dl_bps: u32, ul_bps: u32, iface: u16) -> [u8; 16] {
@@ -808,5 +949,44 @@ mod tests {
         // DAD NS (`src_ip == ::`) must be ignored so host doesn't see a duplicate address!
         ns[22..38].fill(0);
         assert_eq!(shim.handle_tx_eth(&ns, &mut reply), EthL3Action::Drop);
+    }
+
+    #[test]
+    fn pure_tcp_ack_coalescing_preserves_dupacks_sack_and_fragments() {
+        let mk_ack = |ack: u32, win: u16, flags: u8, frag: u16, sack: bool| -> [u8; 64] {
+            let mut p = [0u8; 64];
+            let tcp_len = if sack { 32 } else { 20 };
+            let total = 20 + tcp_len;
+            p[0] = 0x45;
+            p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+            p[6..8].copy_from_slice(&frag.to_be_bytes());
+            p[9] = 6;
+            p[12..16].copy_from_slice(&[10, 77, 0, 2]);
+            p[16..20].copy_from_slice(&[10, 77, 0, 1]);
+            p[20..22].copy_from_slice(&5201u16.to_be_bytes());
+            p[22..24].copy_from_slice(&44444u16.to_be_bytes());
+            p[28..32].copy_from_slice(&ack.to_be_bytes());
+            p[32] = ((tcp_len / 4) as u8) << 4;
+            p[33] = flags;
+            p[34..36].copy_from_slice(&win.to_be_bytes());
+            if sack {
+                p[40] = 1;
+                p[41] = 1;
+                p[42] = 5; // SACK option
+                p[43] = 10;
+            }
+            p
+        };
+
+        let a1 = parse_pure_tcp_ack(&mk_ack(1000, 4096, 0x10, 0, false)[..40]).expect("ack1");
+        let a2 = parse_pure_tcp_ack(&mk_ack(2240, 4096, 0x10, 0, false)[..40]).expect("ack2");
+        let dup = parse_pure_tcp_ack(&mk_ack(2240, 4096, 0x10, 0, false)[..40]).expect("dup");
+        let win_chg = parse_pure_tcp_ack(&mk_ack(3480, 8192, 0x10, 0, false)[..40]).expect("win");
+        assert!(a2.supersedes(a1));
+        assert!(!dup.supersedes(a2));
+        assert!(!win_chg.supersedes(a2));
+        assert!(parse_pure_tcp_ack(&mk_ack(2240, 4096, 0x11, 0, false)[..40]).is_none()); // FIN-ACK
+        assert!(parse_pure_tcp_ack(&mk_ack(2240, 4096, 0x10, 0x2000, false)[..40]).is_none()); // MF frag
+        assert!(parse_pure_tcp_ack(&mk_ack(2240, 4096, 0x10, 0, true)[..52]).is_none()); // SACK
     }
 }
