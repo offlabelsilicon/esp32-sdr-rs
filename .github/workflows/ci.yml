@@ -96,10 +96,12 @@ jobs:
         run: |
           source "$HOME/export-esp.sh"
           cd firmware && cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,ota-dump --bins -- -D warnings
-      - name: Clippy ESP32-S3 (bridge +usb-jtag)
+      - name: Clippy ESP32-S3 (bridge +usb-jtag, RX-only & +tx)
         run: |
           source "$HOME/export-esp.sh"
-          cd firmware && cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,bridge-usb-jtag --bin bridge -- -D warnings
+          cd firmware
+          cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,bridge-usb-jtag --bin bridge -- -D warnings
+          cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-jtag --bin bridge -- -D warnings
       - name: Clippy ESP32-S3 (link_modem +usb-jtag / +usb-otg / +usb-ncm)
         run: |
           source "$HOME/export-esp.sh"
@@ -122,7 +124,8 @@ jobs:
           cargo +esp build --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-ncm --bin wifi_ncm --bin ble_ncm --bin link_modem
           cargo +esp build --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,bridge-usb-otg --bin otg_sdr
           cargo +esp build --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-otg --bin wifi_monitor
-          for BIN in wifi_ncm ble_ncm link_modem wifi_monitor otg_sdr; do
+          cargo +esp build --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx --bin multich_rx
+          for BIN in wifi_ncm ble_ncm link_modem wifi_monitor otg_sdr multich_rx; do
             ELF="target/xtensa-esp32s3-none-elf/release/$BIN"
             BSS=$(xtensa-esp32s3-elf-nm "$ELF" | awk '$3=="_bss_end"{print $1}')
             FREE=$((0x3fcb0000 - 0x$BSS))
