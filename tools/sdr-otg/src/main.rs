@@ -483,7 +483,7 @@ fn run_burst(args: &[String]) -> Result<(), String> {
     let n_samp = iq.len() / 2;
     let mut sum_p = 0.0f64;
     let mut peak_abs = 0i32;
-    for pair in iq.chunks_exact(2) {
+    for pair in iq.as_chunks::<2>().0 {
         let re = i32::from(pair[0] as i8);
         let im = i32::from(pair[1] as i8);
         sum_p += f64::from(re * re + im * im);

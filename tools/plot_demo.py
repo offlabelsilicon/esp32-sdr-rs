@@ -3,7 +3,7 @@
 
 Reads real waveform/constellation/spectrum/CIR arrays exported by `cargo xtask demo`
 (`target/demo_data.json`) alongside verified silicon benchmark tables and renders
-eight publication-grade 300 DPI PNG figures in `docs/plots/`:
+nine publication-grade 300 DPI PNG figures in `docs/plots/`:
 
   1. `waveforms_4panel.png`  — 2x2 real-crate signal gallery (OFDM 64-QAM, CSS SF10,
                                4-protocol FDM, Zadoff-Chu ZC-256 Radar CIR)
@@ -11,9 +11,10 @@ eight publication-grade 300 DPI PNG figures in `docs/plots/`:
   3. `rf_envelope.png`       — Link goodput vs. SNR envelope & before/after RTT ladder
   4. `fec_css_waterfalls.png`— K=7 Viterbi BER & CSS SF8/9/10 AWGN waterfalls
   5. `rf_tuning_map.png`     — RF synthesizer LO coverage & 2.4 GHz ISM band map
-  6. `sram_dma_map.png`      — ESP32-S3 DRAM/DMA bank map & before/after .bss headroom
+  6. `sram_dma_map.png`      — ESP32-S3 DRAM/DMA bank map & all 25 S3 ELF .bss headroom
   7. `ota_before_after.png`  — Head-to-head live silicon before vs. after comparison
   8. `sdr_link_adaptive.png` — sdr-link negotiated MCS/CSA trajectory & SACK goodput
+  9. `nic_benchmarks.png`    — Bare-metal MAC/LL driverless NIC goodput & RTT (wifi_ncm & ble_ncm)
 
 Usage:
   cargo xtask demo --plot
@@ -706,8 +707,8 @@ def plot_rf_envelope(data: dict[str, Any], out_path: Path) -> None:
     add_badge(
         ax1,
         "Live 2x ESP32-S3 OTA (current):\n"
-        "MSK-4M 360-410k (pk 463k) | 64Q 345-394k\n"
-        "16Q 296-337k (99.5-100%) | SF10 -17.2 dB",
+        "MSK-4M up to 636k | 64Q up to 444k\n"
+        "SAR NIC 359-389k | SF10 -17.2 dB",
         x=0.98,
         y=0.035,
         ha="right",
@@ -1064,8 +1065,8 @@ def plot_rf_tuning_map(out_path: Path) -> None:
     fig, (ax1, ax2) = plt.subplots(
         2,
         1,
-        figsize=(11.2, 5.2),
-        gridspec_kw={"height_ratios": [1.35, 1.0]},
+        figsize=(11.2, 5.8),
+        gridspec_kw={"height_ratios": [1.15, 1.3]},
     )
     fig.suptitle(
         "RF Synthesizer Coverage, Wideband Filter Span, and Verified Band Map",
@@ -1180,18 +1181,32 @@ def plot_rf_tuning_map(out_path: Path) -> None:
     ax2.axvspan(2406.0, 2476.0, color="#FEF2F2", alpha=0.55, zorder=0)
     ax2.text(
         2441.0,
-        2.82,
+        4.75,
         "Single-shot 80 MS/s RTSA window (LO = 2,441 MHz, 0 PLL hops)",
         ha="center",
         va="center",
-        fontsize=7.6,
+        fontsize=7.4,
         color=CORAL,
         style="italic",
     )
 
     ism_bands = [
-        (1.65, 2402.0, 2480.0, NAVY, "sdr-link MCS 0-7 + CSA / CC2510 (250k-10M) / ESB 1M"),
-        (0.85, 2405.0, 2480.0, TEAL, "IEEE 802.15.4 Zigbee / Thread (ch 11-26, 250 kbps DSSS)"),
+        (
+            3.05,
+            2412.0,
+            2472.0,
+            "#1D4ED8",
+            "Bare-metal 802.11g/n MAC (wifi_ncm / wifi_monitor, ch 1-13)",
+        ),
+        (
+            2.30,
+            2404.0,
+            2478.0,
+            "#7C3AED",
+            "Bare-metal RW-BLE 37-ch CSA #2 (ble_ncm: 1M / 2M / Coded S2 / S8)",
+        ),
+        (1.55, 2402.0, 2480.0, NAVY, "sdr-link MCS 0-7 + CSA / CC2510 (250k-10M) / ESB 1M"),
+        (0.80, 2405.0, 2480.0, TEAL, "IEEE 802.15.4 Zigbee / Thread (ch 11-26, 250 kbps DSSS)"),
         (0.05, 2470.0, 2480.0, AMBER, "Zero-hop 4-Proto FDM @ 2,475 MHz"),
     ]
     for y_pos, f0, f1, col, txt in ism_bands:
@@ -1199,9 +1214,9 @@ def plot_rf_tuning_map(out_path: Path) -> None:
             y_pos,
             f1 - f0,
             left=f0,
-            height=0.48,
+            height=0.52,
             color=col,
-            alpha=0.86,
+            alpha=0.88,
             edgecolor="#FFFFFF",
             linewidth=0.7,
             zorder=3,
@@ -1213,7 +1228,7 @@ def plot_rf_tuning_map(out_path: Path) -> None:
                 txt,
                 ha="center",
                 va="center",
-                fontsize=7.9,
+                fontsize=7.3,
                 fontweight="bold",
                 color="#FFFFFF",
                 zorder=5,
@@ -1225,7 +1240,7 @@ def plot_rf_tuning_map(out_path: Path) -> None:
                 txt,
                 ha="right",
                 va="center",
-                fontsize=7.9,
+                fontsize=7.4,
                 fontweight="bold",
                 color=AMBER,
                 zorder=5,
@@ -1233,18 +1248,18 @@ def plot_rf_tuning_map(out_path: Path) -> None:
 
     # Pin BLE Advertising channels 37, 38, 39 as crisp vertical markers.
     for ch_f, ch_lbl in [(2402.0, "BLE ch37"), (2426.0, "BLE ch38"), (2480.0, "BLE ch39")]:
-        ax2.axvline(ch_f, color=CORAL, linewidth=1.1, linestyle="--", alpha=0.8, zorder=4)
+        ax2.axvline(ch_f, color=CORAL, linewidth=1.0, linestyle="--", alpha=0.75, zorder=4)
         ax2.text(
             ch_f,
-            2.15,
+            3.56,
             ch_lbl,
             ha="center",
             va="bottom",
-            fontsize=7.4,
+            fontsize=7.2,
             fontweight="bold",
             color=CORAL,
             bbox={
-                "boxstyle": "round,pad=0.18",
+                "boxstyle": "round,pad=0.16",
                 "facecolor": "#FFFFFF",
                 "edgecolor": "#FECACA",
                 "linewidth": 0.6,
@@ -1252,7 +1267,7 @@ def plot_rf_tuning_map(out_path: Path) -> None:
         )
 
     ax2.set_xlim(2396.0, 2488.0)
-    ax2.set_ylim(-0.4, 3.12)
+    ax2.set_ylim(-0.4, 5.15)
     ax2.set_yticks([])
     ax2.set_xlabel("2.4 GHz ISM Band Detail (MHz)")
     add_panel_title(ax2, "b", "Verified 2.4 GHz ISM Protocol Footprint (All Live OTA on ESP32-S3)")
@@ -1263,17 +1278,17 @@ def plot_rf_tuning_map(out_path: Path) -> None:
 
 
 def plot_sram_dma_map(out_path: Path) -> None:
-    """Render Figure 6: ESP32-S3 DRAM/DMA bank map & post-refactor ELF .bss headroom."""
+    """Render Figure 6: ESP32-S3 DRAM/DMA bank map & all 25 release LTO ELF .bss headroom."""
     fig, (ax_mem, ax_bss) = plt.subplots(
         1,
         2,
-        figsize=(11.4, 6.2),
-        gridspec_kw={"width_ratios": [1.0, 2.15]},
+        figsize=(11.6, 7.2),
+        gridspec_kw={"width_ratios": [1.0, 2.2]},
     )
     fig.suptitle(
         "ESP32-S3 Internal SRAM Architecture & Release ELF .bss Headroom",
         x=0.04,
-        y=0.975,
+        y=0.978,
         ha="left",
         fontsize=12.4,
         fontweight="bold",
@@ -1281,11 +1296,11 @@ def plot_sram_dma_map(out_path: Path) -> None:
     )
     fig.text(
         0.04,
-        0.932,
-        "Verified via xtensa-esp32s3-elf-nm on all 20 release LTO ELFs "
-        "(cargo xtask build all --tx) — 0 software AES symbols linked",
+        0.942,
+        "Verified via xtensa-esp32s3-elf-nm on all 25 ESP32-S3 release LTO ELFs "
+        "(incl. wifi_ncm, ble_ncm, link_modem, wifi_monitor, otg_sdr) — 0 software AES symbols",
         ha="left",
-        fontsize=8.5,
+        fontsize=8.3,
         color=MUTED,
     )
 
@@ -1378,43 +1393,52 @@ def plot_sram_dma_map(out_path: Path) -> None:
     )
     add_panel_title(ax_mem, "a", "ESP32-S3 DRAM & IQ DMA Map")
 
-    # --- Panel b: Before (ea9a2e0) vs. After Static .bss Usage Across All 20 S3 ELFs ---
+    # --- Panel b: Static .bss Usage Across All 25 ESP32-S3 Release LTO ELFs ---
     style_axes(ax_bss)
     # Exact values from docs/BENCHMARKS.md Section 7 (BANK0 = 0x3FCB_0000,
     # DRAM static base = 0x3FC8_8000 -> total budget below BANK0 = 160 KiB = 163,840 B).
-    # Tuple: (binary, current_free_bytes, baseline_ea9a2e0_free_bytes)
+    # Tuple: (binary, current_free_bytes, baseline_ea9a2e0_free_bytes_or_None_for_new)
     bank0_budget_kib = 160.0
-    elf_headroom_b = [
-        ("multich_rx", 2_274, 3_330),
-        ("ofdm_turbo_tx", 3_518, 462),
-        ("ofdm_turbo_rx", 3_922, 898),
-        ("bridge", 12_542, 13_678),
-        ("link_node", 14_526, 1_982),
-        ("link_peer", 14_622, 2_062),
-        ("cc2510_rx", 18_642, 19_714),
-        ("multich_tx", 44_494, 7_778),
-        ("css_deep_rx", 49_454, 2_574),
-        ("ble_sniffer", 76_986, 77_122),
-        ("esb_ptx", 109_958, 109_958),
-        ("esb_prx", 110_058, 110_058),
-        ("scan_rtsa", 114_830, 119_774),
-        ("cc2510_ping / pong", 124_386, 117_086),
-        ("radar_resp", 125_674, 125_706),
-        ("radar_init", 134_178, 134_162),
-        ("cc2510_tx", 138_202, 138_202),
-        ("zigbee_peer", 139_834, 139_970),
-        ("css_deep_tx", 141_438, 141_574),
+    elf_headroom_b: list[tuple[str, int, int | None]] = [
+        ("multich_rx", 582, 3_330),
+        ("link_modem (+ncm)", 3_102, None),
+        ("ofdm_turbo_tx", 8_738, 462),
+        ("ofdm_turbo_rx", 13_498, 898),
+        ("link_node", 16_558, 1_982),
+        ("link_peer", 16_638, 2_062),
+        ("cc2510_rx", 16_838, 19_714),
+        ("bridge", 20_326, 13_678),
+        ("wifi_ncm (+ncm)", 36_498, None),
+        ("multich_tx", 42_702, 7_778),
+        ("ble_ncm (+ncm)", 46_058, None),
+        ("css_deep_rx", 46_966, 2_574),
+        ("wifi_monitor (+otg)", 55_678, None),
+        ("ble_sniffer", 75_170, 77_122),
+        ("otg_sdr (+otg)", 102_686, None),
+        ("esb_ptx", 108_146, 109_958),
+        ("esb_prx", 108_246, 110_058),
+        ("scan_rtsa", 114_182, 119_774),
+        ("cc2510_ping / pong", 122_594, 117_086),
+        ("radar_resp", 123_890, 125_706),
+        ("radar_init", 132_394, 134_162),
+        ("cc2510_tx", 136_410, 138_202),
+        ("zigbee_peer", 138_034, 139_970),
+        ("css_deep_tx", 139_646, 141_574),
     ]
     names = [e[0] for e in elf_headroom_b]
+    is_new = [e[2] is None for e in elf_headroom_b]
     free_kib = np.array([e[1] / 1024.0 for e in elf_headroom_b])
-    base_free_kib = np.array([e[2] / 1024.0 for e in elf_headroom_b])
+    base_free_kib = np.array([(e[1] if e[2] is None else e[2]) / 1024.0 for e in elf_headroom_b])
     used_kib = bank0_budget_kib - free_kib
     base_used_kib = bank0_budget_kib - base_free_kib
     delta_free_kib = free_kib - base_free_kib
     reclaimed_kib = np.maximum(delta_free_kib, 0.0)
     added_kib = np.maximum(-delta_free_kib, 0.0)
     shared_used_kib = np.minimum(used_kib, base_used_kib)
-    colors = [CORAL if f < 5.0 else (AMBER if f < 25.0 else TEAL) for f in free_kib]
+    colors = [
+        NAVY if nw else (CORAL if f < 5.0 else (AMBER if f < 25.0 else TEAL))
+        for f, nw in zip(free_kib, is_new, strict=True)
+    ]
     y = np.arange(len(names))
 
     ax_bss.barh(
@@ -1462,10 +1486,10 @@ def plot_sram_dma_map(out_path: Path) -> None:
         color=CORAL,
     )
 
-    for idx, (u, f, d_free, rec) in enumerate(
-        zip(used_kib, free_kib, delta_free_kib, reclaimed_kib, strict=True)
+    for idx, (u, f, d_free, rec, nw) in enumerate(
+        zip(used_kib, free_kib, delta_free_kib, reclaimed_kib, is_new, strict=True)
     ):
-        delta_str = f" ({d_free:+.1f})" if abs(d_free) >= 1.0 else ""
+        delta_str = " (new)" if nw else (f" ({d_free:+.1f})" if abs(d_free) >= 1.0 else "")
         label = f"+{f:.1f} KiB{delta_str}"
         if u > 105.0:
             ax_bss.text(
@@ -1474,7 +1498,7 @@ def plot_sram_dma_map(out_path: Path) -> None:
                 label,
                 va="center",
                 ha="right",
-                fontsize=7.0,
+                fontsize=6.7,
                 fontfamily="monospace",
                 fontweight="bold",
                 color="#FFFFFF",
@@ -1488,20 +1512,21 @@ def plot_sram_dma_map(out_path: Path) -> None:
                 label,
                 va="center",
                 ha="left",
-                fontsize=7.0,
+                fontsize=6.7,
                 fontfamily="monospace",
-                fontweight="bold" if abs(d_free) >= 1.0 else "normal",
-                color=CORAL if d_free <= -1.0 else INK,
+                fontweight="bold" if (nw or abs(d_free) >= 1.0) else "normal",
+                color=NAVY if nw else (CORAL if d_free <= -1.0 else INK),
                 zorder=6,
             )
 
     ax_bss.set_xlim(0.0, 192.0)
     ax_bss.set_yticks(y)
-    ax_bss.set_yticklabels(names, fontsize=7.9, fontfamily="monospace", color=INK)
+    ax_bss.set_yticklabels(names, fontsize=7.4, fontfamily="monospace", color=INK)
     ax_bss.invert_yaxis()
     ax_bss.set_xlabel("Static SRAM Used Below BANK0 (KiB from 0x3FC8_8000)")
     legend_handles = [
-        patches.Patch(facecolor=TEAL, edgecolor="#FFFFFF", label="Current .bss (After)"),
+        patches.Patch(facecolor=TEAL, edgecolor="#FFFFFF", label="Existing S3 ELF .bss"),
+        patches.Patch(facecolor=NAVY, edgecolor="#FFFFFF", label="New NIC / OTG S3 ELF"),
         patches.Patch(
             facecolor="#CBD5E1",
             edgecolor=SLATE,
@@ -1950,8 +1975,8 @@ def plot_sdr_link_adaptive(data: dict[str, Any], out_path: Path) -> None:
     # --- Panel b: Live ESP32-S3 SACK Pipelining & Dual-Core Goodput ---
     style_axes(ax2)
     rows: list[tuple[str, float, float | None, str, str]] = [
-        ("MSK-4M\n(dual-core SACK)", 385.0, None, "360-410k (pk 463k)", AMBER),
-        ("OFDM-64QAM\n(dual-core SACK+HARQ)", 369.0, 314.0, "345-394k (99-100% ACK)", TEAL),
+        ("MSK-4M\n(dual-core ASM LPF3)", 636.0, 385.0, "up to 636k (SAR 389k)", AMBER),
+        ("OFDM-64QAM\n(dual-core PIE+HARQ)", 444.0, 314.0, "up to 444k (SAR 359k)", TEAL),
         ("OFDM-16QAM\n(dual-core SACK)", 316.0, None, "296-337k (99.5-100%)", TEAL),
         ("OFDM-16QAM\n(single-core SACK)", 88.8, 44.0, "58-125k (2.02x)", NAVY),
         ("OFDM-64QAM\n(single-core SACK)", 86.4, 35.0, "64-116k (2.47x)", NAVY),
@@ -2003,7 +2028,7 @@ def plot_sdr_link_adaptive(data: dict[str, Any], out_path: Path) -> None:
             color=col,
         )
 
-    ax2.set_xlim(0.0, 595.0)
+    ax2.set_xlim(0.0, 920.0)
     ax2.set_yticks(y)
     ax2.set_yticklabels([r[0] for r in rows], fontsize=7.8, color=INK)
     ax2.invert_yaxis()
@@ -2041,8 +2066,148 @@ def plot_sdr_link_adaptive(data: dict[str, Any], out_path: Path) -> None:
     plt.close(fig)
 
 
+def plot_nic_benchmarks(out_path: Path) -> None:
+    """Render Figure 9: Live 2x ESP32-S3 bare-metal MAC/LL CDC-NCM NIC goodput & RTT."""
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.8, 4.7))
+    fig.suptitle(
+        "Bare-Metal MAC/LL Driverless CDC-NCM NICs (HW AES-128-CCM + 4-Msg CMAC SessionAuth)",
+        x=0.04,
+        y=0.975,
+        ha="left",
+        fontsize=11.8,
+        fontweight="bold",
+        color=INK,
+    )
+    fig.text(
+        0.04,
+        0.920,
+        "Measured live on 2x ESP32-S3-N8R2 (wifi_ncm & ble_ncm, zero libnet80211/libpp/esp-wifi, "
+        "MTU 1280, receiver goodput, shared 12 Mbps USB hub TT)",
+        ha="left",
+        fontsize=8.0,
+        color=MUTED,
+    )
+
+    # --- Panel a: Receiver Goodput (kbps, log scale) ---
+    style_axes(ax1)
+    tp_rows: list[tuple[str, float, float, str, str]] = [
+        ("wifi_ncm\n802.11n MCS7 (65M)", 3100.0, 2200.0, "2.14-3.10M TCP / 2.20M UDP", TEAL),
+        ("ble_ncm\nLE 2M (251 B DLE)", 526.0, 478.0, "526k TCP / 478k UDP", NAVY),
+        ("ble_ncm\nCoded S=2 (500k)", 14.1, 24.2, "14.1k TCP / 24.2k UDP", SLATE),
+        ("ble_ncm\nCoded S=8 (125k)", 6.6, 14.2, "6.6k TCP / 14.2k UDP", CORAL),
+    ]
+    y = np.arange(len(tp_rows), dtype=float)
+    h = 0.34
+    for i, (_lbl, tcp_v, udp_v, note, col) in enumerate(tp_rows):
+        ax1.barh(
+            i - h / 2,
+            tcp_v,
+            height=h,
+            color=col,
+            edgecolor="#0F172A",
+            linewidth=0.5,
+            zorder=3,
+            label="TCP rx goodput (iperf3)" if i == 0 else None,
+        )
+        ax1.barh(
+            i + h / 2,
+            udp_v,
+            height=h,
+            color=col,
+            alpha=0.48,
+            edgecolor=col,
+            linewidth=0.7,
+            hatch="///",
+            zorder=3,
+            label="UDP 0%-loss rx goodput (-l 1200)" if i == 0 else None,
+        )
+        anchor = max(tcp_v, udp_v)
+        ax1.text(
+            anchor * 1.13,
+            i,
+            note,
+            va="center",
+            ha="left",
+            fontsize=7.3,
+            fontweight="bold",
+            fontfamily="monospace",
+            color=col,
+        )
+
+    ax1.set_xscale("log")
+    ax1.set_xlim(3.0, 280_000.0)
+    ax1.set_yticks(y)
+    ax1.set_yticklabels([r[0] for r in tp_rows], fontsize=7.8, color=INK)
+    ax1.invert_yaxis()
+    ax1.set_xlabel("Authenticated Receiver Goodput (kbps, log scale)")
+    ax1.legend(
+        loc="lower right",
+        frameon=True,
+        facecolor="#FFFFFF",
+        edgecolor=BADGE_EDGE,
+        fontsize=7.0,
+    )
+    add_panel_title(ax1, "a", "Live Receiver Goodput (HW AES-128-CCM)")
+
+    # --- Panel b: Ping RTT (ms, log scale, 0% loss) ---
+    style_axes(ax2)
+    rtt_rows: list[tuple[str, float, str, str]] = [
+        ("wifi_ncm\n802.11n MCS7 (56 B)", 4.09, "4.09 ms min / 5.17 avg (10/10)", TEAL),
+        ("ble_ncm\nLE 2M (56 B)", 47.8, "47.8 ms min (8/8, 0% loss)", NAVY),
+        ("ble_ncm\nLE 2M (1,200 B)", 88.8, "88.8 ms min (6/6, 0% loss)", NAVY),
+        ("ble_ncm\nCoded S=2 (1,200 B)", 592.8, "592.8 ms min (6/6, 0% loss)", SLATE),
+        ("ble_ncm\nCoded S=8 (1,200 B)", 1004.9, "1,004.9 ms min (6/6, 0% loss)", CORAL),
+    ]
+    y2 = np.arange(len(rtt_rows), dtype=float)
+    for i, (_lbl, rtt_ms, note, col) in enumerate(rtt_rows):
+        ax2.barh(
+            i,
+            rtt_ms,
+            height=0.50,
+            color=col,
+            alpha=0.88,
+            edgecolor="#0F172A",
+            linewidth=0.5,
+            zorder=3,
+        )
+        ax2.text(
+            rtt_ms * 1.13,
+            i,
+            note,
+            va="center",
+            ha="left",
+            fontsize=7.2,
+            fontweight="bold",
+            fontfamily="monospace",
+            color=col,
+        )
+
+    ax2.set_xscale("log")
+    ax2.set_xlim(2.0, 55_000.0)
+    ax2.set_yticks(y2)
+    ax2.set_yticklabels([r[0] for r in rtt_rows], fontsize=7.8, color=INK)
+    ax2.invert_yaxis()
+    ax2.set_xlabel("Minimum Ping RTT (ms, log scale — lower is faster)")
+    add_panel_title(ax2, "b", "End-to-End Encrypted Ping RTT (0% Loss)")
+
+    fig.text(
+        0.04,
+        0.018,
+        "Both NICs verified with mic_fail = 0, sw_aes = 0, _bss_end < 0x3FCB_0000, "
+        "4-msg TRNG CMAC SessionAuth, pure 1-way UDP & peer-reboot safe",
+        ha="left",
+        fontsize=7.4,
+        fontfamily="monospace",
+        color=MUTED,
+    )
+
+    fig.tight_layout(rect=(0.01, 0.055, 0.99, 0.895), w_pad=2.4)
+    fig.savefig(out_path, dpi=300)
+    plt.close(fig)
+
+
 def main() -> int:
-    """Parse CLI args and render all eight scientific figures."""
+    """Parse CLI args and render all nine scientific figures."""
     parser = argparse.ArgumentParser(description="Render esp32-sdr-rs scientific RF figures.")
     parser.add_argument("--data", type=Path, required=True, help="Path to demo_data.json")
     parser.add_argument(
@@ -2069,6 +2234,7 @@ def main() -> int:
     p6 = args.out_dir / "sram_dma_map.png"
     p7 = args.out_dir / "ota_before_after.png"
     p8 = args.out_dir / "sdr_link_adaptive.png"
+    p9 = args.out_dir / "nic_benchmarks.png"
     plot_waveforms_4panel(data, p1, ota_data=ota_data)
     plot_dsp_speedup(p2)
     plot_rf_envelope(data, p3)
@@ -2077,7 +2243,8 @@ def main() -> int:
     plot_sram_dma_map(p6)
     plot_ota_before_after(p7)
     plot_sdr_link_adaptive(data, p8)
-    rendered = ", ".join(p.name for p in (p1, p2, p3, p4, p5, p6, p7, p8))
+    plot_nic_benchmarks(p9)
+    rendered = ", ".join(p.name for p in (p1, p2, p3, p4, p5, p6, p7, p8, p9))
     print(f"Rendered: {rendered} -> {args.out_dir}")
     return 0
 

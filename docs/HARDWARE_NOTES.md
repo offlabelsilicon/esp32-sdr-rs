@@ -75,6 +75,34 @@ After power-on: `esp_phy::enable_phy()` → `phy_wifi_enable_set(1)` → `set_ch
 - **Fast front-end mux (`rf_pll.rs`):** Toggles `FRONT` (`0x6000_6000`, `ON = 1 << 1`, copying `FRONT[25:18]` to `FRONT[17:10]`), calls `g_phyFuns[188 / 4]()`, and clears the tone-gen DAC mux bit (`0x6000_6040[18]`) on TX to prevent CW bleed. Returning to RX clears `MODE` (`0x6000_6110 & 0xF00`) and restores `GAIN`.
 - **PIE SIMD & HW AES (`firmware/src/hal/pie/`):** `pie_kernels.S` (IRAM `.rwtext`) uses 128-bit `q0..q7` vectors + `loopnez` on 16-byte-aligned buffers (`3.6x–9.4x` speedup). `pie/aes.rs` implements `DspAccel::aes128_encrypt_block` (`HAS_HW_AES = true`), eliminating software AES tables from release ELFs.
 
+### 2.7 Bare-Metal 802.11g/n MAC (`wifi_mac.rs`, `0x6003_3000` / `0x6003_42F8`)
+
+Reverse-engineered from ESP32-S3 `libpp.a` (`hal_mac.o`, `hal_mac_tx.o`, `hal_coex.o`); runs with zero `libnet80211`/`libpp`/`esp-wifi` (using `esp_phy::enable_phy_with_wifi_rx()` + `RFChannelSel(chan, 0)` for analog calibration/tuning):
+
+| Block / Register | Address | Details |
+| :--- | :--- | :--- |
+| **MAC clock wake & soft reset** | `0x6003_3D14`, `0x6003_3C00` | Set `0xD14` bit 1 and poll bit 0 (`<= 20 ms`); clear soft-reset bits `0xF0` in `0xC00` after loading RX ring |
+| **RX DMA ring & DRAM prefix** | `0x6003_3088`, `0x6003_3C64`, `0x6003_3084` | `0xC64[31:20] = 0x3FC` sets upper 12-bit DRAM base (`0x3FC0_0000`). 20 circular `DmaDesc` entries (`48 B` `wifi_pkt_rx_ctrl_t` + MPDU + HW CRC-32); strobe `0x084` bit 0 to reload |
+| **TX Slot 0 PLCP / HT-SIG** | `0x6003_3D08` (`PLCP0`), `0x6003_42F8..4318`, `0x6003_3D04` | `PLCP1` (`0x42F8`) rate/len, `PLCP1_EXT` (`0x42FC`) SGI + PTI nibbles, `HT_SIG` (`0x4300`, `0x07 << 24`), `PLCP0` (`0x3D08`, `desc_addr & 0xFFFFF \| (1<<21) \| ack_bit`, trigger `\|= 0xC000_0000`), `0x3D04` non-zero TX timeout `[11:0]` + EDCA/PTI |
+| **TX completion & HW SIFS+ACK** | `0x6003_3CB0`/`CAC`, `0x6003_3CA8`/`CA4`, `0x6003_4320` (`PMD`) | Unicast (`PLCP0` bit 24) runs hardware SIFS+ACK; `0xCB0` bit 0 + `PMD[15:12] == 0` confirms ACK (`Ofdm6M .. HtMcs7 65 Mbps`) |
+| **Coex PTI arbiter** | `0x6003_5084..0x6003_5094` | Enable Wi-Fi PTI defaults so hardware TX slot 0 is never gated by the BT/Wi-Fi arbiter |
+
+### 2.8 Bare-Metal RW-BLE Link Layer (`rw_ble.rs`, `0x6003_1000`)
+
+Built on MIT-licensed `esp-open-radio` silicon measurements plus LE 2M / Coded PHY fields reverse-engineered from `libbtdm_app.a` (`bt_rw_v9.o`, `r_lld_con_evt_start_cbk_eco`):
+
+| Subsystem | Address / Offset | Details |
+| :--- | :--- | :--- |
+| **Exchange Memory (`EM_MEM`)** | `56 × 1,024 B` DRAM (`EMVALID0/1` `0x2C4`/`0x2C8`) | 1024-byte-aligned DRAM backing ET, 40-channel map, `CS0/CS1`, RX/TX descriptor rings (`16` TX slots: `14` data + `1` reserved LL-control + `1` sentinel) |
+| **PHY selection (`CS + 0x04`)** | `0x1100` (1M), `0x1105` (2M), `0x110B` (`S=2`), `0x110A` (`S=8`) | Paired with `RADIOPWRUPDN0..3` (`0x6003_1080..8C = 0x0064_0064`) and `RADIOTXRXTIM1` (`0x6003_1094 = 0x0002_0202`) |
+| **Coded PHY ECO register** | `0x6003_132C + 4 * link_id` | Bits `[3:0] = 0xE` + `bit 29 = 1` on `LE Coded S=2`/`S=8`, cleared on `1M`/`2M` (`r_lld_con_evt_start_cbk_eco`) |
+| **Hopping & control instants** | CSA #2 (`crates/sdr-ble/src/csa.rs`) | Full 37-channel default + dynamic AFH (`LL_CHANNEL_MAP_IND`) and runtime `LL_PHY_UPDATE_IND` with queue-depth-derived instants and passed-instant RX rejection |
+
+### 2.9 Native Full-Speed USB-OTG DWC2 (`usb_otg.rs`, `usb_ncm.rs`)
+
+- **Core 1 IRQ isolation:** Both `UsbOtgSerial` (CDC-ACM) and `UsbNcmDevice` (driverless CDC-NCM 1.0) bind the DWC2 `USB_FS` (`GPIO19` D-, `GPIO20` D+) interrupt exclusively on Core 1 so Core 0's radio/MAC loop sees zero Flash/IRQ stalls.
+- **Continuous `EP2 IN` DFIFO streaming (`usb_ncm.rs`):** Streams full `NTB-16` frames (`<= 2,048 B`) through `DIEPTSIZ(2)` / `DIEPCTL(2)` / `DFIFO(2)` (`+0x0900`/`+0x1000` offsets) under `xtensa_lx::interrupt::free` without per-128 B `EPENA` stalls, while using hardware `EP2 OUT` NAK backpressure when Core 1's RX NTB is still draining.
+
 ---
 
 ## 3. Classic ESP32 (`ESP32-D0WD`, RX-Only, `firmware/src/hal/esp32.rs`)
@@ -106,4 +134,5 @@ After power-on: `esp_phy::enable_phy()` → `phy_wifi_enable_set(1)` → `set_ch
 - `jochenhammes/esp32-sdr-trx` (0BSD)
 - `jonathanmuller/NoModem` (AGPL-3.0 — public register documentation referenced; zero AGPL source code reused)
 - `ESP-DECT/esp-dect` (classic ESP32 DECT RX findings)
+- `simantic-dev/esp-open-radio` (MIT, Copyright © 2026 The esp-open-radio contributors — ESP32-S3 RivieraWaves RW-BLE `0x6003_1000` register map, Exchange Memory paging, and event-sequencer silicon measurements)
 - `Keven-Crick/esp32-space-observatory` (GPL-3.0 — inspiration for `nop.n` sled alignment and cached-register PLL hopping)

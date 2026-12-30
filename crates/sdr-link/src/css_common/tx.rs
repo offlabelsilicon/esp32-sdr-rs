@@ -116,19 +116,10 @@ impl<S: CssSymSlice> CssChirpTxCore<S> {
             };
             let step_df = if is_down { -df_q2 } else { df_q2 };
             let slice = &mut out[written..written + seg_octs * 8];
-            for o in slice.chunks_exact_mut(8) {
+            for o in slice.as_chunks_mut::<8>().0 {
                 *ph = ph.wrapping_add((dphi_q2 >> 2) as u32);
                 let w = self.lut[((*ph >> 26) as usize) & 63];
-                if let [a0, a1, a2, a3, a4, a5, a6, a7] = o {
-                    *a0 = w;
-                    *a1 = w;
-                    *a2 = w;
-                    *a3 = w;
-                    *a4 = w;
-                    *a5 = w;
-                    *a6 = w;
-                    *a7 = w;
-                }
+                *o = [w; 8];
                 dphi_q2 += step_df;
             }
             written += seg_octs * 8;

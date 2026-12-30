@@ -261,7 +261,7 @@ pub fn aes128_cmac_with<A: DspAccel>(accel: A, key: &[u8; 16], msg: &[u8]) -> [u
     let (n_blocks, complete) = if msg.is_empty() {
         (1usize, false)
     } else {
-        (msg.len().div_ceil(16), msg.len() % 16 == 0)
+        (msg.len().div_ceil(16), msg.len().is_multiple_of(16))
     };
 
     let mut x = [0u8; 16];

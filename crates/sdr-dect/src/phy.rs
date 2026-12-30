@@ -185,7 +185,7 @@ fn front_end_4x_with<T: Copy>(
     let mut zq = 0i32;
     let mut m = 0usize;
 
-    for blk in input[..n].chunks_exact(8) {
+    for blk in input[..n].as_chunks::<8>().0 {
         let (qi, qq) = quad_mix(
             [
                 unpack(blk[0]),
@@ -337,7 +337,12 @@ fn find_burst_window(samples: &[Sample]) -> Option<(usize, usize)> {
     let mut pwr = [0u32; MAX_BLKS];
     let mut min_p = u32::MAX;
     let mut max_p = 0u32;
-    for (b, chunk) in samples[..nblks * BLK].chunks_exact(BLK).enumerate() {
+    for (b, chunk) in samples[..nblks * BLK]
+        .as_chunks::<BLK>()
+        .0
+        .iter()
+        .enumerate()
+    {
         // Sample every 4th point (64 points/block) for O(N/4) AC energy estimate.
         let mut acc = 0u32;
         for s in chunk.iter().step_by(4) {

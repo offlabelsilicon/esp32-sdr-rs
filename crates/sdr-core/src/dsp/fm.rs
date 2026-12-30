@@ -179,7 +179,12 @@ pub fn fm_demod_quad_iq10(words: &[u32], decim: usize, fm_out: &mut [i16]) -> us
         let a1 = Sample::from_esp_iq10(words[1]);
         let mut prev_i = i32::from(a0.re) + i32::from(a1.re) - dc_re;
         let mut prev_q = i32::from(a0.im) + i32::from(a1.im) - dc_im;
-        for (chunk, dst) in words[2..nf * 2].chunks_exact(2).zip(fm_out.iter_mut()) {
+        for (chunk, dst) in words[2..nf * 2]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(fm_out.iter_mut())
+        {
             let s0 = Sample::from_esp_iq10(chunk[0]);
             let s1 = Sample::from_esp_iq10(chunk[1]);
             let bi = i32::from(s0.re) + i32::from(s1.re) - dc_re;
@@ -194,7 +199,7 @@ pub fn fm_demod_quad_iq10(words: &[u32], decim: usize, fm_out: &mut [i16]) -> us
         // Fast path for 1 Mbps GFSK/MSK (16 -> 4 MS/s, 4 samples/symbol).
         let mut prev_i = 0i32;
         let mut prev_q = 0i32;
-        for (k, chunk) in words[..nf * 4].chunks_exact(4).enumerate() {
+        for (k, chunk) in words[..nf * 4].as_chunks::<4>().0.iter().enumerate() {
             let s0 = Sample::from_esp_iq10(chunk[0]);
             let s1 = Sample::from_esp_iq10(chunk[1]);
             let s2 = Sample::from_esp_iq10(chunk[2]);
@@ -274,7 +279,7 @@ pub fn threshold_p5_p95_q12(fm: &[i16]) -> i16 {
     }
     let lo_q = lo_bin * 128 - 4096 + 64;
     let hi_q = hi_bin * 128 - 4096 + 64;
-    ((lo_q + hi_q) / 2) as i16
+    i32::midpoint(lo_q, hi_q) as i16
 }
 
 #[cfg(test)]

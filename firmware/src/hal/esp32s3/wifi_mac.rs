@@ -1,4 +1,5 @@
-//! Clean-room bare-metal ESP32-S3 hardware Wi-Fi MAC (`0x6003_3000` / `0x6003_42F8`) driver.
+//! Bare-metal ESP32-S3 hardware Wi-Fi MAC (`0x6003_3000` / `0x6003_42F8`) driver,
+//! reverse-engineered from ESP32-S3 `libpp.a` register analysis (`hal_mac.o`, `hal_mac_tx.o`, `hal_coex.o`).
 //!
 //! Drives the ESP32-S3 802.11b/g/n MAC DMA engine directly via MMIO with **zero**
 //! `libnet80211`, **zero** `libpp`, and **zero** `esp-wifi` stack:
@@ -29,9 +30,17 @@ pub const WIFI_MAX_MPDU: usize = 1_560;
 const RX_BUF_SIZE: usize = WIFI_RX_CTRL_LEN + WIFI_MAX_MPDU + 16; // 1624 B (<= 4092 B 12-bit DMA limit)
 const TX_BUF_SIZE: usize = WIFI_MAX_MPDU + 16;
 const N_RX_DESC: usize = 20;
+/// Settle wait after clearing `RTC_DIG_PWC` Wi-Fi power-down (`bit 17`) before un-isolating clocks.
+const RTC_POWER_DOMAIN_SETTLE_US: u64 = 20;
+/// Upper bound waiting for MAC clock domain wake-up ACK (`0x6003_3D14` bit 0 after setting bit 1).
+const MAC_CLK_WAKE_TIMEOUT_MS: u64 = 20;
+/// Per-attempt hardware TX slot poll ceiling (`1,560 B` @ `6 Mbps` OFDM is `~2.1 ms` + CCA/SIFS+ACK margin).
+const TX_SLOT_POLL_TIMEOUT_MS: u64 = 6;
 
 static TAKEN: AtomicBool = AtomicBool::new(false);
 
+// SAFETY: `RFChannelSel` is exported by Espressif's linked `libphy.a` (`phy_hw_freq.o`)
+// and called only while the Wi-Fi PHY is powered on via `esp_phy::enable_phy_with_wifi_rx()`.
 unsafe extern "C" {
     /// `libphy.a` (`phy_hw_freq.o`) channel tuning helper (`chan: 1..=13`, `cbw40: 0` for 20 MHz).
     fn RFChannelSel(chan: i8, cbw40: i8);
@@ -139,11 +148,13 @@ static mut TX_BUF: AlignedBuf<TX_BUF_SIZE> = AlignedBuf([0u8; TX_BUF_SIZE]);
 
 #[inline]
 fn rd(addr: usize) -> u32 {
+    // SAFETY: Caller passes a valid 32-bit-aligned ESP32-S3 Wi-Fi MAC / Coex / SYSCON / RTC MMIO address.
     unsafe { read_volatile(addr as *const u32) }
 }
 
 #[inline]
 fn wr(addr: usize, val: u32) {
+    // SAFETY: Caller passes a valid 32-bit-aligned ESP32-S3 Wi-Fi MAC / Coex / SYSCON / RTC MMIO address.
     unsafe { write_volatile(addr as *mut u32, val) }
 }
 
@@ -298,7 +309,7 @@ impl WifiMac {
         //    enable Wi-Fi MAC + BB + FE clocks, pulse resets, and calibrate analog PHY.
         wr(RTC_DIG_PWC, rd(RTC_DIG_PWC) & !(1 << 17));
         let t_pd = Instant::now();
-        while t_pd.elapsed() < Duration::from_micros(20) {}
+        while t_pd.elapsed() < Duration::from_micros(RTC_POWER_DOMAIN_SETTLE_US) {}
         wr(SYSCON_WIFI_CLK_EN, rd(SYSCON_WIFI_CLK_EN) | 0x00FB_9FCF);
         wr(SYSCON_WIFI_RST_EN, rd(SYSCON_WIFI_RST_EN) | RADIO_RESETS);
         wr(SYSCON_WIFI_RST_EN, rd(SYSCON_WIFI_RST_EN) & !RADIO_RESETS);
@@ -312,7 +323,9 @@ impl WifiMac {
         // 2. Wake up MAC clock domain (`hal_init`: 0x6003_3D14 bit 1 -> wait bit 0).
         mwr(0xD14, mrd(0xD14) | 2);
         let t0 = Instant::now();
-        while (mrd(0xD14) & 1) == 0 && t0.elapsed() < Duration::from_millis(20) {}
+        while (mrd(0xD14) & 1) == 0 && t0.elapsed() < Duration::from_millis(MAC_CLK_WAKE_TIMEOUT_MS)
+        {
+        }
 
         // 3. Disable and clear all MAC interrupts (`hal_init`).
         mwr(0xC34, 0);
@@ -429,7 +442,8 @@ impl WifiMac {
         mwr(0x104, mrd(0x104) | (1 << 24) | (1 << 26));
         mwr(0x10C, (mrd(0x10C) & 0xFFFF) | (1 << 24) | (1 << 26));
 
-        // 9. Populate circular 16-entry RX DMA descriptor ring in internal DRAM (`0x3FCx_xxxx`).
+        // 9. Populate circular 20-entry (`N_RX_DESC`) RX DMA descriptor ring in internal DRAM (`0x3FCx_xxxx`).
+        // SAFETY: `TAKEN` guarantees single ownership; RX DMA is disabled until step 10 below.
         unsafe {
             let descs = addr_of_mut!(RX_DESCS).cast::<DmaDesc>();
             let bufs = addr_of_mut!(RX_BUFS).cast::<AlignedBuf<RX_BUF_SIZE>>();
@@ -455,6 +469,7 @@ impl WifiMac {
         let rx_head = addr_of_mut!(RX_DESCS) as u32;
         mwr(0x088, rx_head);
 
+        // SAFETY: `channel` was range-checked to `1..=13` and `esp_phy` is enabled above.
         unsafe {
             RFChannelSel(channel as i8, 0);
         }
@@ -496,6 +511,7 @@ impl WifiMac {
         if !(1..=13).contains(&channel) {
             return Err(WifiMacError::InvalidChannel);
         }
+        // SAFETY: `channel` is validated in `1..=13` and `WifiMac` holds exclusive MAC/PHY ownership.
         unsafe {
             RFChannelSel(channel as i8, 0);
         }
@@ -511,6 +527,7 @@ impl WifiMac {
 
         for _ in 0..N_RX_DESC {
             let idx = self.rx_idx;
+            // SAFETY: `idx < N_RX_DESC`; single `WifiMac` owns `RX_DESCS` and reads the volatile DMA header.
             let hdr = unsafe {
                 let d = addr_of_mut!(RX_DESCS).cast::<DmaDesc>().add(idx);
                 read_volatile(&raw const (*d).header)
@@ -522,6 +539,8 @@ impl WifiMac {
             }
             fence(Ordering::Acquire);
 
+            // SAFETY: Descriptor `idx` is CPU-owned (`owner=0` or `eof=1`) after the `Acquire` fence,
+            // so hardware DMA will not write `RX_BUFS[idx]` until we hand ownership back below.
             let buf_slice = unsafe {
                 let b = addr_of_mut!(RX_BUFS)
                     .cast::<AlignedBuf<RX_BUF_SIZE>>()
@@ -562,6 +581,7 @@ impl WifiMac {
 
             // Hand descriptor back to hardware MAC DMA.
             let sz = (RX_BUF_SIZE as u32) & 0x0FFF;
+            // SAFETY: `idx < N_RX_DESC` and `buf_slice` is no longer borrowed; returning `owner=1` to DMA.
             unsafe {
                 let d = addr_of_mut!(RX_DESCS).cast::<DmaDesc>().add(idx);
                 write_volatile(&raw mut (*d).header, sz | (sz << 12) | 0x8000_0000);
@@ -606,6 +626,7 @@ impl WifiMac {
         let max_attempts: u8 = if is_unicast { 4 } else { 1 };
 
         // Copy frame once into static aligned DRAM TX buffer.
+        // SAFETY: `len <= WIFI_MAX_MPDU`, so `len + 4 <= TX_BUF_SIZE`; TX slot 0 is idle and `&mut self` is exclusive.
         let (buf_addr, desc_addr) = unsafe {
             let dst = addr_of_mut!(TX_BUF).cast::<u8>();
             core::ptr::copy_nonoverlapping(frame.as_ptr(), dst, len);
@@ -633,6 +654,7 @@ impl WifiMac {
             let (rate_code, is_ht, is_sgi, lsig_rate) = cur_rate.hw_fields();
 
             // Set 802.11 Retry bit (`FC` byte 1 bit 3) on retransmissions and refresh TX DMA desc.
+            // SAFETY: TX slot 0 is idle before `PLCP0` trigger; `frame.len() >= 10` so `dst.add(1)` is in bounds.
             unsafe {
                 if attempt > 0 {
                     let dst = addr_of_mut!(TX_BUF).cast::<u8>();
@@ -687,7 +709,7 @@ impl WifiMac {
 
             let t0 = Instant::now();
             let mut completed = false;
-            while t0.elapsed() < Duration::from_millis(6) {
+            while t0.elapsed() < Duration::from_millis(TX_SLOT_POLL_TIMEOUT_MS) {
                 let cb0 = mrd(0xCB0);
                 let ca8 = mrd(0xCA8);
                 if (cb0 & SLOT0_BIT) != 0 || (ca8 & ((SLOT0_BIT << 16) | SLOT0_BIT)) != 0 {

@@ -9,15 +9,15 @@ Human-facing overview and quickstart live in `README.md`; hardware register note
 - `xtask/` — Host task runner (`list`, `test`, `demo [--plot]`, `clippy`, `build`, `flash`).
 - `firmware/` — **Excluded** from the root workspace; cross-compiled with the Espressif `+esp` toolchain (`xtensa-esp32-none-elf`, `xtensa-esp32s3-none-elf`).
   - `firmware/src/hal/` — Layer 2 bare-metal SoC HAL (`esp32`, `esp32s3`, `pie/`, `pie_kernels.S`, `spsc.rs`).
-  - `firmware/src/bin/` — Layer 3 standalone firmware binaries (23 apps, including `link_modem`).
-- `tools/` — Native Rust Layer-3 TUN daemon (`tools/sdr-tun/`, member of the root workspace; `unsafe` confined strictly to `tools/sdr-tun/src/os.rs`) plus Python 3 host bridge client and plotting scripts managed with `uv` (`sdr_bridge.py`, `plot_demo.py`, `tests/`).
+  - `firmware/src/bin/` — Layer 3 standalone firmware binaries (27 apps, including `wifi_ncm`, `ble_ncm`, `wifi_monitor`, `otg_sdr`, `link_modem`).
+- `tools/` — Native Rust host tools (members of the root workspace, `unsafe` confined strictly to `os.rs`): `tools/sdr-tun/` (Layer-3 TUN daemon for `link_modem`) and `tools/sdr-otg/` (`rtl_tcp`, `80 MHz` RTSA, `SigMF` burst, and `wifi-pcap` Radiotap/PCAPNG bridge), plus Python 3 host bridge client and plotting scripts managed with `uv` (`sdr_bridge.py`, `plot_demo.py`, `tests/`).
 - `docs/` — `BENCHMARKS.md`, `ota_silicon_data.json`, `HARDWARE_NOTES.md`, `EXTENDING.md`, and generated figures in `docs/plots/`.
 
 ## Hard Invariants
 
 - **Safe, portable DSP core (`crates/*`):**
   - `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap allocation (`alloc` is never linked), and zero floating-point math outside `#[cfg(test)]`.
-  - Respect workspace MSRV **`1.85`** (`clippy::incompatible-msrv` is denied).
+  - Respect workspace MSRV **`1.88`** (`clippy::incompatible-msrv` is denied, and CI runs a pinned `1.88.0` `cargo check` job).
   - Never add transmit code paths or `TxModem` implementations to strictly RX-only crates (`sdr-dect`).
   - Keep `sdr-link` compiling and passing tests both with `--all-features` (`crypto-ccm`) and `--no-default-features`.
 - **Isolated `unsafe` and RX-only default (`firmware/`):**
@@ -63,8 +63,13 @@ cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-featur
 cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx --bins -- -D warnings
 cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,ota-dump --bins -- -D warnings
 cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-jtag --bin bridge -- -D warnings
+cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-jtag --bin link_modem -- -D warnings
 cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-otg --bin link_modem -- -D warnings
 cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-ncm --bin link_modem -- -D warnings
+cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,bridge-usb-otg --bin otg_sdr -- -D warnings
+cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-otg --bin wifi_monitor -- -D warnings
+cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-ncm --bin ble_ncm -- -D warnings
+cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-ncm --bin wifi_ncm -- -D warnings
 ```
 
 ### Release ELF memory & HW-AES audit (ESP32-S3)

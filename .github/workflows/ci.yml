@@ -32,6 +32,18 @@ jobs:
       - name: Zero-hardware RF protocol demo
         run: cargo xtask demo
 
+  rust-msrv:
+    name: Host Rust MSRV (1.88.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Check workspace on MSRV 1.88.0 (all features)
+        run: cargo check --locked --workspace --all-features --all-targets
+      - name: Check sdr-link on MSRV 1.88.0 (no-default-features)
+        run: cargo check --locked -p sdr-link --no-default-features --all-targets
+
   python-tools:
     name: Python Tools (uv, ruff, mypy, pytest)
     runs-on: ubuntu-latest
@@ -80,6 +92,10 @@ jobs:
         run: |
           source "$HOME/export-esp.sh"
           cd firmware && cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx --bins -- -D warnings
+      - name: Clippy ESP32-S3 (+tx, +ota-dump bins)
+        run: |
+          source "$HOME/export-esp.sh"
+          cd firmware && cargo +esp clippy --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,ota-dump --bins -- -D warnings
       - name: Clippy ESP32-S3 (bridge +usb-jtag)
         run: |
           source "$HOME/export-esp.sh"
@@ -104,8 +120,9 @@ jobs:
           source "$HOME/export-esp.sh"
           cd firmware
           cargo +esp build --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-ncm --bin wifi_ncm --bin ble_ncm --bin link_modem
+          cargo +esp build --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,bridge-usb-otg --bin otg_sdr
           cargo +esp build --release --target xtensa-esp32s3-none-elf --no-default-features --features esp32s3,tx,bridge-usb-otg --bin wifi_monitor
-          for BIN in wifi_ncm ble_ncm link_modem wifi_monitor; do
+          for BIN in wifi_ncm ble_ncm link_modem wifi_monitor otg_sdr; do
             ELF="target/xtensa-esp32s3-none-elf/release/$BIN"
             BSS=$(xtensa-esp32s3-elf-nm "$ELF" | awk '$3=="_bss_end"{print $1}')
             FREE=$((0x3fcb0000 - 0x$BSS))

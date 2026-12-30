@@ -112,10 +112,10 @@ impl ZigbeeTxStream {
         let mut sym_cached = usize::MAX;
         let mut sym_bits = 0u32;
 
-        for chunk in out[..n_chips * TX_SAMPLES_PER_CHIP].chunks_exact_mut(TX_SAMPLES_PER_CHIP) {
-            let Ok(dst) = <&mut [u32; TX_SAMPLES_PER_CHIP]>::try_from(chunk) else {
-                break;
-            };
+        for dst in out[..n_chips * TX_SAMPLES_PER_CHIP]
+            .as_chunks_mut::<TX_SAMPLES_PER_CHIP>()
+            .0
+        {
             let sym_idx = cidx >> 5;
             if sym_idx != sym_cached {
                 let byte = self.frame[sym_idx >> 1];

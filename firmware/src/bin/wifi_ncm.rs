@@ -8,10 +8,10 @@
 //!   `rekey`), and lock-free SPSC rings.
 //! - **Core 1 (`UsbNcmDevice` + `EthL3Shim` + `SessionAuth` + HW `AES-128-CCM`):** Presents a
 //!   standard driverless OS Ethernet NIC (`cdc_ncm`) over native USB-OTG (`GPIO19`/`GPIO20`),
-//!   performs an authenticated 3-message `AES-128-CMAC` challenge/response handshake using
+//!   performs an authenticated 4-message `AES-128-CMAC` challenge/response handshake using
 //!   post-PHY hardware TRNG to derive a fresh 128-bit per-session AES-CCM key (eliminating
-//!   `(key, nonce)` reuse across reboots and peer-reboot lockout), and aggregates multi-datagram
-//!   NTB-16 frames for wire-speed USB Bulk I/O.
+//!   `(key, nonce)` reuse across reboots, peer-reboot lockout, and unidirectional-TX teardown),
+//!   and aggregates multi-datagram NTB-16 frames for wire-speed USB Bulk I/O.
 
 #![no_std]
 #![no_main]
@@ -25,6 +25,8 @@ use esp_hal::rng::Rng;
 use esp_hal::system::{CpuControl, Stack};
 use esp_hal::time::{Duration, Instant};
 use esp_hal::uart::{Config as UartConfig, Uart};
+use esp32_sdr_fw::boot::{INSECURE_EXAMPLE_AES128_KEY, warn_example_key};
+use esp32_sdr_fw::hal::bss_dma_bounds;
 use esp32_sdr_fw::hal::esp32s3::usb_ncm::{USB_NCM_EP_OUT_BUF_LEN, UsbNcmDevice};
 use esp32_sdr_fw::hal::esp32s3::wifi_mac::{WifiMac, WifiRate, WifiRateController};
 use esp32_sdr_fw::hal::pie::{Esp32S3Pie, init_hw_aes};
@@ -36,9 +38,6 @@ use sdr_link::crypto::{
     HANDSHAKE_MSG_LEN, SessionAuth, ccm_decrypt_in_place_with, ccm_encrypt_in_place_with,
 };
 use static_cell::{ConstStaticCell, StaticCell};
-
-/// Test-only AES-128 PSK (override with a unique key in production deployments).
-const INSECURE_EXAMPLE_AES128_KEY: [u8; 16] = *b"esp32-sdr-wifi7!";
 
 /// Maximum IPv4/IPv6 packet carried in a single 802.11 frame (matches CDC-NCM `1280 B` MTU, zero SAR!).
 const MAX_IP_MTU: usize = 1_280;
@@ -216,6 +215,13 @@ fn main() -> ! {
         "\r\n[wifi-ncm] booting mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ch={DEFAULT_CHANNEL}",
         base_mac[0], base_mac[1], base_mac[2], base_mac[3], base_mac[4], base_mac[5],
     );
+    let (bss_end, dma_base) = bss_dma_bounds();
+    assert!(bss_end <= dma_base, ".bss overlaps 0x3FCB_0000 ceiling");
+    let _ = writeln!(
+        uart,
+        "[WARN] RF TX enabled (--features tx): operator is responsible for complying with local RF regulations, band plans, and power limits."
+    );
+    warn_example_key(&mut uart);
 
     // Enable Wi-Fi RF PHY FIRST so hardware RNG draws true physical RF/SAR noise entropy!
     let mut mac = WifiMac::new(base_mac, DEFAULT_CHANNEL).expect("WifiMac bringup");
@@ -251,8 +257,12 @@ fn main() -> ! {
             ncm.set_link_speed_bps(65_000_000);
             let eth_shim = shim;
             let rng = Rng::new();
-            let mut auth =
-                SessionAuth::new(*b"WNHS", INSECURE_EXAMPLE_AES128_KEY, base_mac, init_salt);
+            let mut auth = SessionAuth::new(
+                *b"WNHS",
+                *INSECURE_EXAMPLE_AES128_KEY.as_bytes(),
+                base_mac,
+                init_salt,
+            );
             let mut ctrl_sc = 0u16;
             let mut last_hello_ms = 0u32;
             let mut last_chal_ms = 0u32;

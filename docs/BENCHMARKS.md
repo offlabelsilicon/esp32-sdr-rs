@@ -38,6 +38,7 @@ Measured via `scan_rtsa` boot self-test (`ScalarAccel` vs. `PieAccel` 128-bit PI
 | **`80 MS/s` RTSA** | **`15,004–15,008 sweeps/s`** (`64–65 us`/sweep) | Fixed LO `2,441 MHz`, `±35 MHz` span, `0` hops, dual-core `2 x 256-pt` PIE FFT (`7–8 us` DMA + `55–56 us` FFTs) at `DEFAULT_RX_GAIN_PCT = 37%` (`idx 30`) |
 | **Direct `regi2c` PLL + `5/6` LO** | **`1,842–2,790 MHz`** locked | `381.47 Hz` (`5/6`) / `457.76 Hz` (direct) step; EU DECT Ch 0 `1,897,343,826 Hz` (`174 Hz` offset), `2,441,000,061 Hz` (`61 Hz` offset) |
 | **ROM fast-hop (`fast_tune_khz`)** | **`~603–618 us`/hop** | Fractional kHz + automatic `5/6` divider switching (`< 2,210 MHz` ↔ `2.4 GHz`) |
+| **Native USB-OTG SDR (`otg_sdr` + `sdr-otg`)** | **`400 kS/s`** `rtl_tcp`, **`80 MHz`** RTSA, **`80 MS/s`** SigMF burst | Core 0 IRAM CIC-1 decimator (`16 MS/s / 40`, `ovr = 0`) + Core 1 DWC2 Bulk IN; `16,383`-sample (`204.8 us`, `±35 MHz`) one-shot burst capture |
 
 ---
 
@@ -72,13 +73,14 @@ Measured via `scan_rtsa` boot self-test (`ScalarAccel` vs. `PieAccel` 128-bit PI
 ![Fixed-point K=7 Viterbi FEC and sub-noise CSS SF8/SF9/SF10 waterfalls](plots/fec_css_waterfalls.png)
 *Controlled AWGN Monte-Carlo waterfalls generated from `#![no_std]` `sdr-core` Viterbi and `sdr-link` `CssDeepModem` (`cargo xtask demo --plot`).*
 
-### Dedicated Throughput & Sub-Noise Sensitivity (`ofdm_turbo_*`, `css_deep_*`)
+### Dedicated Throughput, Adaptive Packet-Radio NIC & Sub-Noise Sensitivity (`ofdm_turbo_*`, `link_modem`, `css_deep_*`)
 
 | Apps | PHY Profile | Payload | Live ESP32-S3 OTA Result | Overruns |
 | :--- | :--- | ---: | :--- | ---: |
-| `ofdm_turbo_rx` / `tx` | `MSK-4M` (dual-core SACK) | `160 B` | **`360–410 kbps`** (`572–598/640` ACK; peak **`463 kbps`**) | `2–3` |
-| `ofdm_turbo_rx` / `tx` | `OFDM-64QAM` (SACK + HARQ) | `226 B` | **`345–394 kbps`** (**`98.6–100.0%` ACK**, `16–22 dB` MER, live HARQ) | `0` |
+| `ofdm_turbo_rx` / `tx` | `MSK-4M` (dual-core SACK + ASM LPF3) | `160 B` / var | Up to **`636 kbps`** post-ASM LPF3 (`360–410 kbps` pre-branch baseline, `572–598/640` ACK) | `0–3` |
+| `ofdm_turbo_rx` / `tx` | `OFDM-64QAM` (SACK + HARQ + PIE demap) | `226–654 B` | Up to **`444 kbps`** (`345–394 kbps` @ `226 B`, **`98.6–100.0%` ACK**, `16–22 dB` MER, live HARQ) | `0` |
 | `ofdm_turbo_rx` / `tx` | `OFDM-16QAM` (dual-core SACK) | `160 B` | **`296–337 kbps`** (**`99.5–100.0%` ACK**) | `0` |
+| `link_modem` (`sdr-tun` / `--usb-ncm`) | Encrypted `1,280 B` IPv4/IPv6 SAR (`OFDM-64Q` / `MSK-4M`) | `1,280 B` IP | **`359 kbps`** `OFDM-64QAM` SAR (`100%` delivery) / **`389 kbps`** `MSK-4M` SAR (`~1.9 ms` RTT) | `0` |
 | `css_deep_rx` / `tx` | `CSS SF10` (`M=1,024`, `K=7`, incremental decode) | Encrypted | **`230–263` OK** (`~8–12 fps`), **`qdrop = 0`**, live decode to **`-17.2 dB`** at `amp=1`, `gain=100%` (`idx 82`); host 85%-PDR frontier `-16.2 dB` (`SF10`) .. `-2.0 dB` (`SF5`) | `0` |
 
 ### Single-Core 8-Tier Adaptive Transceiver (`link_node` / `link_peer`, 13–14 Rounds vs. `ea9a2e0`)
@@ -95,14 +97,16 @@ Measured via `scan_rtsa` boot self-test (`ScalarAccel` vs. `PieAccel` 128-bit PI
 
 ### Bare-Metal Hardware MAC/LL Driverless CDC-NCM NICs & Monitor (`wifi_ncm`, `ble_ncm`, `wifi_monitor`)
 
-Measured on two `ESP32-S3-N8R2` boards connected to the same Linux host in isolated `ip netns` namespaces (`MTU 1280`, hardware `AES-128-CCM` + post-PHY TRNG `AES-128-CMAC` 3-message `SessionAuth`, zero `libnet80211`/`libpp`/`esp-wifi`, `mic_fail = 0`). Both boards share one `12 Mbps` Full-Speed USB hub Transaction Translator (every packet crosses that TT twice: host→TX `OUT` + RX→host `IN`). All throughputs below are **receiver goodput** (application bytes delivered to the `iperf3` server).
+![Bare-metal encrypted driverless NIC benchmarks on ESP32-S3](plots/nic_benchmarks.png)
+
+Measured on two `ESP32-S3-N8R2` boards connected to the same Linux host in isolated `ip netns` namespaces (`MTU 1280`, hardware `AES-128-CCM` + post-PHY TRNG `AES-128-CMAC` 4-message `SessionAuth`, zero `libnet80211`/`libpp`/`esp-wifi`, `mic_fail = 0`). Both boards share one `12 Mbps` Full-Speed USB hub Transaction Translator (every packet crosses that TT twice: host→TX `OUT` + RX→host `IN`). All throughputs below are **receiver goodput** (application bytes delivered to the `iperf3` server).
 
 | Firmware & PHY Mode | Ping RTT (`0%` loss) | TCP `iperf3` Receiver Goodput | UDP `iperf3` Receiver Goodput (`-l 1200`, 5 s) | Notes / Test Conditions |
 | :--- | :--- | :--- | :--- | :--- |
-| **`wifi_ncm`** (`HtMcs7 65M`, HW SIFS+ACK, dynamic `6M..MCS7`) | **`4.09 ms` min / `5.17 ms` avg** (`10/10`, `56 B`) | **`2.14–3.10 Mbps`** (`-l 16K`, 10 s; `2.08 Mbps` agg `--bidir` 5 s) | **`2.20 Mbps`, `0/1,147` (`0.00%` loss, `0.79 ms` jitter)** | Shared 12 Mbps USB TT caps host RX above ~2.5 Mbps; off-channel peer reboot recovery (`>20` missed frames) verified `10/10` (`4.06 ms` min) |
-| **`ble_ncm` LE 2M** (`2 Mbps`, 37-ch CSA #2 AFH, `251 B` DLE) | **`47.8–55.0 ms` min** (`56 B`); **`88.8 ms` min** (`1,200 B`, `6/6`) | **`526 kbps`** (`-l 16K`, 10 s; `629 kbps` sender, `13` retr) | **`478 kbps`, `0/261` (`0.00%` loss @ `500k` offer)** | `100.0%` Peripheral event lock, `0` bad MIC |
+| **`wifi_ncm`** (`HtMcs7 65M`, HW SIFS+ACK, dynamic `6M..MCS7`) | **`4.09 ms` min / `5.17 ms` avg** (`10/10`, `56 B`) | **`2.14–3.10 Mbps`** (`-l 16K`, 10 s; `2.08 Mbps` agg `--bidir` 5 s) | **`2.20 Mbps`, `0/1,147` (`0.00%` loss, `0.79 ms` jitter)** | Shared 12 Mbps USB TT caps host RX above ~2.5 Mbps; off-channel peer reboot recovery (`>20` missed frames) verified `10/10` (`4.06 ms` min); pure 1-way UDP `300/300` (`0%` loss, `hs=1`) |
+| **`ble_ncm` LE 2M** (`2 Mbps`, 37-ch CSA #2 AFH, `251 B` DLE) | **`47.8–55.0 ms` min** (`56 B`); **`88.8 ms` min** (`1,200 B`, `6/6`) | **`526 kbps`** (`-l 16K`, 10 s; `629 kbps` sender, `13` retr) | **`478 kbps`, `0/261` (`0.00%` loss @ `500k` offer)** | `100.0%` Peripheral event lock, `0` bad MIC; pure 1-way UDP `80/80` (`0%` loss) |
 | **`ble_ncm` Coded `S=2`** (`500 kbps` FEC, `116 B` PDU, `0x110B` + ECO `0x6003_132C`) | **`592.8 ms` min / `597.9 ms` avg** (`6/6`, **`1,200 B`**) | **`14.1 kbps`** (`-l 4K`, 8 s; `20 KB` rx, `5` retr) | **`24.2 kbps`, `0/21` (`0.00%` loss @ `40k` offer)** | `2,806/2,806` (`100.0%`) Peripheral event lock across full run (`14`-frag SAR @ `1` PDU/event) |
-| **`ble_ncm` Coded `S=8`** (`125 kbps` FEC, `76 B` PDU, `0x110A` + ECO `0x6003_132C`) | **`1,004.9 ms` min / `1,006.1 ms` avg** (`6/6`, **`1,200 B`**) | **`6.60 kbps`** (`-l 4K`, 10 s; `12 KB` rx, `4` retr) | **`14.2 kbps`, `0/11` (`0.00%` loss @ `20k` offer)** | `2,680/2,680` (`100.0%`) Peripheral event lock across full run (`23`-frag SAR @ `1` PDU/event) |
+| **`ble_ncm` Coded `S=8`** (`125 kbps` FEC, `76 B` PDU, `0x110A` + ECO `0x6003_132C`) | **`1,004.9 ms` min / `1,006.1 ms` avg** (`6/6`, **`1,200 B`**) | **`6.60 kbps`** (`-l 4K`, 10 s; `12 KB` rx, `4` retr) | **`14.2 kbps`, `0/11` (`0.00%` loss @ `20k` offer)** | `2,680/2,680` (`100.0%`) Peripheral event lock (`23`-frag SAR); live `S=8 -> 2M` PHY switch verified under saturated `iperf3 --bidir` TX |
 | **`wifi_monitor`** (`0x6003_3000` raw RX + TX injector over USB-OTG) | — | — | — | Live `1.5 s` USB-OTG `"WMON"` capture: `28` CRC-16-valid 802.11 frames incl. `3/3` raw injected MPDUs (`Ofdm6M`, `Ofdm54M`, `HtMcs7`, `-23..-26 dBm`); Radiotap + PCAPNG bridge via `sdr-otg wifi-pcap` |
 
 ### Zero-Hop 4-Protocol Simultaneous FDM (`multich_rx` / `multich_tx`)
@@ -137,27 +141,27 @@ All release LTO ELFs (`cargo xtask build all --tx` plus USB-OTG / CDC-NCM target
 | :--- | :--- | :--- | :--- | ---: | ---: |
 | `esp32_esb_rx` | `esp32` | `0x3FFB_36BB` | `0x3FFE_8000` | `215,365 B` | N/A |
 | `esp32_dect_rx` | `esp32` | `0x3FFD_534B` | `0x3FFE_8000` | `76,981 B` | N/A |
-| `css_deep_tx` | `esp32s3` | `0x3FC8_D782` | `0x3FCB_0000` | `141,438 B` | `0` |
-| `zigbee_peer` | `esp32s3` | `0x3FC8_DDC6` | `0x3FCB_0000` | `139,834 B` | `0` |
-| `cc2510_tx` | `esp32s3` | `0x3FC8_E426` | `0x3FCB_0000` | `138,202 B` | `0` |
-| `radar_init` | `esp32s3` | `0x3FC8_F3DE` | `0x3FCB_0000` | `134,178 B` | `0` |
-| `radar_resp` | `esp32s3` | `0x3FC9_1516` | `0x3FCB_0000` | `125,674 B` | `0` |
-| `cc2510_ping` / `cc2510_pong` | `esp32s3` | `0x3FC9_1A1E` | `0x3FCB_0000` | `124,386 B` | `0` |
-| `scan_rtsa` | `esp32s3` | `0x3FC9_3F72` | `0x3FCB_0000` | `114,830 B` | `0` |
-| `esb_prx` | `esp32s3` | `0x3FC9_5216` | `0x3FCB_0000` | `110,058 B` | `0` |
-| `esb_ptx` | `esp32s3` | `0x3FC9_527A` | `0x3FCB_0000` | `109,958 B` | `0` |
-| `ble_sniffer` | `esp32s3` | `0x3FC9_D346` | `0x3FCB_0000` | `76,986 B` | `0` |
-| `css_deep_rx` | `esp32s3` | `0x3FCA_3ED2` | `0x3FCB_0000` | `49,454 B` | `0` |
-| `multich_tx` | `esp32s3` | `0x3FCA_5232` | `0x3FCB_0000` | `44,494 B` | `0` |
-| `cc2510_rx` | `esp32s3` | `0x3FCA_B72E` | `0x3FCB_0000` | `18,642 B` | `0` |
-| `link_peer` | `esp32s3` | `0x3FCA_C6E2` | `0x3FCB_0000` | `14,622 B` | `0` |
-| `link_node` | `esp32s3` | `0x3FCA_C742` | `0x3FCB_0000` | `14,526 B` | `0` |
-| `bridge` | `esp32s3` | `0x3FCA_CF02` | `0x3FCB_0000` | `12,542 B` | `0` |
-| `ofdm_turbo_rx` | `esp32s3` | `0x3FCA_F0AE` | `0x3FCB_0000` | `3,922 B` | `0` |
-| `ofdm_turbo_tx` | `esp32s3` | `0x3FCA_F242` | `0x3FCB_0000` | `3,518 B` | `0` |
-| `multich_rx` | `esp32s3` | `0x3FCA_F71E` | `0x3FCB_0000` | `2,274 B` | `0` |
+| `css_deep_tx` | `esp32s3` | `0x3FC8_DE82` | `0x3FCB_0000` | `139,646 B` | `0` |
+| `zigbee_peer` | `esp32s3` | `0x3FC8_E4CE` | `0x3FCB_0000` | `138,034 B` | `0` |
+| `cc2510_tx` | `esp32s3` | `0x3FC8_EB26` | `0x3FCB_0000` | `136,410 B` | `0` |
+| `radar_init` | `esp32s3` | `0x3FC8_FAD6` | `0x3FCB_0000` | `132,394 B` | `0` |
+| `radar_resp` | `esp32s3` | `0x3FC9_1C0E` | `0x3FCB_0000` | `123,890 B` | `0` |
+| `cc2510_ping` / `cc2510_pong` | `esp32s3` | `0x3FC9_211E` | `0x3FCB_0000` | `122,594 B` | `0` |
+| `scan_rtsa` | `esp32s3` | `0x3FC9_41FA` | `0x3FCB_0000` | `114,182 B` | `0` |
+| `esb_prx` | `esp32s3` | `0x3FC9_592A` | `0x3FCB_0000` | `108,246 B` | `0` |
+| `esb_ptx` | `esp32s3` | `0x3FC9_598E` | `0x3FCB_0000` | `108,146 B` | `0` |
 | `otg_sdr` (`+bridge-usb-otg`) | `esp32s3` | `0x3FC9_6EE2` | `0x3FCB_0000` | `102,686 B` | `0` |
+| `ble_sniffer` | `esp32s3` | `0x3FC9_DA5E` | `0x3FCB_0000` | `75,170 B` | `0` |
 | `wifi_monitor` (`+bridge-usb-otg`) | `esp32s3` | `0x3FCA_2682` | `0x3FCB_0000` | `55,678 B` | `0` |
+| `css_deep_rx` | `esp32s3` | `0x3FCA_488A` | `0x3FCB_0000` | `46,966 B` | `0` |
 | `ble_ncm` (`+bridge-usb-ncm`) | `esp32s3` | `0x3FCA_4C16` | `0x3FCB_0000` | `46,058 B` | `0` |
+| `multich_tx` | `esp32s3` | `0x3FCA_5932` | `0x3FCB_0000` | `42,702 B` | `0` |
 | `wifi_ncm` (`+bridge-usb-ncm`) | `esp32s3` | `0x3FCA_716E` | `0x3FCB_0000` | `36,498 B` | `0` |
+| `bridge` | `esp32s3` | `0x3FCA_B09A` | `0x3FCB_0000` | `20,326 B` | `0` |
+| `cc2510_rx` | `esp32s3` | `0x3FCA_BE3A` | `0x3FCB_0000` | `16,838 B` | `0` |
+| `link_peer` | `esp32s3` | `0x3FCA_BF02` | `0x3FCB_0000` | `16,638 B` | `0` |
+| `link_node` | `esp32s3` | `0x3FCA_BF52` | `0x3FCB_0000` | `16,558 B` | `0` |
+| `ofdm_turbo_rx` | `esp32s3` | `0x3FCA_CB46` | `0x3FCB_0000` | `13,498 B` | `0` |
+| `ofdm_turbo_tx` | `esp32s3` | `0x3FCA_DDDE` | `0x3FCB_0000` | `8,738 B` | `0` |
 | `link_modem` (`+bridge-usb-ncm`) | `esp32s3` | `0x3FCA_F3E2` | `0x3FCB_0000` | `3,102 B` | `0` |
+| `multich_rx` | `esp32s3` | `0x3FCA_FDBA` | `0x3FCB_0000` | `582 B` | `0` |

@@ -1,9 +1,11 @@
-//! Clean-room bare-metal `ESP32-S3` RivieraWaves RW-BLE (`0x6003_1000`) hardware link-layer
-//! driver for zero-CPU high-throughput point-to-point data links.
+//! Bare-metal `ESP32-S3` RivieraWaves RW-BLE (`0x6003_1000`) hardware link-layer driver
+//! for zero-CPU high-throughput point-to-point data links.
 //!
 //! Register map, Exchange Memory 56-page DRAM translation table, and event-sequencer
 //! handshake build on MIT-licensed `esp-open-radio` silicon measurements (`E54`, `E67`,
-//! `E68`, `E70`, `E83`, `E84`, `E91`, `E93`, `E114`, `E124`, `E165`, `E169`, `E170`).
+//! `E68`, `E70`, `E83`, `E84`, `E91`, `E93`, `E114`, `E124`, `E165`, `E169`, `E170`),
+//! with LE 2M and Coded PHY (`S=2` / `S=8` ECO) timing/register fields reverse-engineered
+//! from ESP32-S3 `libbtdm_app.a`.
 
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering, fence};
@@ -98,6 +100,10 @@ const US_ENTRY_BEFORE_WINDOW: u64 = 35;
 const US_ENTRY_BEFORE_ANCHOR: u64 = 48;
 const US_DUR_STEADY: u16 = 0x054F;
 const ROOM_MARGIN_US: u32 = 2_200;
+/// Settle wait after clearing `RTC_DIG_PWC` Wi-Fi/BT power-down bits before releasing isolation.
+const RTC_POWER_DOMAIN_SETTLE_US: u32 = 20;
+/// Settle wait after configuring `SYS_BT_LPCK_DIV_*` (`40 MHz / 40 = 1 MHz` BT low-power clock).
+const BT_LPCK_DIV_SETTLE_US: u32 = 20;
 
 #[repr(C, align(1024))]
 struct EmBacking([u8; EM_BYTES]);
@@ -407,7 +413,7 @@ impl RwBleController {
 
         // 1. Power up Wi-Fi + BT domains and release isolation.
         sys_wr(RTC_DIG_PWC, sys_rd(RTC_DIG_PWC) & !((1 << 17) | (1 << 11)));
-        Delay::new().delay_micros(20);
+        Delay::new().delay_micros(RTC_POWER_DOMAIN_SETTLE_US);
         sys_wr(RTC_DIG_ISO, sys_rd(RTC_DIG_ISO) & !((1 << 28) | (1 << 22)));
 
         // 2. Enable BT + Wi-Fi common, BT MAC, BT BB, and BT LC clocks and pulse reset.
@@ -417,7 +423,7 @@ impl RwBleController {
         // 3. Configure 40 MHz XTAL / 40 = 1 MHz BT low-power clock (S3 S15 measured values).
         sys_wr(SYS_BT_LPCK_DIV_INT, 40);
         sys_wr(SYS_BT_LPCK_DIV_FRAC, 0x0400_1000);
-        Delay::new().delay_micros(20);
+        Delay::new().delay_micros(BT_LPCK_DIV_SETTLE_US);
 
         let ver = rd(O_VERSION);
         if ver != EXPECTED_VERSION {

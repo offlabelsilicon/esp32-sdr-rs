@@ -143,7 +143,7 @@ fn bfp_stage0_stage1(buf: &mut [Complex32], inverse: bool, mut peak: i32, exp: &
     // Stage 0 (half = 1, step = 2): all twiddles are (1, 0) -> zero multiplies.
     bfp_downshift_if_needed(buf, peak, exp);
     let mut next_peak = 0i32;
-    for pair in buf.chunks_exact_mut(2) {
+    for pair in buf.as_chunks_mut::<2>().0 {
         let (a, b) = (pair[0], pair[1]);
         let (r0, i0) = (a.re + b.re, a.im + b.im);
         let (r1, i1) = (a.re - b.re, a.im - b.im);
@@ -161,7 +161,7 @@ fn bfp_stage0_stage1(buf: &mut [Complex32], inverse: bool, mut peak: i32, exp: &
     if buf.len() >= 4 {
         bfp_downshift_if_needed(buf, peak, exp);
         next_peak = 0;
-        for quad in buf.chunks_exact_mut(4) {
+        for quad in buf.as_chunks_mut::<4>().0 {
             let (a0, b0) = (quad[0], quad[2]);
             let (r0, i0) = (a0.re + b0.re, a0.im + b0.im);
             let (r2, i2) = (a0.re - b0.re, a0.im - b0.im);

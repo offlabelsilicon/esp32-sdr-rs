@@ -48,7 +48,7 @@ pub(crate) const fn ltf_sign(k: i8) -> i32 {
 const fn stf_sign(k: i8) -> i32 {
     const STF_MASK: u32 = 0b01_1010_0111_0010_1100_1001_1010;
     let idx = if k < 0 {
-        ((k + 26) / 2) as u32
+        i8::midpoint(k, 26) as u32
     } else {
         (13 + (k / 2) - 1) as u32
     };

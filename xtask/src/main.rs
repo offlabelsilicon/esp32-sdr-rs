@@ -508,7 +508,60 @@ fn fw_build_all(root: &Path, enable_tx: bool) -> Result<(), String> {
             "--bins",
         ],
         &format!("cargo +esp build --release ({s3_feats} bins)"),
-    )
+    )?;
+    fw_cargo(
+        root,
+        &env_vars,
+        &[
+            "build",
+            "--release",
+            "--target",
+            "xtensa-esp32s3-none-elf",
+            "--no-default-features",
+            "--features",
+            "esp32s3,bridge-usb-otg",
+            "--bin",
+            "otg_sdr",
+        ],
+        "cargo +esp build --release (otg_sdr +usb-otg)",
+    )?;
+    if enable_tx {
+        fw_cargo(
+            root,
+            &env_vars,
+            &[
+                "build",
+                "--release",
+                "--target",
+                "xtensa-esp32s3-none-elf",
+                "--no-default-features",
+                "--features",
+                "esp32s3,tx,bridge-usb-otg",
+                "--bin",
+                "wifi_monitor",
+            ],
+            "cargo +esp build --release (wifi_monitor +usb-otg)",
+        )?;
+        fw_cargo(
+            root,
+            &env_vars,
+            &[
+                "build",
+                "--release",
+                "--target",
+                "xtensa-esp32s3-none-elf",
+                "--no-default-features",
+                "--features",
+                "esp32s3,tx,bridge-usb-ncm",
+                "--bin",
+                "ble_ncm",
+                "--bin",
+                "wifi_ncm",
+            ],
+            "cargo +esp build --release (ble_ncm + wifi_ncm +usb-ncm)",
+        )?;
+    }
+    Ok(())
 }
 
 fn fw_clippy(root: &Path) -> Result<(), String> {
@@ -540,9 +593,21 @@ fn fw_clippy(root: &Path) -> Result<(), String> {
         ),
         (
             "xtensa-esp32s3-none-elf",
+            "esp32s3,tx,ota-dump",
+            None,
+            "cargo +esp clippy (esp32s3 +tx, +ota-dump bins)",
+        ),
+        (
+            "xtensa-esp32s3-none-elf",
             "esp32s3,tx,bridge-usb-jtag",
             Some("bridge"),
             "cargo +esp clippy (bridge +usb-jtag)",
+        ),
+        (
+            "xtensa-esp32s3-none-elf",
+            "esp32s3,tx,bridge-usb-jtag",
+            Some("link_modem"),
+            "cargo +esp clippy (link_modem +usb-jtag)",
         ),
         (
             "xtensa-esp32s3-none-elf",
@@ -650,8 +715,8 @@ fn usage() -> &'static str {
      flags:\n\
        --tx                                       enable compile-time RF TX (`--features tx`)\n\
        --usb-jtag                                 use native USB-Serial-JTAG on `bridge` / `link-modem`\n\
-       --usb-otg                                  use native USB-OTG CDC-ACM on `link-modem`\n\
-       --usb-ncm                                  use driverless USB-OTG CDC-NCM NIC on `link-modem`\n\
+       --usb-otg                                  use native USB-OTG CDC-ACM (`link-modem`; default for `otg-sdr`/`wifi-monitor`)\n\
+       --usb-ncm                                  use driverless USB-OTG CDC-NCM NIC (`link-modem`; default for `ble-ncm`/`wifi-ncm`)\n\
        --plot                                     regenerate scientific plots in docs/plots/"
 }
 

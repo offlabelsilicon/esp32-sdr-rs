@@ -674,7 +674,7 @@ mod tests {
         let mut ext = BurstExtractor::<8_192>::new();
         let mut scratch = Cc2510Scratch::new();
         let mut decoded = std::vec::Vec::new();
-        for chunk in stream.chunks_exact(4_096) {
+        for chunk in stream.as_chunks::<4_096>().0 {
             ext.push_chunk(chunk, BurstGateConfig::FAST_ISM, |burst| {
                 demod_iq10_window(
                     Cc2510Profile::Turbo1m,

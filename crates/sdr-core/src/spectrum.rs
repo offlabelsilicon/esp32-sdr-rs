@@ -76,7 +76,7 @@ impl Spectrum83 {
         }
 
         let mut bin_acc = [0u64; 64];
-        for blk in words.chunks_exact(64) {
+        for blk in words.as_chunks::<64>().0 {
             // Subtract Q3 fractional block mean (8x upscaled, reducing DC quantization
             // residual by 18 dB) so Hann windowing leaves minimal LO DC leakage in bin 0.
             let mut sum_i = 0i32;
@@ -135,7 +135,7 @@ impl Spectrum83 {
                 self.power_db_q4[idx] = db_q4;
             } else {
                 self.power_db_q4[idx] =
-                    ((i32::from(self.power_db_q4[idx]) + i32::from(db_q4)) / 2) as i16;
+                    i32::midpoint(i32::from(self.power_db_q4[idx]), i32::from(db_q4)) as i16;
             }
             self.frames[idx] = self.frames[idx].saturating_add(num_blocks as u16);
         }
@@ -189,7 +189,7 @@ impl Spectrum83 {
                 self.power_db_q4[idx] = db_q4;
             } else {
                 self.power_db_q4[idx] =
-                    ((i32::from(self.power_db_q4[idx]) + i32::from(db_q4)) / 2) as i16;
+                    i32::midpoint(i32::from(self.power_db_q4[idx]), i32::from(db_q4)) as i16;
             }
             self.frames[idx] = self.frames[idx].saturating_add(num_blocks as u16);
         }
@@ -212,10 +212,8 @@ impl Spectrum83 {
         }
         let mut bin_acc = [0u64; 256];
 
-        for blk in words.chunks_exact(256) {
-            if let Ok(arr) = <&[u32; 256]>::try_from(blk) {
-                accel.fft256_power_iq10_block(arr, fft_buf, &mut bin_acc);
-            }
+        for arr in words.as_chunks::<256>().0 {
+            accel.fft256_power_iq10_block(arr, fft_buf, &mut bin_acc);
         }
         self.apply_bin_acc_80m(lo_khz, half_span_mhz, num_blocks, &bin_acc);
     }

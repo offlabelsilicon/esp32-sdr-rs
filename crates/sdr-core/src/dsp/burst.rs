@@ -87,7 +87,7 @@ pub fn find_burst_window_iq10(words: &[u32], cfg: BurstGateConfig) -> Option<(us
     let mut pwr = [0u32; MAX_BLKS];
     let mut min_p = u32::MAX;
     let mut max_p = 0u32;
-    for (b, chunk) in words[..nblks * BLK].chunks_exact(BLK).enumerate() {
+    for (b, chunk) in words[..nblks * BLK].as_chunks::<BLK>().0.iter().enumerate() {
         let mut acc = 0u32;
         for &w in chunk.iter().step_by(stride) {
             let s = Sample::from_esp_iq10(w);
@@ -151,9 +151,12 @@ pub struct BurstExtractor<const MAX_WORDS: usize> {
     buf: [u32; MAX_WORDS],
 }
 
+/// Fixed energy-gate block size in `16 MS/s` samples (`16 us`).
+const BURST_BLOCK: usize = 256;
+
 impl<const MAX_WORDS: usize> BurstExtractor<MAX_WORDS> {
     /// Block size in `16 MS/s` samples (`16 us`).
-    pub const BLOCK: usize = 256;
+    pub const BLOCK: usize = BURST_BLOCK;
 
     /// Creates a reset burst extractor suitable for a `static`.
     #[must_use]
@@ -252,12 +255,11 @@ impl<const MAX_WORDS: usize> BurstExtractor<MAX_WORDS> {
             words = &words[need..];
         }
 
-        let mut chunks = words.chunks_exact(Self::BLOCK);
-        for blk in &mut chunks {
+        let (chunks, rem) = words.as_chunks::<BURST_BLOCK>();
+        for blk in chunks {
             cursor = cursor.wrapping_add(Self::BLOCK as u32);
             self.process_block(cursor, blk, cfg, &mut on_burst);
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             self.tail[..rem.len()].copy_from_slice(rem);
             self.tail_len = rem.len();

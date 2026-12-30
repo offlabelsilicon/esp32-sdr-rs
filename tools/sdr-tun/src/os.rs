@@ -19,6 +19,7 @@ extern "C" fn handle_signal(_sig: libc::c_int) {
 
 /// Installs `SIGINT` and `SIGTERM` handlers so rollbackable tuning always cleans up.
 pub fn install_signal_handlers() {
+    // SAFETY: `handle_signal` is an async-signal-safe `extern "C"` function that only sets an `AtomicBool`.
     unsafe {
         libc::signal(
             libc::SIGINT,
@@ -46,6 +47,7 @@ impl SerialPort {
     pub fn open(path: &str, baud: u32) -> io::Result<Self> {
         let cpath = CString::new(path)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
+        // SAFETY: `cpath` is a NUL-terminated C string; `open` returns a new fd or -1.
         let raw_fd = unsafe {
             libc::open(
                 cpath.as_ptr(),
@@ -55,13 +57,17 @@ impl SerialPort {
         if raw_fd < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `raw_fd >= 0` is a newly opened, uniquely owned POSIX file descriptor.
         let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
 
+        // SAFETY: `libc::termios` is a plain C struct safe to zero-initialize before `tcgetattr`.
         let mut tio: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is open and `&raw mut tio` points to a valid `libc::termios`.
         if unsafe { libc::tcgetattr(fd.as_raw_fd(), &raw mut tio) } != 0 {
             return Err(io::Error::last_os_error());
         }
 
+        // SAFETY: `tio` is an initialized `libc::termios` struct.
         unsafe { libc::cfmakeraw(&raw mut tio) };
         tio.c_cflag |= libc::CLOCAL | libc::CREAD;
         // Disable HUPCL so closing the serial port never drops DTR/RTS into ESP32 reset/bootloader.
@@ -87,10 +93,12 @@ impl SerialPort {
                     ));
                 }
             };
+            // SAFETY: `tio` is valid; `cfsetispeed`/`cfsetospeed` only update speed fields in `tio`.
             unsafe {
                 libc::cfsetispeed(&raw mut tio, speed);
                 libc::cfsetospeed(&raw mut tio, speed);
             }
+            // SAFETY: `fd` is open and `&raw const tio` points to a valid `libc::termios`.
             if unsafe { libc::tcsetattr(fd.as_raw_fd(), libc::TCSANOW, &raw const tio) } != 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -100,14 +108,17 @@ impl SerialPort {
         {
             const IOSSIOSPEED: libc::c_ulong = 0x8004_5402;
             // Set standard 115200 first, then apply exact custom speed via IOSSIOSPEED.
+            // SAFETY: `tio` is valid; `cfsetispeed`/`cfsetospeed` only update speed fields in `tio`.
             unsafe {
                 libc::cfsetispeed(&raw mut tio, libc::B115200);
                 libc::cfsetospeed(&raw mut tio, libc::B115200);
             }
+            // SAFETY: `fd` is open and `&raw const tio` points to a valid `libc::termios`.
             if unsafe { libc::tcsetattr(fd.as_raw_fd(), libc::TCSANOW, &raw const tio) } != 0 {
                 return Err(io::Error::last_os_error());
             }
             let speed: libc::speed_t = libc::speed_t::from(baud);
+            // SAFETY: `IOSSIOSPEED` expects a pointer to `libc::speed_t` on an open macOS TTY fd.
             if unsafe { libc::ioctl(fd.as_raw_fd(), IOSSIOSPEED, &raw const speed) } != 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -115,6 +126,7 @@ impl SerialPort {
 
         // Deassert DTR and RTS so CH343/CP2102 ESP32 devkits stay cleanly in normal run mode.
         let modem_bits: libc::c_int = libc::TIOCM_DTR | libc::TIOCM_RTS;
+        // SAFETY: `TIOCMBIC` expects a pointer to `libc::c_int`; `fd` is an open TTY fd.
         unsafe {
             libc::ioctl(fd.as_raw_fd(), libc::TIOCMBIC as _, &raw const modem_bits);
             libc::tcflush(fd.as_raw_fd(), libc::TCIOFLUSH);
@@ -128,6 +140,7 @@ impl SerialPort {
     }
 
     pub fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        // SAFETY: `self.fd` is open and `buf` is valid for writes of `buf.len()` bytes.
         let n = unsafe { libc::read(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
         if n < 0 {
             let err = io::Error::last_os_error();
@@ -141,6 +154,7 @@ impl SerialPort {
 
     pub fn write_all_blocking(&self, mut data: &[u8]) -> io::Result<()> {
         while !data.is_empty() {
+            // SAFETY: `self.fd` is open and `data` is valid for reads of `data.len()` bytes.
             let n = unsafe { libc::write(self.fd.as_raw_fd(), data.as_ptr().cast(), data.len()) };
             if n < 0 {
                 let err = io::Error::last_os_error();
@@ -152,6 +166,7 @@ impl SerialPort {
                         events: libc::POLLOUT,
                         revents: 0,
                     };
+                    // SAFETY: `&raw mut pfd` points to a valid 1-element `libc::pollfd`.
                     unsafe { libc::poll(&raw mut pfd, 1, 5) };
                     continue;
                 }
@@ -186,10 +201,12 @@ impl TunDevice {
         }
 
         let path = CString::new("/dev/net/tun").expect("valid path");
+        // SAFETY: `path` is a valid NUL-terminated C string; `open` returns a new fd or -1.
         let raw_fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
         if raw_fd < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `raw_fd >= 0` is a newly opened, uniquely owned POSIX file descriptor.
         let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
 
         let mut ifr = IfReq {
@@ -201,6 +218,7 @@ impl TunDevice {
         let copy_len = bytes.len().min(libc::IFNAMSIZ - 1);
         ifr.ifr_name[..copy_len].copy_from_slice(&bytes[..copy_len]);
 
+        // SAFETY: `TUNSETIFF` expects a pointer to `#[repr(C)] IfReq` on `/dev/net/tun`.
         if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF as _, &raw mut ifr) } < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -237,10 +255,12 @@ impl TunDevice {
             sc_reserved: [u32; 5],
         }
 
+        // SAFETY: Valid macOS `PF_SYSTEM` control socket arguments; returns fd or -1.
         let raw_fd = unsafe { libc::socket(libc::PF_SYSTEM, libc::SOCK_DGRAM, SYSPROTO_CONTROL) };
         if raw_fd < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `raw_fd >= 0` is a newly created, uniquely owned socket descriptor.
         let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
 
         let mut info = CtlInfo {
@@ -249,6 +269,7 @@ impl TunDevice {
         };
         let ctl = b"com.apple.net.utun_control";
         info.ctl_name[..ctl.len()].copy_from_slice(ctl);
+        // SAFETY: `CTLIOCGINFO` expects a pointer to `#[repr(C)] CtlInfo` on a `SYSPROTO_CONTROL` socket.
         if unsafe { libc::ioctl(fd.as_raw_fd(), CTLIOCGINFO, &raw mut info) } < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -261,6 +282,7 @@ impl TunDevice {
             sc_unit: 0, // kernel assigns next free utunN
             sc_reserved: [0; 5],
         };
+        // SAFETY: `addr` is a valid `#[repr(C)] SockAddrCtl` whose exact byte size is passed to `connect`.
         if unsafe {
             libc::connect(
                 fd.as_raw_fd(),
@@ -272,13 +294,16 @@ impl TunDevice {
             return Err(io::Error::last_os_error());
         }
 
+        // SAFETY: `fd` is an open socket descriptor; `F_GETFL`/`F_SETFL` take no pointer arguments.
         let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
         if flags >= 0 {
+            // SAFETY: `fd` is open and `flags | O_NONBLOCK` is a valid file-status flag bitmask.
             unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
         }
 
         let mut name_buf = [0u8; 64];
         let mut name_len = name_buf.len() as libc::socklen_t;
+        // SAFETY: `name_buf` is valid for writes up to `name_len` bytes, and `&raw mut name_len` is valid.
         if unsafe {
             libc::getsockopt(
                 fd.as_raw_fd(),
@@ -311,6 +336,7 @@ impl TunDevice {
     pub fn try_read_packet(&self, out: &mut [u8]) -> io::Result<usize> {
         #[cfg(target_os = "linux")]
         {
+            // SAFETY: `self.fd` is open and `out` is valid for writes of `out.len()` bytes.
             let n = unsafe { libc::read(self.fd.as_raw_fd(), out.as_mut_ptr().cast(), out.len()) };
             if n < 0 {
                 let err = io::Error::last_os_error();
@@ -325,6 +351,7 @@ impl TunDevice {
         {
             let mut tmp = [0u8; 2_048];
             let max_n = tmp.len().min(out.len().saturating_add(4));
+            // SAFETY: `self.fd` is open and `max_n <= tmp.len()`.
             let n = unsafe { libc::read(self.fd.as_raw_fd(), tmp.as_mut_ptr().cast(), max_n) };
             if n < 0 {
                 let err = io::Error::last_os_error();
@@ -350,6 +377,7 @@ impl TunDevice {
         }
         #[cfg(target_os = "linux")]
         {
+            // SAFETY: `self.fd` is open and `pkt` is valid for reads of `pkt.len()` bytes.
             let n = unsafe { libc::write(self.fd.as_raw_fd(), pkt.as_ptr().cast(), pkt.len()) };
             if n < 0 {
                 let err = io::Error::last_os_error();
@@ -373,6 +401,7 @@ impl TunDevice {
             }
             tmp[0..4].copy_from_slice(&af.to_be_bytes());
             tmp[4..4 + pkt.len()].copy_from_slice(pkt);
+            // SAFETY: `self.fd` is open and `pkt.len() + 4 <= tmp.len()`.
             let n = unsafe { libc::write(self.fd.as_raw_fd(), tmp.as_ptr().cast(), pkt.len() + 4) };
             if n < 0 {
                 let err = io::Error::last_os_error();
@@ -402,6 +431,7 @@ pub fn poll_fds(serial_fd: RawFd, tun_fd: Option<RawFd>, timeout_ms: i32) -> (bo
         },
     ];
     let nfds: libc::nfds_t = if tun_fd.is_some() { 2 } else { 1 };
+    // SAFETY: `pfds` holds 2 initialized `libc::pollfd` entries and `nfds <= 2`.
     let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
     if rc <= 0 {
         return (false, false);

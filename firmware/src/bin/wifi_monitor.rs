@@ -25,6 +25,7 @@ use esp_hal::clock::CpuClock;
 use esp_hal::system::{CpuControl, Stack};
 use esp_hal::time::{Duration, Instant};
 use esp_hal::uart::{Config as UartConfig, Uart};
+use esp32_sdr_fw::hal::bss_dma_bounds;
 use esp32_sdr_fw::hal::esp32s3::usb_otg::{USB_OTG_EP_OUT_BUF_LEN, UsbOtgSerial};
 use esp32_sdr_fw::hal::esp32s3::wifi_mac::{WIFI_MAX_MPDU, WifiMac, WifiRate};
 use esp32_sdr_fw::hal::spsc::SpscChannel;
@@ -232,6 +233,12 @@ fn main() -> ! {
         uart,
         "\r\n[wifi-monitor] booting mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ch={DEFAULT_CHANNEL}",
         base_mac[0], base_mac[1], base_mac[2], base_mac[3], base_mac[4], base_mac[5],
+    );
+    let (bss_end, dma_base) = bss_dma_bounds();
+    assert!(bss_end <= dma_base, ".bss overlaps 0x3FCB_0000 ceiling");
+    let _ = writeln!(
+        uart,
+        "[WARN] RF TX enabled (--features tx): operator is responsible for complying with local RF regulations, band plans, and power limits."
     );
 
     let mut mac = WifiMac::new(base_mac, DEFAULT_CHANNEL).expect("WifiMac bringup");

@@ -394,8 +394,7 @@ impl ZigbeeRxState {
         let mut has_prev = self.has_prev;
         let mut wr = self.wr;
         let mut blk_peak_cross = 0i32;
-        let chunks = slice.chunks_exact(4);
-        let rem = chunks.remainder();
+        let (chunks, rem) = slice.as_chunks::<4>();
         if tracking {
             // Fast path while tracking an active frame: DC is frozen and quiet-block
             // gating is unused, so skip per-sample DC/peak bookkeeping.
@@ -608,7 +607,7 @@ impl ZigbeeRxState {
 
         // Gentle ±1 sample timing lock check every 16 bytes for long 127 B frames using
         // the just-decoded symbol `nib` (`2` single-symbol correlations instead of `48`).
-        if self.byte_idx % 16 == 0 {
+        if self.byte_idx.is_multiple_of(16) {
             let sym_pos = self.next_sym - 64;
             let sm = self.corr_known_sym(sym_pos - 1, nib);
             let sp = self.corr_known_sym(sym_pos + 1, nib);

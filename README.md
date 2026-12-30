@@ -7,7 +7,7 @@ A **modular, bare-metal `#![no_std]` Rust software-defined radio (SDR) framework
 - **27 bare-metal apps, native USB-OTG / CDC-NCM NICs, `sdr-otg` & `sdr-tun` host tools (`firmware/src/bin/`, `tools/`)** — Standalone binaries covering standard 2.4 GHz / DECT protocols, bare-metal 802.11g/n & RW-BLE driverless encrypted Ethernet NICs (`wifi_ncm`, `ble_ncm`, `link_modem`), USB-OTG 802.11 Radiotap/PCAPNG monitor (`wifi_monitor`) & `rtl_tcp`/80 MHz RTSA/SigMF SDR (`otg_sdr`), simultaneous 4-protocol FDM, active radar, and a COBS+CRC16 host RPC bridge.
 
 > **Transparency & Provenance**
-> Built iteratively with AI assistance on top of published community reverse-engineering of the ESP32/ESP32-S3 radio front-end (see [Credits](#credits--upstream-research)). Every DSP crate is unit-tested on host, and live figures in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) come from physical ESP32-S3 and ESP32 silicon—including single-core variance and compile-only paths.
+> Built iteratively with AI assistance on top of published community reverse-engineering of the ESP32/ESP32-S3 radio front-end (see [Credits](#credits--upstream-research)), plus bare-metal 802.11 MAC (`wifi_mac.rs`) and RW-BLE (`rw_ble.rs`) register sequences reverse-engineered directly from ESP32-S3 `libpp.a` / `libbtdm_app.a` disassembly and MIT-licensed `esp-open-radio` silicon measurements. Every DSP crate is unit-tested on host, and live figures in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) come from physical ESP32-S3 and ESP32 silicon—including single-core variance and compile-only paths.
 
 ![Live over-the-air ESP32-S3 signal gallery](docs/plots/waveforms_4panel.png)
 *Live over-the-air `2,475 MHz` captures on `ESP32-S3-N8R2` (tracked in `docs/ota_silicon_data.json`, reproduced by `cargo xtask demo --plot`): 64-QAM OFDM constellation (`22.3 dB` MER), sub-noise CSS SF10 dechirp peak, 4-protocol fixed-LO FDM spectrum, and `80 MS/s` Zadoff-Chu indoor CIR.*
@@ -20,7 +20,7 @@ A **modular, bare-metal `#![no_std]` Rust software-defined radio (SDR) framework
 | :--- | :--- | :--- | :--- |
 | **Custom Adaptive Encrypted Link** | [`sdr-link`](crates/sdr-link) | ESP32-S3 (RX/TX) | Adaptive 8-tier negotiated `MCS 0–7` (13 PHY tiers incl. `css-deep` to `-17.2 dB`), AES-128-CCM, SACK, HARQ, CSA *(see below)* |
 | **IEEE 802.15.4 / Zigbee** | [`sdr-zigbee`](crates/sdr-zigbee) | ESP32-S3 (RX/TX) | `250 kbps` O-QPSK DSSS + Imm-ACK; **`100%`** (`36/36`) across full `22–127 B` MTU (`2.56–5.90 ms` min RTT) |
-| **Bare-Metal 802.11g/n MAC & NIC** | `wifi-ncm`, `wifi-monitor` | ESP32-S3 (RX/TX) | Clean-room `0x6003_3000` MAC (zero `libnet80211`/`libpp`): driverless `cdc_ncm` NIC w/ HW SIFS+ACK, dynamic rate (`6M..MCS7 65M`), CMAC session auth + HW AES-CCM (**`2.14–3.10 Mbps` TCP rx**, **`2.20 Mbps` 0%-loss UDP rx**, **`4.1 ms` min ping**); USB-OTG Radiotap/PCAPNG monitor + raw TX injection |
+| **Bare-Metal 802.11g/n MAC & NIC** | `wifi-ncm`, `wifi-monitor` | ESP32-S3 (RX/TX) | Bare-metal `0x6003_3000` MAC (zero `libnet80211`/`libpp`): driverless `cdc_ncm` NIC w/ HW SIFS+ACK, dynamic rate (`6M..MCS7 65M`), 4-msg CMAC session auth + HW AES-CCM (**`2.14–3.10 Mbps` TCP rx**, **`2.20 Mbps` 0%-loss UDP rx**, **`4.1 ms` min ping**); USB-OTG Radiotap/PCAPNG monitor + raw TX injection |
 | **Bluetooth Low Energy** | [`sdr-ble`](crates/sdr-ble), `ble-ncm` | ESP32-S3 (RX/TX) | `LE 1M / 2M` SDR sniffer + bare-metal RW-BLE (`0x6003_1000`) encrypted `cdc_ncm` NIC supporting **LE 1M / 2M / Coded S=2 / Coded S=8**, 37-ch CSA #2 AFH, CMAC session keys (**`526 kbps` LE 2M TCP rx**, **`478 kbps` 0%-loss UDP rx**; full-MTU `1,200 B` ping + TCP/UDP verified on `S=2` & `S=8`) |
 | **USB-OTG Raw SDR (`rtl_tcp` / RTSA / SigMF)** | `otg-sdr`, [`sdr-otg`](tools/sdr-otg) | ESP32-S3 (RX) | Native USB-OTG `400 kS/s` `rtl_tcp` server (`1.84–2.79 GHz`), `80 MHz` RTSA waterfall, `80 MS/s` SigMF burst capture, and `wifi-pcap` Radiotap/PCAPNG bridge |
 | **Nordic ESB (`nRF24`)** | [`sdr-esb`](crates/sdr-esb) | S3 (RX/TX), ESP32 (RX) | `1 Mbps` 2-GFSK + Auto-ACK + HID parser (**`1,039–1,105 ack/s`**, `99.3–99.9%` ACK on S3) |
@@ -49,6 +49,9 @@ Beyond standard radios, `esp32-sdr-rs` ships **`sdr-link`** — a custom PHY + M
 ![ESP32-S3 over-the-air performance envelope](docs/plots/rf_envelope.png)
 *Left: `sdr-link` 13-tier Pareto frontier (`-16.2 dB` to `+20.5 dB`). Right: bidirectional protocol RTT latency before (`ea9a2e0`) vs. current build.*
 
+![Bare-metal encrypted driverless NIC benchmarks on ESP32-S3](docs/plots/nic_benchmarks.png)
+*Live two-board ESP32-S3 bare-metal hardware MAC/LL driverless CDC-NCM NICs (`wifi_ncm` 802.11n MCS7 and `ble_ncm` LE 2M / Coded S=2 / Coded S=8, HW AES-128-CCM + 4-message CMAC `SessionAuth`, MTU 1280, shared 12 Mbps USB TT): receiver goodput and 0%-loss ping RTT.*
+
 ![Live silicon before vs. after comparison across ESP32-S3 and classic ESP32](docs/plots/ota_before_after.png)
 *Live silicon comparison (`ea9a2e0` baseline vs. current build): throughput speedups, delivery rates (including single-core variance), stall/latency reductions, and native `40 MS/s` `CC2510 TURBO-10M` progression. Full tables, medians/ranges, and ELF audits live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md); silicon register details live in [docs/HARDWARE_NOTES.md](docs/HARDWARE_NOTES.md).*
 
@@ -71,8 +74,8 @@ esp32-sdr-rs/
 ├── firmware/               # Cross-compiled bare-metal firmware (+esp)
 │   ├── src/hal/            # Layer 2: SoC HALs (esp32, esp32s3, PIE SIMD ASM, SPSC, HW AES)
 │   ├── src/boot.rs         #   Shared clock, UART, .bss-vs-DMA bounds check, and TX warning banner
-│   └── src/bin/            # Layer 3: 23 standalone firmware apps (incl. `link_modem` NIC)
-├── tools/                  # Native Rust `sdr-tun` L3 TUN daemon + Python host bridge & plot scripts
+│   └── src/bin/            # Layer 3: 27 standalone firmware apps (incl. `wifi_ncm`, `ble_ncm`, `link_modem`, `wifi_monitor`, `otg_sdr`)
+├── tools/                  # Native Rust `sdr-tun` (L3 TUN) & `sdr-otg` (`rtl_tcp`/RTSA/SigMF/`wifi-pcap`) + Python bridge & plots
 ├── xtask/                  # Workspace CLI (`list`, `test`, `demo`, `clippy`, `build`, `flash`)
 └── docs/                   # BENCHMARKS.md, HARDWARE_NOTES.md, EXTENDING.md, plots, and capture JSON
 ```
@@ -99,7 +102,7 @@ esp32-sdr-rs/
 
 ### 1. Host Tests & Zero-Hardware Demo (No ESP Toolchain Needed)
 
-All 9 DSP/protocol crates build and test on standard stable Rust (`>= 1.85`):
+All 9 DSP/protocol crates build and test on standard stable Rust (`>= 1.88`):
 
 ```bash
 cargo xtask test           # fmt, clippy (with & without crypto-ccm), unit tests, rustdoc
@@ -126,14 +129,30 @@ cargo install espup espflash
 espup install
 source ~/export-esp.sh
 
-cargo xtask list                                # list all 23 apps & TX requirements
+cargo xtask list                                # list all 27 apps & TX requirements
 cargo xtask build scan-rtsa                     # RX-only build
 cargo xtask flash scan-rtsa /dev/ttyUSB0
-cargo xtask build link-modem --tx               # dual-core encrypted NIC (UART @ 4 Mbaud)
+cargo xtask build wifi-ncm --tx                 # bare-metal 802.11g/n encrypted driverless CDC-NCM NIC
+cargo xtask build ble-ncm --tx                  # bare-metal RW-BLE (1M/2M/S2/S8) driverless CDC-NCM NIC
+cargo xtask build wifi-monitor --tx             # bare-metal 802.11 USB-OTG Radiotap/PCAPNG monitor + TX
+cargo xtask build otg-sdr                       # RX-only native USB-OTG rtl_tcp / 80 MHz RTSA / SigMF SDR
+cargo xtask build link-modem --tx               # dual-core adaptive SDR NIC (UART @ 4 Mbaud)
 cargo xtask build link-modem --tx --usb-otg     # optional native USB-OTG CDC-ACM transport
 cargo xtask build link-modem --tx --usb-ncm     # driverless USB-OTG CDC-NCM Ethernet NIC (no daemon)
 cargo xtask flash link-modem /dev/ttyUSB0 --tx
 cargo xtask clippy                              # lint host + all firmware feature matrices
+```
+
+### 3b. Native USB-OTG SDR & 802.11 Monitor (`otg_sdr` / `wifi_monitor` + `sdr-otg`)
+
+```bash
+# Stream 400 kS/s IQ to SDR++ / GQRX / rtl_433 over rtl_tcp:
+cargo run --release -p sdr-otg -- --port /dev/ttyACM0 rtl-tcp --listen 127.0.0.1:1234
+# Live 80 MHz wideband RTSA waterfall or 80 MS/s SigMF burst capture:
+cargo run --release -p sdr-otg -- --port /dev/ttyACM0 rtsa --avg 8
+cargo run --release -p sdr-otg -- --port /dev/ttyACM0 burst --freq-khz 2422000 --out capture.sigmf-data
+# Capture bare-metal 802.11 Radiotap/PCAPNG (or pipe live to Wireshark via --out -):
+cargo run --release -p sdr-otg -- --port /dev/ttyACM0 wifi-pcap --channel 6 --out wifi.pcapng
 ```
 
 ### 4. Encrypted IPv4 / IPv6 Packet-Radio Tunnel (`link_modem` + `sdr-tun`)
@@ -196,6 +215,7 @@ This project stands directly on the shoulders of the open ESP32 SDR reverse-engi
 - **[jochenhammes/esp32-sdr-trx](https://github.com/jochenhammes/esp32-sdr-trx)** (0BSD) — ESP32-S3 transceiver register mappings and hardware timing notes.
 - **[jonathanmuller/NoModem](https://github.com/jonathanmuller/NoModem)** (AGPL-3.0, referenced for public hardware findings only; no AGPL source code is included) — ESP32 radio register discoveries and baseband DMA analysis.
 - **[ESP-DECT/esp-dect](https://github.com/ESP-DECT/esp-dect)** — Classic ESP32 `1.88–1.90 GHz` DECT reception findings and `RX_LO` divider notes.
+- **[simantic-dev/esp-open-radio](https://github.com/simantic-dev/esp-open-radio)** (MIT, Copyright © 2026 The esp-open-radio contributors) — Silicon measurements of the ESP32-S3 RivieraWaves RW-BLE (`0x6003_1000`) register map, Exchange Memory paging, and event-sequencer handshake referenced in `rw_ble.rs`.
 - **[Keven-Crick/esp32-space-observatory](https://github.com/Keven-Crick/esp32-space-observatory)** (GPL-3.0) — Inspiration for single-cycle `nop.n` sled `CCOUNT` trigger alignment and cached-register PLL hopping.
 - **[esp-rs / esp-hal](https://github.com/esp-rs/esp-hal)** and **[RustCrypto](https://github.com/RustCrypto)** (`aes`, `ccm`, `zeroize`, `subtle`) — Bare-metal Rust HAL and audited `no_std` cryptography.
 

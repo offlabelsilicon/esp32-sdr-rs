@@ -370,7 +370,7 @@ impl<const RING_CHIPS: usize> CssState<RING_CHIPS> {
             return;
         }
         let sum = signed_mod((up_pk as i32) + (best_dn_pk as i32), mi);
-        let cfo_coarse = (sum + if sum >= 0 { 1 } else { -1 }) / 2;
+        let cfo_coarse = i32::midpoint(sum, if sum >= 0 { 1 } else { -1 });
         let tau = ((best_dn_pk as i32) - cfo_coarse).rem_euclid(mi);
         let offset = if hits >= 3 {
             tau

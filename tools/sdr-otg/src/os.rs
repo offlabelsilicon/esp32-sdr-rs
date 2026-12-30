@@ -17,6 +17,7 @@ extern "C" fn handle_signal(_sig: libc::c_int) {
 }
 
 pub fn install_signal_handlers() {
+    // SAFETY: `handle_signal` is an async-signal-safe `extern "C"` function that only sets an `AtomicBool`.
     unsafe {
         libc::signal(
             libc::SIGINT,
@@ -43,6 +44,7 @@ impl SerialPort {
     pub fn open(path: &str) -> io::Result<Self> {
         let cpath = CString::new(path)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
+        // SAFETY: `cpath` is a NUL-terminated C string; `open` returns a new fd or -1.
         let raw_fd = unsafe {
             libc::open(
                 cpath.as_ptr(),
@@ -52,26 +54,33 @@ impl SerialPort {
         if raw_fd < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `raw_fd >= 0` is a newly opened, uniquely owned POSIX file descriptor.
         let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
 
+        // SAFETY: `libc::termios` is a plain C struct safe to zero-initialize before `tcgetattr`.
         let mut tio: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is open and `&raw mut tio` points to a valid `libc::termios`.
         if unsafe { libc::tcgetattr(fd.as_raw_fd(), &raw mut tio) } != 0 {
             return Err(io::Error::last_os_error());
         }
 
+        // SAFETY: `tio` is an initialized `libc::termios` struct.
         unsafe { libc::cfmakeraw(&raw mut tio) };
         tio.c_cflag |= libc::CLOCAL | libc::CREAD;
         tio.c_cflag &= !(libc::PARENB | libc::CSTOPB | libc::CRTSCTS | libc::HUPCL);
         tio.c_cc[libc::VMIN] = 0;
         tio.c_cc[libc::VTIME] = 0;
 
+        // SAFETY: `tio` is valid; `cfsetispeed`/`cfsetospeed` only mutate speed fields in `tio`.
         unsafe {
             libc::cfsetispeed(&raw mut tio, libc::B115200);
             libc::cfsetospeed(&raw mut tio, libc::B115200);
         }
+        // SAFETY: `fd` is open and `&raw const tio` points to a valid `libc::termios`.
         if unsafe { libc::tcsetattr(fd.as_raw_fd(), libc::TCSANOW, &raw const tio) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `fd` is a valid open TTY file descriptor.
         unsafe {
             libc::tcflush(fd.as_raw_fd(), libc::TCIOFLUSH);
         }
@@ -84,6 +93,7 @@ impl SerialPort {
     }
 
     pub fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        // SAFETY: `self.fd` is open and `buf` is valid for writes of `buf.len()` bytes.
         let n = unsafe { libc::read(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
         if n < 0 {
             let err = io::Error::last_os_error();
@@ -97,6 +107,7 @@ impl SerialPort {
 
     pub fn write_all_blocking(&self, mut data: &[u8]) -> io::Result<()> {
         while !data.is_empty() {
+            // SAFETY: `self.fd` is open and `data` is valid for reads of `data.len()` bytes.
             let n = unsafe { libc::write(self.fd.as_raw_fd(), data.as_ptr().cast(), data.len()) };
             if n < 0 {
                 let err = io::Error::last_os_error();
@@ -139,6 +150,7 @@ pub fn poll_fd(fd: RawFd, events: libc::c_short, timeout_ms: i32) -> io::Result<
         events,
         revents: 0,
     };
+    // SAFETY: `&raw mut pfd` points to a valid 1-element `libc::pollfd`.
     let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
     if rc < 0 {
         let err = io::Error::last_os_error();
@@ -163,6 +175,7 @@ pub fn poll_two(fd_a: RawFd, fd_b: RawFd, timeout_ms: i32) -> io::Result<(bool, 
             revents: 0,
         },
     ];
+    // SAFETY: `pfds` holds 2 initialized `libc::pollfd` entries.
     let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
     if rc < 0 {
         let err = io::Error::last_os_error();

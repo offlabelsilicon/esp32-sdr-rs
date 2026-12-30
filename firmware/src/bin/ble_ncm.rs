@@ -7,10 +7,11 @@
 //!   GFSK + CRC-24 + whitening + SN/NESN ARQ, and automatic Central/Peripheral discovery.
 //! - **Core 1 (`UsbNcmDevice` + `EthL3Shim` + `SessionAuth` + `SarReassembler` + HW AES):**
 //!   Presents a standard driverless OS Ethernet NIC (`cdc_ncm`) over native USB-OTG,
-//!   runs an authenticated 3-message `AES-128-CMAC` challenge/response handshake using
+//!   runs an authenticated 4-message `AES-128-CMAC` challenge/response handshake using
 //!   post-PHY hardware TRNG on every new BLE link (`LINK_GEN`) to derive a fresh 128-bit
 //!   per-session AES-CCM key (eliminating `(key, nonce)` reuse across reboots), and
-//!   fragments `1,280 B` IPv4/IPv6 packets into `237 B` encrypted BLE PDUs.
+//!   fragments `1,280 B` IPv4/IPv6 packets into PHY-adaptive encrypted BLE PDUs (`251 B` on
+//!   `1M`/`2M`, `116 B` on `Coded S=2`, `76 B` on `Coded S=8`).
 
 #![no_std]
 #![no_main]
@@ -24,6 +25,8 @@ use esp_hal::rng::Rng;
 use esp_hal::system::{CpuControl, Stack};
 use esp_hal::time::{Duration, Instant};
 use esp_hal::uart::{Config as UartConfig, Uart};
+use esp32_sdr_fw::boot::{INSECURE_EXAMPLE_AES128_KEY, warn_example_key};
+use esp32_sdr_fw::hal::bss_dma_bounds;
 use esp32_sdr_fw::hal::esp32s3::rw_ble::{BLE_MAX_PDU, BleLinkPhy, BleRole, RwBleController};
 use esp32_sdr_fw::hal::esp32s3::usb_ncm::{USB_NCM_EP_OUT_BUF_LEN, UsbNcmDevice};
 use esp32_sdr_fw::hal::pie::{Esp32S3Pie, init_hw_aes};
@@ -36,9 +39,6 @@ use sdr_link::crypto::{
     HANDSHAKE_MSG_LEN, SessionAuth, ccm_decrypt_in_place_with, ccm_encrypt_in_place_with,
 };
 use static_cell::{ConstStaticCell, StaticCell};
-
-/// Test-only AES-128 PSK (override with a unique key in production deployments).
-const INSECURE_EXAMPLE_AES128_KEY: [u8; 16] = *b"esp32-sdr-ble2m!";
 
 /// Encrypted data PDU layout (`<= 251 B`): `[session_tag: u16 LE (bit15=0)][seq: u32 LE][ct..][mic: 8 B]`.
 /// Handshake control PDU layout (`52 B`): `[0x00, 0x80 (bit15=1)][HANDSHAKE_MSG: 50 B]`.
@@ -158,6 +158,13 @@ fn main() -> ! {
         "\r\n[ble-ncm] booting mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} role=AUTO",
         base_mac[0], base_mac[1], base_mac[2], base_mac[3], base_mac[4], base_mac[5],
     );
+    let (bss_end, dma_base) = bss_dma_bounds();
+    assert!(bss_end <= dma_base, ".bss overlaps 0x3FCB_0000 ceiling");
+    let _ = writeln!(
+        uart,
+        "[WARN] RF TX enabled (--features tx): operator is responsible for complying with local RF regulations, band plans, and power limits."
+    );
+    warn_example_key(&mut uart);
 
     // Enable RW-BLE RF PHY FIRST so hardware RNG draws true physical RF noise entropy!
     let mut ble = RwBleController::new(base_mac).expect("RW-BLE bringup");
@@ -189,8 +196,12 @@ fn main() -> ! {
             let ncm = unstarted_ncm.into_device();
             let eth_shim = shim;
             let rng = Rng::new();
-            let mut auth =
-                SessionAuth::new(*b"BLHS", INSECURE_EXAMPLE_AES128_KEY, [0u8; 6], init_salt);
+            let mut auth = SessionAuth::new(
+                *b"BLHS",
+                *INSECURE_EXAMPLE_AES128_KEY.as_bytes(),
+                [0u8; 6],
+                init_salt,
+            );
             let mut tx_ip_len = 0usize;
             let mut tx_ip_off = 0usize;
             let mut tx_msg_id = 0u16;

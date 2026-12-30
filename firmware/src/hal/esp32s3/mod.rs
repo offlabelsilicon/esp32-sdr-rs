@@ -8,7 +8,9 @@
 mod regs;
 mod rf_ctrl;
 mod rf_pll;
-/// Clean-room bare-metal ESP32-S3 RivieraWaves RW-BLE (`0x6003_1000`) link-layer driver.
+/// Bare-metal ESP32-S3 RivieraWaves RW-BLE (`0x6003_1000`) link-layer driver
+/// (register sequences reverse-engineered from `libbtdm_app.a` and MIT-licensed `esp-open-radio`).
+#[cfg(feature = "tx")]
 pub mod rw_ble;
 mod rx_dma;
 #[cfg(feature = "tx")]
@@ -21,7 +23,9 @@ pub mod usb_ncm;
 /// Bare-metal ESP32-S3 Full-Speed (`12 Mbps`) USB-OTG CDC-ACM serial driver.
 #[cfg(feature = "bridge-usb-otg")]
 pub mod usb_otg;
-/// Clean-room bare-metal ESP32-S3 hardware Wi-Fi MAC (`0x6003_3000`) 802.11g/n driver.
+/// Bare-metal ESP32-S3 hardware Wi-Fi MAC (`0x6003_3000`) 802.11g/n driver
+/// (reverse-engineered from ESP32-S3 `libpp.a` register analysis).
+#[cfg(feature = "tx")]
 pub mod wifi_mac;
 
 /// Minimal 1 MHz time-driver hook required by `embassy-usb-synopsys-otg`'s endpoint abort

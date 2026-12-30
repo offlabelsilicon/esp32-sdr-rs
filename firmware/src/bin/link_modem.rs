@@ -34,9 +34,9 @@ compile_error!("Enable at most one of `bridge-usb-jtag`, `bridge-usb-otg`, or `b
 use esp_hal::uart::Uart;
 #[cfg(feature = "bridge-usb-jtag")]
 use esp_hal::usb::usb_serial_jtag::{Config as UsbConfig, UsbSerialJtag};
-#[cfg(feature = "bridge-usb-ncm")]
-use esp32_sdr_fw::boot::INSECURE_EXAMPLE_AES128_KEY;
 use esp32_sdr_fw::boot::{BootConfig, init_app};
+#[cfg(feature = "bridge-usb-ncm")]
+use esp32_sdr_fw::boot::{INSECURE_EXAMPLE_AES128_KEY, warn_example_key};
 #[cfg(feature = "bridge-usb-ncm")]
 use esp32_sdr_fw::hal::esp32s3::uart_rx::uart0_tx_try_write;
 #[cfg(not(any(
@@ -1101,6 +1101,7 @@ fn main() -> ! {
             ep_buf,
             &shim,
         );
+        warn_example_key(&mut ctx.uart);
         // Seed a fresh 31-bit TRNG epoch per boot (`1..=0x7FFF_FFFF`, leaving 2^31 rollover
         // epochs before `u32::MAX`) so standalone CDC-NCM never reuses AES-128-CCM nonces
         // across board power cycles (test key only; provision a unique PSK in production).

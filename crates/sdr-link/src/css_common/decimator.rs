@@ -98,16 +98,12 @@ impl CssDecimatorCore {
         }
 
         // Aligned 16-sample batch loop touching only words 0..4 per chip.
-        let chunks = words[idx..].chunks_exact(16);
-        let tail = chunks.remainder();
-        for blk in chunks {
-            let [w0, w1, w2, w3, ..] = blk else {
-                continue;
-            };
-            let s0 = Sample::from_esp_iq10(*w0);
-            let s1 = Sample::from_esp_iq10(*w1);
-            let s2 = Sample::from_esp_iq10(*w2);
-            let s3 = Sample::from_esp_iq10(*w3);
+        let (chunks, tail) = words[idx..].as_chunks::<16>();
+        for &[w0, w1, w2, w3, ..] in chunks {
+            let s0 = Sample::from_esp_iq10(w0);
+            let s1 = Sample::from_esp_iq10(w1);
+            let s2 = Sample::from_esp_iq10(w2);
+            let s3 = Sample::from_esp_iq10(w3);
             let ai = i32::from(s0.re) + i32::from(s1.re) + i32::from(s2.re) + i32::from(s3.re);
             let aq = i32::from(s0.im) + i32::from(s1.im) + i32::from(s2.im) + i32::from(s3.im);
             let (ci, cq) = Self::finish_chip(ai, aq, &mut dc_i, &mut dc_q, &mut dc_seeded);
@@ -183,16 +179,12 @@ impl CssDecimatorCore {
             self.dec_acc_q = aq;
         }
 
-        let chunks = words[idx..].chunks_exact(8);
-        let tail = chunks.remainder();
-        for blk in chunks {
-            let [w0, w1, w2, w3, ..] = blk else {
-                continue;
-            };
-            let s0 = Sample::from_esp_iq10(*w0);
-            let s1 = Sample::from_esp_iq10(*w1);
-            let s2 = Sample::from_esp_iq10(*w2);
-            let s3 = Sample::from_esp_iq10(*w3);
+        let (chunks, tail) = words[idx..].as_chunks::<8>();
+        for &[w0, w1, w2, w3, ..] in chunks {
+            let s0 = Sample::from_esp_iq10(w0);
+            let s1 = Sample::from_esp_iq10(w1);
+            let s2 = Sample::from_esp_iq10(w2);
+            let s3 = Sample::from_esp_iq10(w3);
             let ai = i32::from(s0.re) + i32::from(s1.re) + i32::from(s2.re) + i32::from(s3.re);
             let aq = i32::from(s0.im) + i32::from(s1.im) + i32::from(s2.im) + i32::from(s3.im);
             let (ci, cq) = Self::finish_chip(ai, aq, &mut dc_i, &mut dc_q, &mut dc_seeded);
