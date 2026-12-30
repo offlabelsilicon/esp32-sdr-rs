@@ -3,7 +3,7 @@
 
 Reads real waveform/constellation/spectrum/CIR arrays exported by `cargo xtask demo`
 (`target/demo_data.json`) alongside verified silicon benchmark tables and renders
-nine publication-grade 300 DPI PNG figures in `docs/plots/`:
+ten publication-grade 300 DPI PNG figures in `docs/plots/`:
 
   1. `waveforms_4panel.png`  — 2x2 real-crate signal gallery (OFDM 64-QAM, CSS SF10,
                                4-protocol FDM, Zadoff-Chu ZC-256 Radar CIR)
@@ -15,6 +15,7 @@ nine publication-grade 300 DPI PNG figures in `docs/plots/`:
   7. `ota_before_after.png`  — Head-to-head live silicon before vs. after comparison
   8. `sdr_link_adaptive.png` — sdr-link negotiated MCS/CSA trajectory & SACK goodput
   9. `nic_benchmarks.png`    — Bare-metal MAC/LL driverless NIC goodput & RTT (wifi_ncm & ble_ncm)
+ 10. `stack_architecture.png`— Stock ESP-IDF/vendor SDK vs. esp32-sdr-rs bare-metal stack diagram
 
 Usage:
   cargo xtask demo --plot
@@ -2206,8 +2207,526 @@ def plot_nic_benchmarks(out_path: Path) -> None:
     plt.close(fig)
 
 
+def plot_stack_architecture(out_path: Path) -> None:
+    """Render Figure 10: Stack diagram contrasting Stock Vendor SDK vs. esp32-sdr-rs."""
+    fig, ax = plt.subplots(figsize=(12.4, 7.6))
+    fig.suptitle(
+        "How esp32-sdr-rs Works: Stock Vendor SDK vs. Bare-Metal Stack",
+        x=0.032,
+        y=0.972,
+        ha="left",
+        fontsize=13.0,
+        fontweight="bold",
+        color=INK,
+    )
+    fig.text(
+        0.032,
+        0.935,
+        "Same $3 ESP32-S3 silicon — bypassing closed Wi-Fi/BLE protocol blobs "
+        "to unlock raw I/Q SDR and direct hardware MAC/LL control",
+        ha="left",
+        fontsize=8.6,
+        color=MUTED,
+    )
+
+    ax.set_facecolor("#FFFFFF")
+    for sp in ax.spines.values():
+        sp.set_visible(False)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    ax.set_xlim(0.0, 16.0)
+    ax.set_ylim(0.0, 9.55)
+
+    def draw_card(
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        bg: str,
+        edge: str,
+        title: str,
+        lines: list[str],
+        *,
+        linestyle: str = "-",
+        linewidth: float = 1.3,
+        badge: tuple[str, str, str] | None = None,
+        title_size: float = 8.7,
+        body_size: float = 7.45,
+        title_color: str = INK,
+    ) -> None:
+        rect = patches.FancyBboxPatch(
+            (x, y),
+            w,
+            h,
+            boxstyle="round,pad=0.04,rounding_size=0.16",
+            facecolor=bg,
+            edgecolor=edge,
+            linewidth=linewidth,
+            linestyle=linestyle,
+            zorder=3,
+        )
+        ax.add_patch(rect)
+
+        if badge is not None:
+            b_text, b_bg, b_fg = badge
+            ax.text(
+                x + w - 0.14,
+                y + h - 0.14,
+                b_text,
+                ha="right",
+                va="top",
+                fontsize=6.4,
+                fontweight="bold",
+                fontfamily="monospace",
+                color=b_fg,
+                bbox={
+                    "boxstyle": "round,pad=0.22,rounding_size=0.10",
+                    "facecolor": b_bg,
+                    "edgecolor": "none",
+                },
+                zorder=5,
+            )
+
+        if not lines:
+            ax.text(
+                x + w / 2.0,
+                y + h / 2.0,
+                title,
+                ha="center",
+                va="center",
+                fontsize=title_size,
+                fontweight="bold",
+                color=title_color,
+                zorder=4,
+            )
+            return
+
+        title_y = y + h - (0.20 if h >= 1.1 else 0.13)
+        ax.text(
+            x + 0.18 if badge is not None else x + w / 2.0,
+            title_y,
+            title,
+            ha="left" if badge is not None else "center",
+            va="top",
+            fontsize=title_size,
+            fontweight="bold",
+            color=title_color,
+            zorder=4,
+        )
+        body_top = title_y - (0.34 if h >= 1.1 else 0.26)
+        body_bot = y + (0.14 if h >= 1.1 else 0.08)
+        body_mid = (body_top + body_bot) / 2.0
+        if len(lines) == 1:
+            ys = [body_mid]
+        else:
+            max_pitch = 0.36 if len(lines) == 2 else 0.35
+            pitch = min(max_pitch, (body_top - body_bot) / (len(lines) - 1))
+            total_span = pitch * (len(lines) - 1)
+            top_line = body_mid + total_span / 2.0
+            ys = [top_line - i * pitch for i in range(len(lines))]
+        for ly, text in zip(ys, lines, strict=True):
+            ax.text(
+                x + w / 2.0,
+                ly,
+                text,
+                ha="center",
+                va="center",
+                fontsize=body_size,
+                color=MUTED,
+                zorder=4,
+            )
+
+    def draw_arrow(
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        color: str = SLATE,
+        *,
+        linestyle: str = "-",
+        bidirectional: bool = True,
+    ) -> None:
+        style = "<|-|>" if bidirectional else "-|>"
+        ax.annotate(
+            "",
+            xy=(x1, y1),
+            xytext=(x0, y0),
+            arrowprops={
+                "arrowstyle": f"{style},head_width=0.22,head_length=0.28",
+                "color": color,
+                "linewidth": 1.35,
+                "linestyle": linestyle,
+                "shrinkA": 0,
+                "shrinkB": 0,
+            },
+            zorder=4,
+        )
+
+    # --- Column section headers ---
+    ax.text(
+        0.25,
+        9.18,
+        "a   Stock Vendor SDK (ESP-IDF / Arduino)",
+        ha="left",
+        va="center",
+        fontsize=10.3,
+        fontweight="bold",
+        color=INK,
+    )
+    ax.text(
+        5.55,
+        9.18,
+        "b   esp32-sdr-rs (Bare-Metal #![no_std] Rust — Zero ESP-IDF / Zero FreeRTOS)",
+        ha="left",
+        va="center",
+        fontsize=10.3,
+        fontweight="bold",
+        color=INK,
+    )
+
+    # Subtle vertical divider with VS pill
+    ax.plot([5.20, 5.20], [1.92, 9.30], color="#CBD5E1", linewidth=1.1, linestyle="--", zorder=1)
+    ax.text(
+        5.20,
+        5.72,
+        "VS",
+        ha="center",
+        va="center",
+        fontsize=8.2,
+        fontweight="bold",
+        color=MUTED,
+        bbox={
+            "boxstyle": "circle,pad=0.35",
+            "facecolor": "#FFFFFF",
+            "edgecolor": "#CBD5E1",
+            "linewidth": 1.1,
+        },
+        zorder=6,
+    )
+
+    # Subtle lane labels under column b
+    ax.text(
+        8.00,
+        8.84,
+        "Path 1: Raw Baseband Software-Defined Radio",
+        ha="center",
+        va="center",
+        fontsize=7.9,
+        fontweight="bold",
+        color=TEAL,
+    )
+    ax.text(
+        13.30,
+        8.84,
+        "Path 2: Bare-Metal Hardware MAC / LL",
+        ha="center",
+        va="center",
+        fontsize=7.9,
+        fontweight="bold",
+        color=NAVY,
+    )
+    ax.text(
+        2.55,
+        8.84,
+        "Standard Fixed-Protocol Firmware",
+        ha="center",
+        va="center",
+        fontsize=7.9,
+        fontweight="bold",
+        color=CORAL,
+    )
+
+    # =========================================================================
+    # Column a: Stock Vendor SDK (x = 0.25 .. 4.85, w = 4.60, center = 2.55)
+    # =========================================================================
+    draw_card(
+        0.25,
+        7.34,
+        4.60,
+        1.26,
+        "#F8FAFC",
+        SLATE,
+        "User App + FreeRTOS + lwIP / NimBLE",
+        [
+            "High-level Wi-Fi sockets, GATT & event APIs",
+            "Managed tasks, heap allocator & OS scheduler",
+        ],
+    )
+    draw_arrow(2.55, 7.30, 2.55, 6.86, SLATE)
+
+    draw_card(
+        0.25,
+        4.96,
+        4.60,
+        1.86,
+        "#FEE2E2",
+        CORAL,
+        "Closed Protocol Blobs",
+        [
+            "libnet80211.a  ·  libpp.a  ·  libbtdm_app.a",
+            "Fixed 802.11 / BLE state machines & queues",
+            "Vendor APIs only (promiscuous / 80211_tx / CSI)",
+        ],
+        badge=("CLOSED", CORAL, "#FFFFFF"),
+    )
+    draw_arrow(2.55, 4.92, 2.55, 4.54, CORAL)
+
+    draw_card(
+        0.25,
+        3.12,
+        4.60,
+        1.38,
+        "#FEF3C7",
+        AMBER,
+        "RF & PHY Blob (libphy.a)",
+        [
+            "Analog PLL, ADC/DAC, DCOC & TX calibration",
+            "Coupled to closed Wi-Fi / BLE protocol blobs",
+        ],
+    )
+    draw_arrow(2.55, 3.08, 2.55, 2.72, AMBER)
+
+    draw_card(
+        0.25,
+        2.02,
+        4.60,
+        0.66,
+        "#FFF1F2",
+        CORAL,
+        "Vendor PHYs Only",
+        ["No raw I/Q · No custom PHYs · Vendor MAC/LL APIs only"],
+        linestyle="--",
+        linewidth=1.1,
+        title_size=7.7,
+        body_size=6.75,
+        title_color="#991B1B",
+    )
+    draw_arrow(2.55, 1.98, 2.55, 1.66, CORAL)
+
+    # =========================================================================
+    # Column b, Path 1: Raw Baseband SDR (x = 5.55 .. 10.45, w = 4.90, cx = 8.00)
+    # =========================================================================
+    draw_card(
+        5.55,
+        7.34,
+        4.90,
+        1.26,
+        "#F0FDFA",
+        TEAL,
+        "Layer 3 — SDR Apps & Host Tools",
+        [
+            "scan_rtsa · multich · link_modem · otg_sdr · radar",
+            "sdr-tun (L3 TUN) · sdr-otg (rtl_tcp / RTSA / SigMF)",
+        ],
+    )
+    draw_arrow(8.00, 7.30, 8.00, 6.86, TEAL)
+
+    draw_card(
+        5.55,
+        4.96,
+        4.90,
+        1.86,
+        "#CCFBF1",
+        TEAL,
+        "Layer 1 — Pure-Rust DSP Crates",
+        [
+            "#![no_std] · #![forbid(unsafe_code)] · zero heap",
+            "sdr-link (13 PHY tiers) · Zigbee · BLE · ESB · CC2510",
+            "DECT · Radar · Same crate runs on host & silicon",
+        ],
+        badge=("SAFE RUST", TEAL, "#FFFFFF"),
+    )
+    draw_arrow(8.00, 4.92, 8.00, 4.54, TEAL)
+
+    draw_card(
+        5.55,
+        3.12,
+        4.90,
+        1.38,
+        "#E0F2FE",
+        "#0369A1",
+        "Layer 2 — Raw Baseband IQ & SIMD HAL",
+        [
+            "16/40/80 MS/s IQ DMA (0x3FCB_0000) & DAC TX",
+            "Direct PLL (1.84-2.79 GHz) · 128-bit PIE (3.6-9.4x)",
+        ],
+    )
+    draw_arrow(8.00, 3.08, 8.00, 2.72, "#0369A1")
+
+    # =========================================================================
+    # Column b, Path 2: Bare-Metal MAC/LL (x = 10.85 .. 15.75, w = 4.90, cx = 13.30)
+    # =========================================================================
+    draw_card(
+        10.85,
+        7.34,
+        4.90,
+        1.26,
+        "#EFF6FF",
+        NAVY,
+        "Layer 3 — Driverless NICs & Monitor",
+        [
+            "wifi_ncm (3.10 Mbps TCP, 4.1 ms) · ble_ncm (2M/S2/S8)",
+            "wifi_monitor + sdr-otg wifi-pcap (Wireshark)",
+        ],
+    )
+    draw_arrow(13.30, 7.30, 13.30, 6.86, NAVY)
+
+    draw_card(
+        10.85,
+        4.96,
+        4.90,
+        1.86,
+        "#DBEAFE",
+        NAVY,
+        "Framing, Crypto & USB-OTG",
+        [
+            "HW AES-128-CCM + 4-msg CMAC SessionAuth",
+            "Core 0 Radio <-> Lock-free SPSC <-> Core 1 USB",
+            "Native DWC2 CDC-NCM / CDC-ACM (driverless)",
+        ],
+        badge=("ZERO BLOBS", NAVY, "#FFFFFF"),
+    )
+    draw_arrow(13.30, 4.92, 13.30, 4.54, NAVY)
+
+    draw_card(
+        10.85,
+        3.12,
+        4.90,
+        1.38,
+        "#E0E7FF",
+        "#3730A3",
+        "Layer 2 — Direct MAC & LL MMIO HAL",
+        [
+            "wifi_mac.rs (0x6003_3000): 802.11n MCS7 + HW ACK",
+            "rw_ble.rs (0x6003_1000): RW-BLE 1M/2M/S2/S8 + CSA2",
+        ],
+    )
+    draw_arrow(11.45, 3.08, 11.45, 2.72, "#3730A3")
+
+    # =========================================================================
+    # Right-side Silicon Boundary Strip (Direct MMIO/DMA + libphy.a/ROM RF shim)
+    # =========================================================================
+    draw_card(
+        5.55,
+        2.02,
+        6.60,
+        0.66,
+        "#ECFDF5",
+        TEAL,
+        "Direct I/Q DMA & MAC/LL MMIO (Zero Protocol Blobs)",
+        ["No libnet80211 · No libpp · No libbtdm_app — Rust drives baseband & MAC/LL"],
+        linewidth=1.25,
+        title_size=7.6,
+        body_size=6.8,
+        title_color="#065F46",
+    )
+    draw_card(
+        12.35,
+        2.02,
+        3.40,
+        0.66,
+        "#FEF3C7",
+        AMBER,
+        "libphy.a / ROM (Analog RF)",
+        ["Boot cal + channel tune / TX hold"],
+        linewidth=1.15,
+        title_size=7.5,
+        body_size=6.75,
+        title_color="#92400E",
+    )
+    draw_arrow(8.00, 1.98, 8.00, 1.66, TEAL)
+    draw_arrow(11.45, 1.98, 11.45, 1.66, "#3730A3")
+    draw_arrow(14.05, 1.98, 14.05, 1.66, AMBER, bidirectional=False)
+
+    # =========================================================================
+    # Shared Bottom Foundation: ESP32-S3 Silicon Hardware
+    # =========================================================================
+    silicon_outer = patches.FancyBboxPatch(
+        (0.25, 0.14),
+        15.50,
+        1.48,
+        boxstyle="round,pad=0.04,rounding_size=0.18",
+        facecolor="#F1F5F9",
+        edgecolor="#1E293B",
+        linewidth=1.5,
+        zorder=2,
+    )
+    ax.add_patch(silicon_outer)
+    ax.text(
+        8.00,
+        1.44,
+        "ESP32-S3 Silicon Hardware  (Same $3 Chip — Zero External RF Hardware)",
+        ha="center",
+        va="center",
+        fontsize=8.6,
+        fontweight="bold",
+        color=INK,
+        zorder=4,
+    )
+
+    hw_blocks = [
+        (
+            0.42,
+            4.55,
+            "2.4 GHz RF Front-End & PLL",
+            "1.84-2.79 GHz synth · LNA / PA · Analog cal",
+            "#FFFFFF",
+            "#475569",
+        ),
+        (
+            5.55,
+            4.90,
+            "10-bit ADC/DAC, IQ DMA & PIE",
+            "16/40/80 MS/s baseband · 128-bit SIMD · HW AES",
+            "#FFFFFF",
+            TEAL,
+        ),
+        (
+            10.85,
+            4.73,
+            "802.11 MAC, RW-BLE & USB-OTG",
+            "0x6003_3000 · 0x6003_1000 · DWC2 Full-Speed USB",
+            "#FFFFFF",
+            NAVY,
+        ),
+    ]
+    for hx, hw, htitle, hsub, hbg, hedge in hw_blocks:
+        draw_card(
+            hx,
+            0.26,
+            hw,
+            0.96,
+            hbg,
+            hedge,
+            htitle,
+            [hsub],
+            linewidth=1.15,
+            title_size=8.0,
+            body_size=7.0,
+        )
+
+    # Subtle internal silicon interconnect between hardware blocks
+    ax.plot([4.99, 5.53], [0.74, 0.74], color="#64748B", linewidth=1.6, zorder=3)
+    ax.plot([10.47, 10.83], [0.74, 0.74], color="#64748B", linewidth=1.6, zorder=3)
+
+    fig.text(
+        0.032,
+        0.014,
+        "Key difference: Stock SDK runs closed Wi-Fi/BLE protocol blobs; esp32-sdr-rs uses "
+        "libphy.a/ROM only for analog RF cal/tune and drives I/Q DMA & MAC/LL in Rust.",
+        ha="left",
+        fontsize=7.45,
+        fontfamily="monospace",
+        color=MUTED,
+    )
+
+    fig.subplots_adjust(left=0.015, right=0.985, top=0.91, bottom=0.045)
+    fig.savefig(out_path, dpi=300)
+    plt.close(fig)
+
+
 def main() -> int:
-    """Parse CLI args and render all nine scientific figures."""
+    """Parse CLI args and render all ten scientific figures."""
     parser = argparse.ArgumentParser(description="Render esp32-sdr-rs scientific RF figures.")
     parser.add_argument("--data", type=Path, required=True, help="Path to demo_data.json")
     parser.add_argument(
@@ -2235,6 +2754,7 @@ def main() -> int:
     p7 = args.out_dir / "ota_before_after.png"
     p8 = args.out_dir / "sdr_link_adaptive.png"
     p9 = args.out_dir / "nic_benchmarks.png"
+    p10 = args.out_dir / "stack_architecture.png"
     plot_waveforms_4panel(data, p1, ota_data=ota_data)
     plot_dsp_speedup(p2)
     plot_rf_envelope(data, p3)
@@ -2244,7 +2764,8 @@ def main() -> int:
     plot_ota_before_after(p7)
     plot_sdr_link_adaptive(data, p8)
     plot_nic_benchmarks(p9)
-    rendered = ", ".join(p.name for p in (p1, p2, p3, p4, p5, p6, p7, p8, p9))
+    plot_stack_architecture(p10)
+    rendered = ", ".join(p.name for p in (p1, p2, p3, p4, p5, p6, p7, p8, p9, p10))
     print(f"Rendered: {rendered} -> {args.out_dir}")
     return 0
 

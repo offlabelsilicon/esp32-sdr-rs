@@ -59,6 +59,9 @@ Beyond standard radios, `esp32-sdr-rs` ships **`sdr-link`** — a custom PHY + M
 
 ## Architecture & Workspace Modules
 
+![How esp32-sdr-rs works: Stock Vendor SDK vs. Bare-Metal Stack](docs/plots/stack_architecture.png)
+*Stock ESP-IDF/Arduino firmware routes radio traffic through closed-source Wi-Fi/BLE protocol blobs (`libnet80211.a`, `libpp.a`, `libbtdm_app.a`), exposing only vendor APIs (sockets, GATT, promiscuous, `80211_tx`, CSI). `esp32-sdr-rs` drops all closed protocol blobs, uses `libphy.a`/ROM only for analog RF calibration and channel tuning/TX hold, and drives raw I/Q DMA, PIE SIMD, and hardware MAC/LL registers directly from bare-metal `#![no_std]` Rust.*
+
 ```text
 esp32-sdr-rs/
 ├── crates/                 # Layer 1: Pure-Rust #![no_std], #![forbid(unsafe_code)], zero-heap DSP
@@ -147,12 +150,12 @@ cargo xtask clippy                              # lint host + all firmware featu
 
 ```bash
 # Stream 400 kS/s IQ to SDR++ / GQRX / rtl_433 over rtl_tcp:
-cargo run --release -p sdr-otg -- --port /dev/ttyACM0 rtl-tcp --listen 127.0.0.1:1234
-# Live 80 MHz wideband RTSA waterfall or 80 MS/s SigMF burst capture:
-cargo run --release -p sdr-otg -- --port /dev/ttyACM0 rtsa --avg 8
-cargo run --release -p sdr-otg -- --port /dev/ttyACM0 burst --freq-khz 2422000 --out capture.sigmf-data
+cargo run --release -p sdr-otg -- rtl-tcp --port /dev/ttyACM0 --listen 127.0.0.1:1234
+# Live 80 MHz wideband RTSA waterfall or 80 MS/s SigMF burst capture (writes capture.cs8 + capture.sigmf-meta):
+cargo run --release -p sdr-otg -- rtsa --port /dev/ttyACM0 --avg 8
+cargo run --release -p sdr-otg -- burst --port /dev/ttyACM0 --freq 2422000000 --out capture.cs8
 # Capture bare-metal 802.11 Radiotap/PCAPNG (or pipe live to Wireshark via --out -):
-cargo run --release -p sdr-otg -- --port /dev/ttyACM0 wifi-pcap --channel 6 --out wifi.pcapng
+cargo run --release -p sdr-otg -- wifi-pcap --port /dev/ttyACM0 --channel 6 --out wifi.pcapng
 ```
 
 ### 4. Encrypted IPv4 / IPv6 Packet-Radio Tunnel (`link_modem` + `sdr-tun`)
